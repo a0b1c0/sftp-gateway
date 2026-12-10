@@ -30,7 +30,7 @@ const COMMON_STYLES = `
     -webkit-font-smoothing: antialiased;
   }
   .hidden { display: none !important; }
-  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; min-width: 0; }
   .field label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
   input, select, textarea {
     width: 100%;
@@ -503,8 +503,8 @@ export function renderAppHtml(opts = {}) {
     td.nowrap { white-space: nowrap; }
     .filter-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .filter-bar input { width: 220px; padding: 6px 10px; font-size: 12px; }
-    .pass-row { display: flex; gap: 6px; }
-    .pass-row input { flex: 1; }
+    .pass-row { display: flex; gap: 6px; align-items: center; }
+    .pass-row input { flex: 1; min-width: 0; }
     .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
     .preset-btn {
       border: 1px solid var(--border-strong);
@@ -555,7 +555,7 @@ export function renderAppHtml(opts = {}) {
     }
     .modal {
       width: 100%;
-      max-width: 520px;
+      max-width: 560px;
       background: var(--surface);
       border-radius: 14px;
       box-shadow: var(--shadow-md);
@@ -579,7 +579,7 @@ export function renderAppHtml(opts = {}) {
       justify-content: flex-end;
       gap: 8px;
     }
-    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; align-items: end; }
     .checks { display: flex; flex-wrap: wrap; gap: 10px; padding-top: 4px; }
     .checks label {
       display: inline-flex;
@@ -680,6 +680,9 @@ export function renderAppHtml(opts = {}) {
         </button>
         <button class="nav-item" data-tab="ports" onclick="switchTab('ports')">
           <span>端口与防火墙</span><span id="cnt-ports" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="admin" onclick="switchTab('admin')">
+          <span>管理员账号</span><span id="cnt-admin" class="nav-badge">1</span>
         </button>
         <button class="nav-item" data-tab="passkeys" onclick="switchTab('passkeys')">
           <span>Passkey 安全</span><span id="cnt-passkeys" class="nav-badge">0</span>
@@ -859,6 +862,34 @@ export function renderAppHtml(opts = {}) {
           </div>
         </section>
 
+        <section id="sec-admin" class="card hidden">
+          <div class="card-head">
+            <h3>后台管理员登录账号与密码 <span id="adminAuthBadge" class="badge badge-gray">检测中</span></h3>
+            <button id="saveAdminAuthBtn" class="btn btn-primary btn-sm" onclick="saveAdminAuth()">保存管理员凭据</button>
+          </div>
+          <div style="padding:18px 20px;max-width:640px">
+            <p style="margin:0 0 16px;font-size:12px;color:var(--muted);line-height:1.6">
+              管理员用户名采用 <b>14 位纯字母+数字 + 6 位 HMAC-SHA256 校验位</b>，登录时先验校验位再核对口令，防止撞库扫描。修改后密码经 PBKDF2-SHA256 哈希并 AES-256-GCM 加密存入 XSQLD <code>app_secrets</code>，仅在内存解密校验。
+            </p>
+            <div class="field">
+              <label>当前生效的管理员用户名（更新于 <span id="adminUpdatedAt">-</span>）</label>
+              <div class="pass-row">
+                <input id="a_user" type="text" readonly />
+                <button type="button" class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('a_user').value, '已复制管理员用户名')">复制</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="genAdminUsername()">重生成用户名</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>修改后台登录密码（至少 10 位，留空则保持当前密码不变）</label>
+              <div class="pass-row">
+                <input id="a_pass" type="password" placeholder="留空不修改密码" autocomplete="new-password" />
+                <button type="button" class="btn btn-ghost btn-sm" onclick="togglePassVis('a_pass')">显隐</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="genPass('a_pass')">随机强密码</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section id="sec-passkeys" class="card hidden">
           <div class="card-head"><h3>已绑定的 Passkey / 生物识别设备（当前域名专属）</h3></div>
           <div class="table-wrap">
@@ -896,7 +927,7 @@ export function renderAppHtml(opts = {}) {
     let SELECTED_ROLE_PRESET = "none";
     const GATEWAY_HOST = "${gatewayHost}";
     let GATEWAY_PORTS = { sftp_enabled: ${Boolean(ports.sftp_enabled)}, sftp_port: ${sftpPort}, ftp_enabled: ${Boolean(ports.ftp_enabled)}, ftp_port: ${ftpPort}, pasv_start: ${Number(ports.pasv_start || 50000)}, pasv_end: ${Number(ports.pasv_end || 50009)}, reload_port: ${Number(ports.reload_port || 8443)} };
-    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], portsInfo: null, passkeys: [] };
+    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], portsInfo: null, adminAuth: null, passkeys: [] };
 
     const TAB_META = {
       users:    { title: "登录账号",     action: "+ 新建账号" },
@@ -908,6 +939,7 @@ export function renderAppHtml(opts = {}) {
       logs:     { title: "审计日志",     action: null },
       bans:     { title: "IP 封禁",      action: "+ 手动封禁 IP" },
       ports:    { title: "端口与防火墙", action: null },
+      admin:    { title: "管理员账号",   action: null },
       passkeys: { title: "Passkey 安全", action: "+ 绑定本机 Passkey" },
     };
 
@@ -995,7 +1027,7 @@ export function renderAppHtml(opts = {}) {
 
     async function refreshAll(showToast = false) {
       try {
-        const [u, r, t, rt, p, j, l, b, gp, pk] = await Promise.all([
+        const [u, r, t, rt, p, j, l, b, gp, aa, pk] = await Promise.all([
           api("/api/users"),
           api("/api/path-rules"),
           api("/api/targets"),
@@ -1005,6 +1037,7 @@ export function renderAppHtml(opts = {}) {
           api("/api/audit-logs"),
           api("/api/ip-bans"),
           api("/api/gateway-ports"),
+          api("/api/admin-auth"),
           api("/api/passkeys"),
         ]);
         if (gp?.ports) GATEWAY_PORTS = gp.ports;
@@ -1018,6 +1051,7 @@ export function renderAppHtml(opts = {}) {
           logs: l.logs || [],
           bans: b.bans || [],
           portsInfo: gp || null,
+          adminAuth: aa || null,
           passkeys: pk.passkeys || [],
         };
         renderAll();
@@ -1196,7 +1230,62 @@ export function renderAppHtml(opts = {}) {
         : '<tr><td colspan="6" class="empty">尚未绑定 Passkey，点击右上角「+ 绑定本机 Passkey」开启 Touch ID / 面容 / 硬件密钥登录</td></tr>';
 
       renderPortsPanel();
+      renderAdminAuthPanel();
       renderLogs();
+    }
+
+    function renderAdminAuthPanel() {
+      const a = STATE.adminAuth;
+      if (!a) return;
+      const uEl = document.getElementById("a_user");
+      if (uEl && !uEl.dataset.dirty) uEl.value = a.username || "";
+      const tEl = document.getElementById("adminUpdatedAt");
+      if (tEl) tEl.textContent = a.updated_at ? fmtTime(a.updated_at) : "初始密钥";
+      const badge = document.getElementById("adminAuthBadge");
+      if (badge) {
+        badge.className = "badge badge-ok";
+        badge.textContent = a.source === "db_encrypted" ? "已加密存储于 XSQLD" : "使用 Worker Secret";
+      }
+    }
+
+    async function genAdminUsername() {
+      try {
+        const res = await api("/api/admin-auth/generate-username", { method: "POST" });
+        const el = document.getElementById("a_user");
+        if (el && res?.username) {
+          el.value = res.username;
+          el.dataset.dirty = "1";
+          navigator.clipboard?.writeText(res.username).catch(() => {});
+          toast("已生成新管理员用户名并复制（点击右上角保存生效）");
+        }
+      } catch (e) {
+        toast("生成失败：" + e.message, "err");
+      }
+    }
+
+    async function saveAdminAuth() {
+      const username = (document.getElementById("a_user")?.value || "").trim();
+      const new_password = document.getElementById("a_pass")?.value || "";
+      if (!username) return toast("用户名不能为空", "err");
+      if (!confirm("确认更新后台管理员凭据？请确保已保存新用户名与密码。")) return;
+      const btn = document.getElementById("saveAdminAuthBtn");
+      btn.disabled = true;
+      try {
+        await api("/api/admin-auth", {
+          method: "PUT",
+          body: JSON.stringify({ username, new_password }),
+        });
+        const uEl = document.getElementById("a_user");
+        if (uEl) delete uEl.dataset.dirty;
+        const pEl = document.getElementById("a_pass");
+        if (pEl) { pEl.value = ""; pEl.type = "password"; }
+        toast("管理员凭据已加密保存，下次登录生效");
+        await refreshAll(false);
+      } catch (e) {
+        toast("保存失败：" + e.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function updatePasvHint() {
@@ -1347,15 +1436,34 @@ export function renderAppHtml(opts = {}) {
     }
 
     function genPass(inputId) {
-      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%";
-      const arr = crypto.getRandomValues(new Uint8Array(16));
-      let pw = "";
-      for (const b of arr) pw += chars[b % chars.length];
+      const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+      const lower = "abcdefghijkmnpqrstuvwxyz";
+      const digits = "23456789";
+      const symbols = "!@#$%^&*-_+=?";
+      const all = upper + lower + digits + symbols;
+      const pick = (pool, count) => {
+        const buf = crypto.getRandomValues(new Uint8Array(count));
+        return [...buf].map((b) => pool[b % pool.length]);
+      };
+      const arr = [
+        ...pick(upper, 2),
+        ...pick(lower, 2),
+        ...pick(digits, 2),
+        ...pick(symbols, 3),
+        ...pick(all, 9),
+      ];
+      // Fisher-Yates shuffle with CSPRNG
+      const rand = crypto.getRandomValues(new Uint8Array(arr.length));
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = rand[i] % (i + 1);
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      const pw = arr.join("");
       const el = document.getElementById(inputId);
       el.type = "text";
       el.value = pw;
       navigator.clipboard?.writeText(pw).catch(() => {});
-      toast("已生成随机密码并复制到剪贴板");
+      toast("已生成 18 位强密码（含符号）并复制到剪贴板");
     }
 
     function togglePassVis(inputId) {
@@ -1521,19 +1629,17 @@ export function renderAppHtml(opts = {}) {
               <button type="button" class="preset-btn" onclick="selectRolePreset('none', this)">仅建账号（稍后配路径）</button>
             </div>
           </div>
-          <div class="form-row">
-            <div class="field"><label>用户名 *（默认自动生成 14 位带校验位账号）</label>
-              <div class="pass-row">
-                <input id="f_name" placeholder="正在生成..." />
-                <button type="button" class="btn btn-ghost btn-sm" onclick="genSafeUsername('f_name')">重生成</button>
-              </div>
+          <div class="field"><label>用户名 *（默认自动生成 14 位带校验位账号）</label>
+            <div class="pass-row">
+              <input id="f_name" placeholder="正在生成..." />
+              <button type="button" class="btn btn-ghost btn-sm" onclick="genSafeUsername('f_name')">重生成</button>
             </div>
-            <div class="field"><label>登录密码（仅公钥可留空）</label>
-              <div class="pass-row">
-                <input id="f_pass" type="password" placeholder="设置密码" />
-                <button type="button" class="btn btn-ghost btn-sm" onclick="togglePassVis('f_pass')">显隐</button>
-                <button type="button" class="btn btn-ghost btn-sm" onclick="genPass('f_pass')">随机</button>
-              </div>
+          </div>
+          <div class="field"><label>登录密码（仅公钥登录可留空）</label>
+            <div class="pass-row">
+              <input id="f_pass" type="password" placeholder="设置密码或点击右侧生成" />
+              <button type="button" class="btn btn-ghost btn-sm" onclick="togglePassVis('f_pass')">显隐</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="genPass('f_pass')">随机强密码</button>
             </div>
           </div>
           <div id="f_preset_s3_wrap" class="field"><label>S3 业务目录名（留空默认同用户名，最终落在 sftp/&lt;目录&gt;/ 下）</label>

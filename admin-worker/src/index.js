@@ -7,6 +7,7 @@ import {
   newId,
   signSessionCookie,
   verifyChecksummedUsername,
+  verifyPasswordHash,
   verifySessionCookie,
 } from "./crypto.js";
 import { uuidBlob, xsqldQuery } from "./xsqld.js";
@@ -177,6 +178,24 @@ async function loadGatewayPorts(env) {
     // Fall back to defaults if table/row missing
   }
   return { ...DEFAULT_PORTS };
+}
+
+async function loadAdminAuth(env) {
+  if (!env.APP_MASTER_KEY) return null;
+  try {
+    const { rows } = await xsqldQuery(
+      env,
+      "SELECT ciphertext FROM app_secrets WHERE key = 'admin_auth' LIMIT 1"
+    );
+    const ct = rows?.[0]?.ciphertext;
+    if (!ct) return null;
+    const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY);
+    const parsed = JSON.parse(plain);
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 async function loadUpcloudFirewallCred(env) {
@@ -357,8 +376,11 @@ export default {
         return json({ error: "服务未配置管理员口令" }, 503);
       }
 
-      // Stage 1: if ADMIN_USERNAME is configured, verify embedded HMAC checksum FIRST
-      if (env.ADMIN_USERNAME) {
+      const override = await loadAdminAuth(env);
+      const expectedUsername = override?.username || env.ADMIN_USERNAME || "";
+
+      // Stage 1: if an admin username is configured, verify embedded HMAC checksum FIRST
+      if (expectedUsername) {
         const checksumOk = await verifyChecksummedUsername(username, "admin-user-v1", env.APP_MASTER_KEY);
         if (!checksumOk) {
           await writeAdminAudit(env, request, {
@@ -369,7 +391,7 @@ export default {
           });
           return json({ error: "用户名或口令无效" }, 401);
         }
-        if (!constantTimeEqual(username, env.ADMIN_USERNAME)) {
+        if (!constantTimeEqual(username, expectedUsername)) {
           await writeAdminAudit(env, request, {
             action: "login",
             path: "/api/login",
@@ -380,8 +402,11 @@ export default {
         }
       }
 
-      // Stage 2: constant-time ADMIN_TOKEN verification
-      if (!constantTimeEqual(token, env.ADMIN_TOKEN)) {
+      // Stage 2: password verification (encrypted DB PBKDF2 hash if customized, else ADMIN_TOKEN)
+      const passOk = override?.password_hash
+        ? await verifyPasswordHash(token, override.password_hash)
+        : constantTimeEqual(token, env.ADMIN_TOKEN);
+      if (!passOk) {
         await writeAdminAudit(env, request, {
           action: "login",
           path: "/api/login",
@@ -854,7 +879,8 @@ export default {
       if (pathname === "/api/passkeys/register/options" && method === "POST") {
         const { rows } = await xsqldQuery(env, "SELECT credential_id FROM admin_passkeys");
         const challenge = await issueChallenge(env, "register");
-        const rpUser = env.ADMIN_USERNAME || "admin";
+        const override = await loadAdminAuth(env);
+        const rpUser = override?.username || env.ADMIN_USERNAME || "admin";
         return json({
           challenge,
           rp: { id: url.hostname, name: "SFTP Gateway Admin" },
@@ -899,6 +925,66 @@ export default {
           detail: "passkey unbound",
         });
         return json({ ok: true });
+      }
+
+      // ---------------- Admin Account (Encrypted in app_secrets) ----------------
+      if (pathname === "/api/admin-auth" && method === "GET") {
+        const override = await loadAdminAuth(env);
+        const username = override?.username || env.ADMIN_USERNAME || "";
+        return json({
+          username,
+          source: override ? "db_encrypted" : "worker_secret",
+          has_custom_password: Boolean(override?.password_hash),
+          updated_at: override?.updated_at || null,
+        });
+      }
+
+      if (pathname === "/api/admin-auth/generate-username" && method === "POST") {
+        const username = await generateChecksummedUsername("admin-user-v1", env.APP_MASTER_KEY);
+        return json({ username });
+      }
+
+      if (pathname === "/api/admin-auth" && method === "PUT") {
+        const body = await request.json();
+        const existing = (await loadAdminAuth(env)) || {};
+        const nextUsername = String(body.username ?? existing.username ?? env.ADMIN_USERNAME ?? "").trim();
+        const newPassword = String(body.new_password ?? "");
+
+        if (!nextUsername) {
+          return json({ error: "管理员用户名不能为空" }, 400);
+        }
+        const checksumOk = await verifyChecksummedUsername(nextUsername, "admin-user-v1", env.APP_MASTER_KEY);
+        if (!checksumOk) {
+          return json({ error: "管理员用户名必须通过本系统生成并包含合法 HMAC 校验位" }, 400);
+        }
+
+        let password_hash = existing.password_hash || null;
+        if (newPassword.length > 0) {
+          if (newPassword.length < 10) {
+            return json({ error: "管理员新密码长度不能少于 10 位" }, 400);
+          }
+          password_hash = await hashPassword(newPassword);
+        }
+
+        const payload = JSON.stringify({
+          username: nextUsername,
+          password_hash,
+          updated_at: now,
+        });
+        const ciphertext = await encryptAes256Gcm(payload, env.APP_MASTER_KEY);
+        await xsqldQuery(
+          env,
+          `INSERT INTO app_secrets (key, ciphertext, updated_at) VALUES ('admin_auth', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at`,
+          [ciphertext, now]
+        );
+        await writeAdminAudit(env, request, {
+          action: "admin_auth_update",
+          path: "/api/admin-auth",
+          status: "ok",
+          detail: `username_changed=${nextUsername !== (existing.username || env.ADMIN_USERNAME || "")}, password_changed=${newPassword.length > 0}`,
+        });
+        return json({ ok: true, username: nextUsername, updated_at: now });
       }
 
       // ---------------- IP Bans ----------------

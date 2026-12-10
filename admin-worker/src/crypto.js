@@ -22,6 +22,41 @@ export async function hashPassword(password, iterations = 100000) {
   return `pbkdf2_sha256$${iterations}$${toBase64(salt)}$${toBase64(hashBytes)}`;
 }
 
+/**
+ * Verify password against a `pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>` string.
+ */
+export async function verifyPasswordHash(password, stored) {
+  if (!stored || !String(stored).startsWith("pbkdf2_sha256$")) return false;
+  const parts = String(stored).split("$");
+  if (parts.length !== 4) return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations < 10000) return false;
+  let salt, expected;
+  try {
+    salt = base64ToBytes(parts[2]);
+    expected = base64ToBytes(parts[3]);
+  } catch {
+    return false;
+  }
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(String(password ?? "")),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+    keyMaterial,
+    expected.length * 8
+  );
+  const derived = new Uint8Array(bits);
+  if (derived.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < derived.length; i++) diff |= derived[i] ^ expected[i];
+  return diff === 0;
+}
+
 function toBase64(bytes) {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) {
