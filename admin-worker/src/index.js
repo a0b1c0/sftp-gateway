@@ -769,7 +769,7 @@ export default {
           env,
           `SELECT id, route_id, target_id, source_s3_key, remote_filename, remote_subpath,
                   status, retry_count, max_retries, next_retry_at, last_error, created_at, finished_at
-           FROM delivery_jobs ORDER BY created_at DESC LIMIT 100`
+           FROM delivery_jobs ORDER BY id DESC LIMIT 100`
         );
         return json({ jobs: rows });
       }
