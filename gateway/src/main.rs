@@ -139,14 +139,28 @@ async fn main() -> Result<()> {
     let auth = AuthService::new(db.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone());
 
-    // Preload all users, path rules, and active IP bans into memory on boot
-    match auth.reload_from_db().await {
-        Ok((users, bans)) => {
-            tracing::info!(users, bans, "preloaded users and active IP bans into memory");
+    // Preload all users, path rules, and active IP bans into memory on boot with bounded retry.
+    // Fail fast to systemd Restart=always rather than serving with an empty user cache for 1 hour.
+    let mut preloaded = false;
+    let mut last_err = None;
+    for (attempt, delay_secs) in [0u64, 1, 2, 4].into_iter().enumerate() {
+        if delay_secs > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to preload auth cache from XSQLD on boot");
+        match auth.reload_from_db().await {
+            Ok((users, bans)) => {
+                tracing::info!(users, bans, attempt = attempt + 1, "preloaded users and active IP bans into memory");
+                preloaded = true;
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, attempt = attempt + 1, "failed to preload auth cache from XSQLD");
+                last_err = Some(e);
+            }
         }
+    }
+    if !preloaded {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to preload auth cache from XSQLD")));
     }
 
     let mut handles = Vec::new();
@@ -190,6 +204,15 @@ async fn main() -> Result<()> {
                 let listen_addr = cfg.reload.listen_addr.clone();
                 let r_auth = auth.clone();
                 let r_shutdown = shutdown_notify.clone();
+                let runtime_ports = server::reload::RuntimePorts {
+                    sftp_enabled: cfg.sftp.enabled,
+                    sftp_port: parse_addr_port(&cfg.sftp.listen_addr, 2222),
+                    ftp_enabled: cfg.ftp.enabled,
+                    ftp_port: parse_addr_port(&cfg.ftp.listen_addr, 21),
+                    pasv_start: cfg.ftp.passive_port_start,
+                    pasv_end: cfg.ftp.passive_port_end,
+                    reload_port: parse_addr_port(&cfg.reload.listen_addr, 8443),
+                };
                 handles.push(tokio::spawn(async move {
                     if let Err(e) = server::reload::run_reload_server(
                         listen_addr,
@@ -198,6 +221,7 @@ async fn main() -> Result<()> {
                         token,
                         r_auth,
                         r_shutdown,
+                        runtime_ports,
                     )
                     .await
                     {
@@ -270,4 +294,10 @@ fn replace_addr_port(addr: &str, new_port: u16) -> String {
     } else {
         format!("0.0.0.0:{new_port}")
     }
+}
+
+fn parse_addr_port(addr: &str, default_port: u16) -> u16 {
+    addr.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(default_port)
 }

@@ -193,7 +193,7 @@ async function loadUpcloudFirewallCred(env) {
 
 async function callGatewayWebhook(env, port, path = "/internal/reload") {
   const host = env.GATEWAY_HOST;
-  if (!host || host === "your-gateway-host" || !env.APP_MASTER_KEY) return false;
+  if (!host || host === "your-gateway-host" || !env.APP_MASTER_KEY) return { ok: false, data: null };
   const url = env.GATEWAY_RELOAD_URL && path === "/internal/reload" && port === DEFAULT_PORTS.reload_port
     ? env.GATEWAY_RELOAD_URL
     : `https://${host}:${port}${path}`;
@@ -203,7 +203,44 @@ async function callGatewayWebhook(env, port, path = "/internal/reload") {
     headers: { authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(5000),
   });
-  return res.ok;
+  const data = await res.json().catch(() => null);
+  return { ok: res.ok, data };
+}
+
+function portsMatch(actual, expected) {
+  if (!actual || typeof actual !== "object") return false;
+  return (
+    Boolean(actual.sftp_enabled) === Boolean(expected.sftp_enabled) &&
+    Number(actual.sftp_port) === Number(expected.sftp_port) &&
+    Boolean(actual.ftp_enabled) === Boolean(expected.ftp_enabled) &&
+    Number(actual.ftp_port) === Number(expected.ftp_port) &&
+    Number(actual.pasv_start) === Number(expected.pasv_start) &&
+    Number(actual.pasv_end) === Number(expected.pasv_end) &&
+    Number(actual.reload_port) === Number(expected.reload_port)
+  );
+}
+
+function isValidIp(ip) {
+  const s = String(ip || "").trim();
+  if (!s || s.length > 45) return false;
+  // Strict IPv4: 4 decimal octets 0-255 without leading zeros (except "0")
+  if (s.includes(".") && !s.includes(":")) {
+    const parts = s.split(".");
+    if (parts.length !== 4) return false;
+    return parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255);
+  }
+  // Strict IPv6: valid hex groups, at most one "::"
+  if (s.includes(":")) {
+    const halves = s.split("::");
+    if (halves.length > 2) return false;
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const validGroup = (g) => /^[0-9a-fA-F]{1,4}$/.test(g);
+    if (!left.every(validGroup) || !right.every(validGroup)) return false;
+    if (halves.length === 1) return left.length === 8;
+    return left.length + right.length < 8;
+  }
+  return false;
 }
 
 function notifyGatewayReload(ctx, env) {
@@ -842,8 +879,8 @@ export default {
       if (pathname === "/api/ip-bans" && method === "POST") {
         const body = await request.json();
         const ip = String(body.ip || "").trim();
-        if (!ip || ip.length > 45 || !/^[0-9a-fA-F:.]+$/.test(ip)) {
-          return json({ error: "请输入有效的 IPv4 或 IPv6 地址" }, 400);
+        if (!isValidIp(ip)) {
+          return json({ error: "请输入合法的 IPv4 或 IPv6 地址" }, 400);
         }
         const durRaw = Number(body.duration_secs);
         let banned_until;
@@ -896,15 +933,17 @@ export default {
 
       // ---------------- Gateway Ports & UpCloud Firewall ----------------
       if (pathname === "/api/gateway-ports" && method === "GET") {
+        const includeFirewall = url.searchParams.get("include_firewall") === "1";
         const ports = await loadGatewayPorts(env);
         const cred = await loadUpcloudFirewallCred(env).catch(() => null);
-        let managed_rules = [];
+        let managed_rules = null;
         let firewall_error = "";
-        if (cred) {
+        if (cred && includeFirewall) {
           try {
             managed_rules = await listManagedFirewallRules(cred);
           } catch (e) {
             firewall_error = e?.message || String(e);
+            managed_rules = [];
           }
         }
         return json({
@@ -945,26 +984,30 @@ export default {
         // 3. Trigger graceful gateway restart via old reload port
         let restarted = false;
         try {
-          restarted = await callGatewayWebhook(env, oldPorts.reload_port, "/internal/restart");
+          const r = await callGatewayWebhook(env, oldPorts.reload_port, "/internal/restart");
+          restarted = Boolean(r.ok && r.data?.restarting);
         } catch {
           restarted = false;
         }
 
-        // 4. Verify gateway came back up on new reload port
+        // 4. Verify NEW gateway process came back up with EXACT matching runtime ports
         let verified = false;
-        for (let i = 0; i < 4; i++) {
-          await new Promise((r) => setTimeout(r, i === 0 ? 2200 : 1200));
-          try {
-            if (await callGatewayWebhook(env, nextPorts.reload_port, "/internal/reload")) {
-              verified = true;
-              break;
+        if (restarted) {
+          for (let i = 0; i < 4; i++) {
+            await new Promise((r) => setTimeout(r, i === 0 ? 2200 : 1200));
+            try {
+              const r = await callGatewayWebhook(env, nextPorts.reload_port, "/internal/reload");
+              if (r.ok && portsMatch(r.data?.ports, nextPorts)) {
+                verified = true;
+                break;
+              }
+            } catch {
+              // Retry while systemd restarts gateway
             }
-          } catch {
-            // Retry while systemd restarts gateway
           }
         }
 
-        // 5. ONLY prune obsolete [sftp-gw-managed] firewall rules after verifying new port is live
+        // 5. ONLY prune obsolete [sftp-gw-managed] firewall rules after verifying new runtime ports are live
         let pruned = false;
         if (cred && verified) {
           await pruneObsoleteManagedRules(cred, desired);

@@ -61,6 +61,14 @@ impl AuthService {
             .and_then(|g| g.get(username).cloned())
     }
 
+    pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        self.ban_guard.is_banned(ip)
+    }
+
+    pub fn record_webhook_unauthorized(&self, ip: IpAddr) {
+        self.record_auth_failure(Protocol::Sftp, "webhook", "unauthorized reload attempt", Some(ip));
+    }
+
     pub async fn authenticate_password(
         &self,
         username: &str,

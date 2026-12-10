@@ -8,6 +8,7 @@ pub const FAIL_THRESHOLD: i64 = 5;
 const FAIL_WINDOW_MS: i64 = 3_600_000; // 1 hour
 const MAX_TRACKED_IPS: usize = 50_000;
 const IDLE_PRUNE_MS: i64 = 30 * 86_400_000; // 30 days
+const LOCAL_BAN_GRACE_MS: i64 = 15_000; // Protect fresh local bans from racing with async DB upsert
 
 #[derive(Debug, Clone)]
 pub struct BanTrigger {
@@ -24,6 +25,7 @@ struct IpEntry {
     strike_level: i64,
     banned_until: i64, // -1 = permanent, 0 = not banned, >0 = epoch ms
     last_fail_at: i64,
+    local_ban_grace_until: i64,
 }
 
 impl IpEntry {
@@ -94,6 +96,7 @@ impl IpBanGuard {
             entry.strike_level = (entry.strike_level + 1).min(5);
             let duration_secs = ban_duration_secs_for_strike(entry.strike_level);
             entry.banned_until = now_ms + duration_secs * 1000;
+            entry.local_ban_grace_until = now_ms + LOCAL_BAN_GRACE_MS;
             return Some(BanTrigger {
                 strike_level: entry.strike_level,
                 fail_count: entry.total_fails,
@@ -138,10 +141,15 @@ impl IpBanGuard {
             entry.banned_until = rec.banned_until;
             entry.strike_level = entry.strike_level.max(rec.strike_level);
             entry.total_fails = entry.total_fails.max(rec.fail_count);
+            entry.local_ban_grace_until = 0;
         }
 
         guard.retain(|ip, entry| {
             if active_ips.contains(ip) {
+                return true;
+            }
+            // Protect a freshly triggered local auto-ban whose async DB upsert may still be in-flight
+            if entry.is_active_at(now_ms) && entry.local_ban_grace_until > now_ms {
                 return true;
             }
             // Was still actively banned in memory, yet removed from DB -> manual unban!
@@ -150,6 +158,7 @@ impl IpBanGuard {
             }
             // Expired naturally: clear banned_until, prune if idle > 30 days
             entry.banned_until = 0;
+            entry.local_ban_grace_until = 0;
             entry.last_fail_at > 0 && now_ms - entry.last_fail_at < IDLE_PRUNE_MS
         });
     }
@@ -232,5 +241,25 @@ mod tests {
         let trig = guard.record_failure_at(ip, t).unwrap();
         assert_eq!(trig.strike_level, 1);
         assert_eq!(trig.duration_secs, 600);
+    }
+
+    #[test]
+    fn test_local_ban_grace_window_prevents_sync_race() {
+        let guard = IpBanGuard::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let t = 1_700_000_000_000_i64;
+
+        for i in 0..5 {
+            guard.record_failure_at(ip, t + i * 100);
+        }
+        assert!(guard.is_banned_at(ip, t + 500));
+
+        // Immediate reload before async DB upsert lands must NOT clear the fresh local ban
+        guard.sync_from_db_at(vec![], t + 1_000);
+        assert!(guard.is_banned_at(ip, t + 1_000));
+
+        // After grace window expires, an empty DB sync treats it as manually unbanned
+        guard.sync_from_db_at(vec![], t + LOCAL_BAN_GRACE_MS + 1_000);
+        assert!(!guard.is_banned_at(ip, t + LOCAL_BAN_GRACE_MS + 1_000));
     }
 }

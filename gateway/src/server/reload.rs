@@ -3,15 +3,30 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 use rustls::ServerConfig;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
+
+const MAX_CONCURRENT_WEBHOOK_CONNS: usize = 16;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimePorts {
+    pub sftp_enabled: bool,
+    pub sftp_port: u16,
+    pub ftp_enabled: bool,
+    pub ftp_port: u16,
+    pub pasv_start: u16,
+    pub pasv_end: u16,
+    pub reload_port: u16,
+}
 
 /// Derive a deterministic reload bearer token from APP_MASTER_KEY.
 /// Matches the Cloudflare Worker side: SHA-256("sftp-gateway-reload-v1:" + APP_MASTER_KEY).
@@ -100,12 +115,15 @@ pub async fn run_reload_server(
     expected_token: String,
     auth: AuthService,
     shutdown: Arc<Notify>,
+    runtime_ports: RuntimePorts,
 ) -> Result<()> {
     let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
     let listener = TcpListener::bind(&listen_addr)
         .await
         .with_context(|| format!("failed to bind reload webhook on {listen_addr}"))?;
     let expected = Arc::new(expected_token);
+    let ports = Arc::new(runtime_ports);
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_CONNS));
 
     tracing::info!(addr = %listen_addr, "internal HTTPS reload webhook listening");
 
@@ -118,13 +136,25 @@ pub async fn run_reload_server(
             }
         };
 
+        if auth.is_ip_banned(peer.ip()) {
+            tracing::debug!(%peer, "dropped reload webhook connection from banned IP");
+            continue;
+        }
+
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            tracing::warn!(%peer, "reload webhook concurrency limit reached, dropping connection");
+            continue;
+        };
+
         let acceptor = acceptor.clone();
         let expected = expected.clone();
         let auth = auth.clone();
         let shutdown = shutdown.clone();
+        let ports = ports.clone();
 
         tokio::spawn(async move {
-            let fut = handle_conn(tcp, acceptor, &expected, auth, shutdown);
+            let _permit = permit;
+            let fut = handle_conn(tcp, peer.ip(), acceptor, &expected, auth, shutdown, &ports);
             if let Err(e) = timeout(Duration::from_secs(10), fut).await {
                 tracing::debug!(%peer, error = %e, "reload webhook connection timed out");
             }
@@ -134,10 +164,12 @@ pub async fn run_reload_server(
 
 async fn handle_conn(
     tcp: tokio::net::TcpStream,
+    peer_ip: IpAddr,
     acceptor: TlsAcceptor,
     expected_token: &str,
     auth: AuthService,
     shutdown: Arc<Notify>,
+    ports: &RuntimePorts,
 ) {
     let Ok(mut stream) = acceptor.accept(tcp).await else {
         return;
@@ -178,34 +210,33 @@ async fn handle_conn(
     }
 
     let mut trigger_restart = false;
-    let (status, body) = if method != "POST"
-        || (path != "/internal/reload" && path != "/internal/restart")
-    {
+    let token = auth_header.strip_prefix("Bearer ").unwrap_or("").trim();
+    // Authenticate BEFORE path routing to avoid leaking internal endpoint paths
+    let (status, body) = if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
+        auth.record_webhook_unauthorized(peer_ip);
         ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+    } else if method != "POST" || (path != "/internal/reload" && path != "/internal/restart") {
+        ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+    } else if path == "/internal/restart" {
+        tracing::info!("accepted graceful restart request via webhook");
+        trigger_restart = true;
+        ("200 OK", r#"{"ok":true,"restarting":true}"#.to_string())
     } else {
-        let token = auth_header.strip_prefix("Bearer ").unwrap_or("").trim();
-        if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
-            ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
-        } else if path == "/internal/restart" {
-            tracing::info!("accepted graceful restart request via webhook");
-            trigger_restart = true;
-            ("200 OK", r#"{"ok":true,"restarting":true}"#.to_string())
-        } else {
-            match auth.reload_from_db().await {
-                Ok((users, bans)) => {
-                    tracing::info!(users, bans, "reloaded auth cache via webhook");
-                    (
-                        "200 OK",
-                        format!(r#"{{"ok":true,"users":{users},"bans":{bans}}}"#),
-                    )
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "reload webhook failed to refresh from xsqld");
-                    (
-                        "500 Internal Server Error",
-                        r#"{"error":"reload_failed"}"#.to_string(),
-                    )
-                }
+        match auth.reload_from_db().await {
+            Ok((users, bans)) => {
+                tracing::info!(users, bans, "reloaded auth cache via webhook");
+                let ports_json = serde_json::to_string(ports).unwrap_or_else(|_| "{}".to_string());
+                (
+                    "200 OK",
+                    format!(r#"{{"ok":true,"users":{users},"bans":{bans},"ports":{ports_json}}}"#),
+                )
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reload webhook failed to refresh from xsqld");
+                (
+                    "500 Internal Server Error",
+                    r#"{"error":"reload_failed"}"#.to_string(),
+                )
             }
         }
     };

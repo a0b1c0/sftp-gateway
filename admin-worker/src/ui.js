@@ -809,11 +809,15 @@ export function renderAppHtml(opts = {}) {
         <section id="sec-ports" class="card hidden">
           <div class="card-head">
             <h3>端口配置与 UpCloud 防火墙自动联动 <span id="fwLinkBadge" class="badge badge-gray">检测中</span></h3>
-            <button id="savePortsBtn" class="btn btn-primary btn-sm" onclick="saveGatewayPorts()">保存并同步防火墙</button>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost btn-sm" onclick="loadFirewallRules(true)">刷新防火墙</button>
+              <button id="savePortsBtn" class="btn btn-primary btn-sm" onclick="saveGatewayPorts()">保存并同步防火墙</button>
+            </div>
           </div>
           <div style="padding:18px 20px">
             <p style="margin:0 0 16px;font-size:12px;color:var(--muted);line-height:1.6">
-              修改后将自动执行：<b>先放行新单端口 → 平滑重启网关绑定新端口 → 校验生效后再移除旧规则</b>（仅管理带 <code>[sftp-gw-managed]</code> 标记的规则，绝不触碰 SSH/80 等系统规则；PASV 连续端口硬限制最多 10 个）。
+              修改后将自动执行：<b>先放行新单端口 → 平滑重启网关绑定新端口 → 校验新端口实际生效后再移除旧规则</b>（仅管理带 <code>[sftp-gw-managed]</code> 标记的规则，绝不触碰 SSH/80 等系统规则；PASV 连续端口硬限制最多 10 个）。<br/>
+              注意：切换端口会平滑重启网关并中断当前活跃连接，请在无大文件传输时操作。
             </p>
             <div class="form-row">
               <div class="field">
@@ -965,6 +969,22 @@ export function renderAppHtml(opts = {}) {
       } else {
         actBtn.classList.add("hidden");
       }
+      if (tab === "ports" && (!STATE.portsInfo || STATE.portsInfo.managed_rules === null)) {
+        loadFirewallRules(false);
+      }
+    }
+
+    async function loadFirewallRules(showToast = false) {
+      try {
+        const gp = await api("/api/gateway-ports?include_firewall=1");
+        if (gp?.ports) GATEWAY_PORTS = gp.ports;
+        STATE.portsInfo = gp;
+        document.getElementById("cnt-ports").textContent = (gp.managed_rules || []).length;
+        renderPortsPanel();
+        if (showToast) toast("已刷新 UpCloud 防火墙规则");
+      } catch (e) {
+        if (showToast) toast("刷新防火墙失败：" + e.message, "err");
+      }
     }
 
     async function refreshAll(showToast = false) {
@@ -1017,7 +1037,7 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
       document.getElementById("cnt-logs").textContent = STATE.logs.length;
       document.getElementById("cnt-bans").textContent = STATE.bans.length;
-      document.getElementById("cnt-ports").textContent = (STATE.portsInfo?.managed_rules || []).length;
+      document.getElementById("cnt-ports").textContent = STATE.portsInfo?.managed_rules ? STATE.portsInfo.managed_rules.length : "·";
       document.getElementById("cnt-passkeys").textContent = STATE.passkeys.length;
 
       const sftpCode = document.getElementById("epSftpCode");
@@ -1217,15 +1237,17 @@ export function renderAppHtml(opts = {}) {
         }
       }
 
-      const rules = info.managed_rules || [];
-      document.getElementById("tb-ports").innerHTML = rules.length
-        ? rules.map((r) => \`<tr>
-            <td class="nowrap">#\${esc(r.position)}</td>
-            <td class="nowrap"><span class="badge badge-blue">\${esc(r.protocol)}</span></td>
-            <td class="nowrap"><code>\${r.start === r.end ? esc(r.start) : (esc(r.start) + ' - ' + esc(r.end))}</code></td>
-            <td>\${esc(r.comment)}</td>
-          </tr>\`).join("")
-        : '<tr><td colspan="4" class="empty">暂无受管的 UpCloud 防火墙规则</td></tr>';
+      const rules = info.managed_rules;
+      document.getElementById("tb-ports").innerHTML = rules === null
+        ? '<tr><td colspan="4" class="empty">点击右上角「刷新防火墙」或重新进入本页加载实时规则</td></tr>'
+        : rules.length
+          ? rules.map((r) => \`<tr>
+              <td class="nowrap">#\${esc(r.position)}</td>
+              <td class="nowrap"><span class="badge badge-blue">\${esc(r.protocol)}</span></td>
+              <td class="nowrap"><code>\${r.start === r.end ? esc(r.start) : (esc(r.start) + ' - ' + esc(r.end))}</code></td>
+              <td>\${esc(r.comment)}</td>
+            </tr>\`).join("")
+          : '<tr><td colspan="4" class="empty">暂无受管的 UpCloud 防火墙规则</td></tr>';
     }
 
     async function saveGatewayPorts() {
@@ -1252,6 +1274,7 @@ export function renderAppHtml(opts = {}) {
           toast("端口已保存并放行新规则，等待网关完成重启（旧规则已暂留保护）", "ok");
         }
         await refreshAll(false);
+        await loadFirewallRules(false);
       } catch (e) {
         toast("保存失败：" + e.message, "err");
       } finally {
