@@ -1,7 +1,8 @@
 [Unit]
 Description=Stateless Rust SFTP + FTP/FTPS Gateway (S3 + XSQLD)
-After=network-online.target
+After=network-online.target systemd-resolved.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -9,7 +10,7 @@ WorkingDirectory=/opt/sftp-gateway
 EnvironmentFile=/opt/sftp-gateway/.env
 ExecStart=/opt/sftp-gateway/sftp-gateway /opt/sftp-gateway/config.toml
 Restart=always
-RestartSec=3
+RestartSec=5
 LimitNOFILE=65536
 
 [Install]
