@@ -194,3 +194,39 @@ export async function decryptAes256Gcm(encoded, masterKeyHex) {
   const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, ct);
   return new TextDecoder().decode(plainBuf);
 }
+
+const USERNAME_BODY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"; // 31 unambiguous alphanumeric chars
+
+async function usernameCheckTag(body, domain, masterKeyHex) {
+  const fullHex = await hmacHex(String(masterKeyHex || "").trim(), `${domain}:${body}`);
+  return fullHex.slice(0, 6);
+}
+
+/**
+ * Generate a 14-char pure lowercase alphanumeric username with an embedded 6-char HMAC-SHA256 check tag.
+ * Format: <8 random [a-z0-9]><6 hex HMAC tag> (no recognizable prefix).
+ */
+export async function generateChecksummedUsername(domain, masterKeyHex) {
+  if (!masterKeyHex) throw new Error("APP_MASTER_KEY secret is not configured on Worker");
+  const rnd = crypto.getRandomValues(new Uint8Array(8));
+  let body = "";
+  for (const b of rnd) {
+    body += USERNAME_BODY_ALPHABET[b % USERNAME_BODY_ALPHABET.length];
+  }
+  const tag = await usernameCheckTag(body, domain, masterKeyHex);
+  return body + tag;
+}
+
+/**
+ * Fast cryptographic checksum verification for a 14-char alphanumeric username.
+ * Rejects common guessed names (e.g. admin, root) before touching password comparison.
+ */
+export async function verifyChecksummedUsername(username, domain, masterKeyHex) {
+  if (!masterKeyHex) return false;
+  const s = String(username || "").trim();
+  if (!/^[a-z0-9]{14}$/.test(s)) return false;
+  const body = s.slice(0, 8);
+  const tag = s.slice(8, 14);
+  const expected = await usernameCheckTag(body, domain, masterKeyHex);
+  return constantTimeEqual(tag, expected);
+}

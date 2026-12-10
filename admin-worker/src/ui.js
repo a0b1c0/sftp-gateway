@@ -154,8 +154,12 @@ export function renderLoginHtml(opts = {}) {
       }
       <form onsubmit="handleLogin(event)">
         <div class="field">
+          <label for="loginUser">管理员用户名</label>
+          <input id="loginUser" type="text" placeholder="输入带校验位的管理员用户名" autocomplete="username" ${hasPasskeys ? "" : "autofocus"} required />
+        </div>
+        <div class="field">
           <label for="loginToken">管理员口令</label>
-          <input id="loginToken" type="password" placeholder="粘贴管理员口令" autocomplete="current-password" ${hasPasskeys ? "" : "autofocus"} required />
+          <input id="loginToken" type="password" placeholder="粘贴管理员口令" autocomplete="current-password" required />
         </div>
         <button id="loginBtn" type="submit" class="btn ${hasPasskeys ? "btn-ghost" : "btn-primary"} btn-full">口令登录</button>
       </form>
@@ -238,12 +242,14 @@ export function renderLoginHtml(opts = {}) {
 
     async function handleLogin(ev) {
       ev.preventDefault();
+      const userInput = document.getElementById("loginUser");
       const input = document.getElementById("loginToken");
       const errBox = document.getElementById("loginErr");
       const btn = document.getElementById("loginBtn");
+      const username = userInput.value.trim();
       const token = input.value.trim();
       errBox.classList.add("hidden");
-      if (!token) return;
+      if (!username || !token) return;
 
       btn.disabled = true;
       btn.textContent = "正在验证...";
@@ -252,7 +258,7 @@ export function renderLoginHtml(opts = {}) {
           method: "POST",
           credentials: "same-origin",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ token }),
+          body: JSON.stringify({ username, token }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -1516,7 +1522,12 @@ export function renderAppHtml(opts = {}) {
             </div>
           </div>
           <div class="form-row">
-            <div class="field"><label>用户名 *</label><input id="f_name" placeholder="例如 sftp_in / partner_a" /></div>
+            <div class="field"><label>用户名 *（默认自动生成 14 位带校验位账号）</label>
+              <div class="pass-row">
+                <input id="f_name" placeholder="正在生成..." />
+                <button type="button" class="btn btn-ghost btn-sm" onclick="genSafeUsername('f_name')">重生成</button>
+              </div>
+            </div>
             <div class="field"><label>登录密码（仅公钥可留空）</label>
               <div class="pass-row">
                 <input id="f_pass" type="password" placeholder="设置密码" />
@@ -1649,6 +1660,23 @@ export function renderAppHtml(opts = {}) {
       }
 
       document.getElementById("modalBackdrop").classList.remove("hidden");
+      if (CURRENT_TAB === "users") {
+        genSafeUsername("f_name", true);
+      }
+    }
+
+    async function genSafeUsername(inputId, silent = false) {
+      const el = document.getElementById(inputId);
+      if (!el) return;
+      try {
+        const data = await api("/api/users/generate-username", { method: "POST" });
+        if (data?.username) {
+          el.value = data.username;
+          if (!silent) toast("已生成带校验位用户名");
+        }
+      } catch (e) {
+        if (!silent) toast("生成失败：" + e.message, "err");
+      }
     }
 
     function closeModal() {

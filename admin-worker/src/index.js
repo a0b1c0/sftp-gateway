@@ -2,9 +2,11 @@ import {
   constantTimeEqual,
   decryptAes256Gcm,
   encryptAes256Gcm,
+  generateChecksummedUsername,
   hashPassword,
   newId,
   signSessionCookie,
+  verifyChecksummedUsername,
   verifySessionCookie,
 } from "./crypto.js";
 import { uuidBlob, xsqldQuery } from "./xsqld.js";
@@ -342,21 +344,51 @@ export default {
       }
     }
 
-    // Login: validate ADMIN_TOKEN and issue signed HttpOnly Cookie
+    // Login: two-stage check (1. HMAC checksum on username, 2. constant-time username + ADMIN_TOKEN)
     if (pathname === "/api/login" && method === "POST") {
       if (request.headers.get("origin") && !isSameOrigin(request, url)) {
         return json({ error: "bad_origin" }, 403);
       }
       const body = await request.json().catch(() => ({}));
+      const username = String(body.username || "").trim();
       const token = String(body.token || "").trim();
-      if (!env.ADMIN_TOKEN || !constantTimeEqual(token, env.ADMIN_TOKEN)) {
+
+      if (!env.ADMIN_TOKEN) {
+        return json({ error: "服务未配置管理员口令" }, 503);
+      }
+
+      // Stage 1: if ADMIN_USERNAME is configured, verify embedded HMAC checksum FIRST
+      if (env.ADMIN_USERNAME) {
+        const checksumOk = await verifyChecksummedUsername(username, "admin-user-v1", env.APP_MASTER_KEY);
+        if (!checksumOk) {
+          await writeAdminAudit(env, request, {
+            action: "login",
+            path: "/api/login",
+            status: "denied",
+            detail: `method=password, invalid username checksum (input=${username.slice(0, 24)})`,
+          });
+          return json({ error: "用户名或口令无效" }, 401);
+        }
+        if (!constantTimeEqual(username, env.ADMIN_USERNAME)) {
+          await writeAdminAudit(env, request, {
+            action: "login",
+            path: "/api/login",
+            status: "denied",
+            detail: "method=password, unknown checksummed username",
+          });
+          return json({ error: "用户名或口令无效" }, 401);
+        }
+      }
+
+      // Stage 2: constant-time ADMIN_TOKEN verification
+      if (!constantTimeEqual(token, env.ADMIN_TOKEN)) {
         await writeAdminAudit(env, request, {
           action: "login",
           path: "/api/login",
           status: "denied",
           detail: "method=password, invalid token",
         });
-        return json({ error: "口令无效" }, 401);
+        return json({ error: "用户名或口令无效" }, 401);
       }
       const cookieVal = await signSessionCookie(env.ADMIN_TOKEN, SESSION_TTL_SECS);
       await writeAdminAudit(env, request, {
@@ -403,6 +435,11 @@ export default {
       const now = Date.now();
 
       // ---------------- Users ----------------
+      if (pathname === "/api/users/generate-username" && method === "POST") {
+        const username = await generateChecksummedUsername("sftp-user-v1", env.APP_MASTER_KEY);
+        return json({ username });
+      }
+
       if (pathname === "/api/users" && method === "GET") {
         const { rows } = await xsqldQuery(
           env,
@@ -817,13 +854,14 @@ export default {
       if (pathname === "/api/passkeys/register/options" && method === "POST") {
         const { rows } = await xsqldQuery(env, "SELECT credential_id FROM admin_passkeys");
         const challenge = await issueChallenge(env, "register");
+        const rpUser = env.ADMIN_USERNAME || "admin";
         return json({
           challenge,
           rp: { id: url.hostname, name: "SFTP Gateway Admin" },
           user: {
             id: "YWRtaW4", // base64url("admin")
-            name: "admin@" + url.hostname,
-            displayName: "Gateway Admin",
+            name: rpUser + "@" + url.hostname,
+            displayName: rpUser,
           },
           pubKeyCredParams: [
             { type: "public-key", alg: -7 },
