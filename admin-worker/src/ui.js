@@ -790,7 +790,7 @@ export function renderAppHtml(opts = {}) {
 
         <section id="sec-bans" class="card hidden">
           <div class="card-head">
-            <h3>IP 封禁列表 <span class="sub-hint">连续 5 次认证失败自动递进封禁（10m → 1h → 24h → 7d → 30d），手动封禁/解封 15 秒内同步至网关</span></h3>
+            <h3>IP 封禁列表 <span class="sub-hint">连续 5 次认证失败自动递进封禁（10m → 1h → 24h → 7d → 30d），手动封禁/解封实时通知网关生效</span></h3>
           </div>
           <div class="table-wrap">
             <table>
@@ -1677,7 +1677,7 @@ export function renderAppHtml(opts = {}) {
               reason: document.getElementById("f_breason").value.trim(),
             }),
           });
-          toast("已封禁 IP（15 秒内同步至网关）");
+          toast("已封禁 IP 并实时通知网关生效");
         } else if (CURRENT_TAB === "passkeys") {
           if (!window.PublicKeyCredential) throw new Error("当前浏览器不支持 Passkey");
           const pkName = (document.getElementById("f_pkname").value || "").trim() || "Passkey 设备";

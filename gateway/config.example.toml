@@ -41,3 +41,14 @@ ftps_required = false
 enabled = true
 poll_interval_secs = 15
 max_concurrency = 3
+
+[reload]
+# Optional internal HTTPS endpoint (POST /internal/reload) for instant cache refresh
+# triggered by admin-worker. Authenticated via SHA-256("sftp-gateway-reload-v1:" + APP_MASTER_KEY).
+enabled = false
+listen_addr = "0.0.0.0:8443"
+# Leave empty to reuse [ftp] ftps_cert_path / ftps_key_path
+tls_cert_path = ""
+tls_key_path = ""
+# Periodic fallback sync interval in seconds (default: 3600 = 1 hour)
+fallback_sync_secs = 3600

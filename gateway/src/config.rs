@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub ftp: FtpConfig,
     #[serde(default)]
     pub delivery: DeliveryConfig,
+    #[serde(default)]
+    pub reload: ReloadConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,6 +147,39 @@ fn default_max_concurrency() -> usize {
     3
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReloadConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_reload_listen")]
+    pub listen_addr: String,
+    #[serde(default)]
+    pub tls_cert_path: String,
+    #[serde(default)]
+    pub tls_key_path: String,
+    #[serde(default = "default_fallback_sync_secs")]
+    pub fallback_sync_secs: u64,
+}
+
+impl Default for ReloadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: default_reload_listen(),
+            tls_cert_path: String::new(),
+            tls_key_path: String::new(),
+            fallback_sync_secs: default_fallback_sync_secs(),
+        }
+    }
+}
+
+fn default_reload_listen() -> String {
+    "0.0.0.0:8443".to_string()
+}
+fn default_fallback_sync_secs() -> u64 {
+    3600
+}
+
 impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let raw = fs::read_to_string(path.as_ref())
@@ -194,6 +229,16 @@ impl AppConfig {
         if let Ok(v) = env::var("FTP_PASSIVE_HOST") {
             if !v.is_empty() {
                 cfg.ftp.passive_host = v;
+            }
+        }
+        if let Ok(v) = env::var("RELOAD_ENABLED") {
+            if !v.is_empty() {
+                cfg.reload.enabled = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+            }
+        }
+        if let Ok(v) = env::var("RELOAD_LISTEN_ADDR") {
+            if !v.is_empty() {
+                cfg.reload.listen_addr = v;
             }
         }
 

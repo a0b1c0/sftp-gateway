@@ -86,35 +86,75 @@ async fn main() -> Result<()> {
     let auth = AuthService::new(db.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone());
 
-    // Initial load of active IP bans from XSQLD into memory
-    match db.list_active_ip_bans().await {
-        Ok(bans) => {
-            let count = bans.len();
-            auth.ban_guard().sync_from_db(bans);
-            tracing::info!(count, "loaded active IP bans from XSQLD");
+    // Preload all users, path rules, and active IP bans into memory on boot
+    match auth.reload_from_db().await {
+        Ok((users, bans)) => {
+            tracing::info!(users, bans, "preloaded users and active IP bans into memory");
         }
         Err(e) => {
-            tracing::warn!(error = %e, "failed to load initial IP bans from XSQLD");
+            tracing::warn!(error = %e, "failed to preload auth cache from XSQLD on boot");
         }
     }
 
     let mut handles = Vec::new();
 
-    // Sync IP bans from XSQLD every 15s so admin manual bans/unbans take effect without restart
+    // Periodic fallback sync from XSQLD (default: every 1 hour)
     {
-        let sync_db = db.clone();
-        let sync_guard = auth.ban_guard().clone();
+        let fallback_secs = cfg.reload.fallback_sync_secs.max(60);
+        let sync_auth = auth.clone();
         handles.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(fallback_secs));
             interval.tick().await; // skip immediate first tick
             loop {
                 interval.tick().await;
-                match sync_db.list_active_ip_bans().await {
-                    Ok(bans) => sync_guard.sync_from_db(bans),
-                    Err(e) => tracing::warn!(error = %e, "failed to sync IP bans from XSQLD"),
+                match sync_auth.reload_from_db().await {
+                    Ok((users, bans)) => {
+                        tracing::info!(users, bans, "periodic fallback auth cache sync completed");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "periodic fallback auth cache sync failed");
+                    }
                 }
             }
         }));
+    }
+
+    // Optional internal HTTPS reload webhook for instant cache invalidation from admin-worker
+    if cfg.reload.enabled {
+        let cert_path = if !cfg.reload.tls_cert_path.is_empty() {
+            cfg.reload.tls_cert_path.clone()
+        } else {
+            cfg.ftp.ftps_cert_path.clone()
+        };
+        let key_path = if !cfg.reload.tls_key_path.is_empty() {
+            cfg.reload.tls_key_path.clone()
+        } else {
+            cfg.ftp.ftps_key_path.clone()
+        };
+        if let Some(mk) = master_key.as_deref() {
+            if !cert_path.is_empty() && !key_path.is_empty() {
+                let token = server::reload::derive_reload_token(mk);
+                let listen_addr = cfg.reload.listen_addr.clone();
+                let r_auth = auth.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Err(e) = server::reload::run_reload_server(
+                        listen_addr,
+                        cert_path,
+                        key_path,
+                        token,
+                        r_auth,
+                    )
+                    .await
+                    {
+                        tracing::error!(error = %e, "internal reload webhook failed");
+                    }
+                }));
+            } else {
+                tracing::warn!("reload webhook enabled but TLS cert/key paths are empty; skipping");
+            }
+        } else {
+            tracing::warn!("reload webhook enabled but APP_MASTER_KEY is not set; skipping");
+        }
     }
 
     if cfg.sftp.enabled {

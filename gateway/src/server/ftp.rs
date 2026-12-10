@@ -169,12 +169,11 @@ impl UserDetailProvider for FtpUserProvider {
         &self,
         principal: &Principal,
     ) -> Result<Self::User, UserDetailError> {
-        match self.auth.db().find_user_by_username(&principal.username).await {
-            Ok(Some(account)) => Ok(FtpUser { account }),
-            Ok(None) => Err(UserDetailError::UserNotFound {
+        match self.auth.get_cached_user(&principal.username) {
+            Some(account) => Ok(FtpUser { account }),
+            None => Err(UserDetailError::UserNotFound {
                 username: principal.username.clone(),
             }),
-            Err(e) => Err(UserDetailError::Generic(e.to_string())),
         }
     }
 }

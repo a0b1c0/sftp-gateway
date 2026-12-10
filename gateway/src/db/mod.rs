@@ -258,74 +258,73 @@ impl XsqldClient {
         Ok((rows, exec.affected_row_count))
     }
 
-    pub async fn find_user_by_username(&self, username: &str) -> Result<Option<UserAccount>> {
-        let (rows, _) = self
+    pub async fn list_all_users_with_rules(&self) -> Result<Vec<UserAccount>> {
+        let (user_rows, _) = self
             .query(
                 "SELECT id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips
-                 FROM users WHERE username = ? LIMIT 1",
-                vec![HranaArg::text(username)],
+                 FROM users",
+                vec![],
                 true,
             )
             .await?;
 
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-
-        let user_id = col_str(row, "id");
         let (rule_rows, _) = self
             .query(
-                "SELECT virtual_path, s3_prefix, permissions
-                 FROM path_rules WHERE user_id = ?",
-                vec![HranaArg::uuid_blob(&user_id)?],
+                "SELECT user_id, virtual_path, s3_prefix, permissions
+                 FROM path_rules",
+                vec![],
                 true,
             )
             .await?;
 
-        let path_rules = rule_rows
-            .iter()
-            .map(|r| {
-                let perms: HashSet<Permission> = col_str(r, "permissions")
-                    .split(',')
-                    .filter_map(Permission::parse)
-                    .collect();
-                PathRule {
-                    virtual_path: col_str(r, "virtual_path"),
-                    s3_prefix: col_str(r, "s3_prefix"),
-                    permissions: perms,
-                }
-            })
-            .collect();
+        let mut rules_by_user: HashMap<String, Vec<PathRule>> = HashMap::new();
+        for r in &rule_rows {
+            let uid = col_str(r, "user_id");
+            let perms: HashSet<Permission> = col_str(r, "permissions")
+                .split(',')
+                .filter_map(Permission::parse)
+                .collect();
+            rules_by_user.entry(uid).or_default().push(PathRule {
+                virtual_path: col_str(r, "virtual_path"),
+                s3_prefix: col_str(r, "s3_prefix"),
+                permissions: perms,
+            });
+        }
 
-        let allowed_protocols: HashSet<Protocol> = col_str(row, "allowed_protocols")
-            .split(',')
-            .filter_map(Protocol::parse)
-            .collect();
+        let mut users = Vec::with_capacity(user_rows.len());
+        for row in &user_rows {
+            let user_id = col_str(row, "id");
+            let allowed_protocols: HashSet<Protocol> = col_str(row, "allowed_protocols")
+                .split(',')
+                .filter_map(Protocol::parse)
+                .collect();
+            let ssh_public_keys: Vec<String> = col_str(row, "ssh_public_keys")
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(ToString::to_string)
+                .collect();
+            let allowed_ips: Vec<String> = col_str(row, "allowed_ips")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let path_rules = rules_by_user.remove(&user_id).unwrap_or_default();
 
-        let ssh_public_keys: Vec<String> = col_str(row, "ssh_public_keys")
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(ToString::to_string)
-            .collect();
+            users.push(UserAccount {
+                id: user_id,
+                username: col_str(row, "username"),
+                enabled: col_i64(row, "enabled") != 0,
+                allowed_protocols,
+                password_hash: col_opt_str(row, "password_hash").filter(|s| !s.is_empty()),
+                ssh_public_keys,
+                allowed_ips,
+                path_rules,
+            });
+        }
 
-        let allowed_ips: Vec<String> = col_str(row, "allowed_ips")
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-
-        Ok(Some(UserAccount {
-            id: user_id,
-            username: col_str(row, "username"),
-            enabled: col_i64(row, "enabled") != 0,
-            allowed_protocols,
-            password_hash: col_opt_str(row, "password_hash").filter(|s| !s.is_empty()),
-            ssh_public_keys,
-            allowed_ips,
-            path_rules,
-        }))
+        Ok(users)
     }
 
     pub async fn list_enabled_routes_for_user(&self, user_id: &str) -> Result<Vec<DeliveryRoute>> {

@@ -147,8 +147,38 @@ async function checkApiAuth(request, env, url) {
   return { ok: true };
 }
 
+async function deriveReloadToken(masterKeyHex) {
+  const data = new TextEncoder().encode("sftp-gateway-reload-v1:" + String(masterKeyHex || "").trim());
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function notifyGatewayReload(ctx, env) {
+  const reloadUrl =
+    env.GATEWAY_RELOAD_URL ||
+    (env.GATEWAY_HOST && env.GATEWAY_HOST !== "your-gateway-host"
+      ? `https://${env.GATEWAY_HOST}:8443/internal/reload`
+      : "");
+  if (!reloadUrl || !env.APP_MASTER_KEY) return;
+  const task = (async () => {
+    try {
+      const token = await deriveReloadToken(env.APP_MASTER_KEY);
+      await fetch(reloadUrl, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Non-fatal: gateway also performs 1-hour fallback sync
+    }
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+  }
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const { pathname } = url;
     const method = request.method.toUpperCase();
@@ -320,6 +350,7 @@ export default {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [uuidBlob(id), username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, now, now]
         );
+        notifyGatewayReload(ctx, env);
         return json({ id, username }, 201);
       }
 
@@ -347,6 +378,7 @@ export default {
             [enabled, allowed_protocols, ssh_public_keys, allowed_ips, note, now, uuidBlob(id)]
           );
         }
+        notifyGatewayReload(ctx, env);
         return json({ ok: true });
       }
 
@@ -354,6 +386,7 @@ export default {
         const id = userMatch[1];
         await xsqldQuery(env, "DELETE FROM path_rules WHERE user_id = ?", [uuidBlob(id)]);
         await xsqldQuery(env, "DELETE FROM users WHERE id = ?", [uuidBlob(id)]);
+        notifyGatewayReload(ctx, env);
         return json({ ok: true });
       }
 
@@ -383,6 +416,7 @@ export default {
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
           [uuidBlob(id), uuidBlob(user_id), virtual_path, s3_prefix, permissions, now, now]
         );
+        notifyGatewayReload(ctx, env);
         return json({ id }, 201);
       }
 
@@ -398,11 +432,13 @@ export default {
           "UPDATE path_rules SET virtual_path = ?, s3_prefix = ?, permissions = ?, updated_at = ? WHERE id = ?",
           [virtual_path, s3_prefix, permissions, now, uuidBlob(ruleMatch[1])]
         );
+        notifyGatewayReload(ctx, env);
         return json({ ok: true });
       }
 
       if (ruleMatch && method === "DELETE") {
         await xsqldQuery(env, "DELETE FROM path_rules WHERE id = ?", [uuidBlob(ruleMatch[1])]);
+        notifyGatewayReload(ctx, env);
         return json({ ok: true });
       }
 
@@ -792,6 +828,7 @@ export default {
           status: "ok",
           detail: `manual, duration=${durLabel}, reason=${reason}`,
         });
+        notifyGatewayReload(ctx, env);
         return json({ id, ip, banned_until }, 201);
       }
 
@@ -807,6 +844,7 @@ export default {
           status: "ok",
           detail: "manual unban",
         });
+        notifyGatewayReload(ctx, env);
         return json({ ok: true });
       }
 
