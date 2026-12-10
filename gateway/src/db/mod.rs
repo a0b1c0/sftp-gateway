@@ -686,6 +686,17 @@ impl XsqldClient {
 
     // ---------------- Secrets & Maintenance ----------------
 
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let (rows, _) = self
+            .query(
+                "SELECT value FROM gateway_settings WHERE key = ? LIMIT 1",
+                vec![HranaArg::text(key)],
+                true,
+            )
+            .await?;
+        Ok(rows.first().map(|r| col_str(r, "value")))
+    }
+
     pub async fn get_encrypted_secret(
         &self,
         key: &str,

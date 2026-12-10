@@ -81,8 +81,61 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Load dynamic port settings from XSQLD `gateway_settings` if present
+    match db.get_setting("ports").await {
+        Ok(Some(raw)) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(b) = v.get("sftp_enabled").and_then(|x| x.as_bool()) {
+                    cfg.sftp.enabled = b;
+                }
+                if let Some(p) = v.get("sftp_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                    if p > 0 {
+                        cfg.sftp.listen_addr = replace_addr_port(&cfg.sftp.listen_addr, p);
+                    }
+                }
+                if let Some(b) = v.get("ftp_enabled").and_then(|x| x.as_bool()) {
+                    cfg.ftp.enabled = b;
+                }
+                if let Some(p) = v.get("ftp_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                    if p > 0 {
+                        cfg.ftp.listen_addr = replace_addr_port(&cfg.ftp.listen_addr, p);
+                    }
+                }
+                if let (Some(ps), Some(pe)) = (
+                    v.get("pasv_start").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()),
+                    v.get("pasv_end").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()),
+                ) {
+                    if ps >= 1024 && pe >= ps && pe - ps <= 9 {
+                        cfg.ftp.passive_port_start = ps;
+                        cfg.ftp.passive_port_end = pe;
+                    }
+                }
+                if let Some(p) = v.get("reload_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                    if p >= 1024 {
+                        cfg.reload.listen_addr = replace_addr_port(&cfg.reload.listen_addr, p);
+                    }
+                }
+                tracing::info!(
+                    sftp = %cfg.sftp.listen_addr,
+                    sftp_enabled = cfg.sftp.enabled,
+                    ftp = %cfg.ftp.listen_addr,
+                    ftp_enabled = cfg.ftp.enabled,
+                    pasv_start = cfg.ftp.passive_port_start,
+                    pasv_end = cfg.ftp.passive_port_end,
+                    reload = %cfg.reload.listen_addr,
+                    "applied dynamic port settings from XSQLD"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load gateway_settings[ports] from XSQLD, using config.toml");
+        }
+    }
+
     let op = build_s3_operator(&cfg.s3)?;
     let delivery_notify = Arc::new(Notify::new());
+    let shutdown_notify = Arc::new(Notify::new());
     let auth = AuthService::new(db.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone());
 
@@ -136,6 +189,7 @@ async fn main() -> Result<()> {
                 let token = server::reload::derive_reload_token(mk);
                 let listen_addr = cfg.reload.listen_addr.clone();
                 let r_auth = auth.clone();
+                let r_shutdown = shutdown_notify.clone();
                 handles.push(tokio::spawn(async move {
                     if let Err(e) = server::reload::run_reload_server(
                         listen_addr,
@@ -143,6 +197,7 @@ async fn main() -> Result<()> {
                         key_path,
                         token,
                         r_auth,
+                        r_shutdown,
                     )
                     .await
                     {
@@ -195,10 +250,24 @@ async fn main() -> Result<()> {
         }));
     }
 
-    tokio::signal::ctrl_c().await?;
-    tracing::info!("shutting down sftp-gateway");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("received ctrl-c, shutting down sftp-gateway");
+        }
+        _ = shutdown_notify.notified() => {
+            tracing::info!("received restart signal via webhook, exiting cleanly for systemd restart");
+        }
+    }
     for h in handles {
         h.abort();
     }
     Ok(())
+}
+
+fn replace_addr_port(addr: &str, new_port: u16) -> String {
+    if let Some((host, _)) = addr.rsplit_once(':') {
+        format!("{host}:{new_port}")
+    } else {
+        format!("0.0.0.0:{new_port}")
+    }
 }

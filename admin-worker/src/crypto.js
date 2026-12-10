@@ -167,3 +167,30 @@ export async function encryptAes256Gcm(plaintext, masterKeyHex) {
   const buf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, enc);
   return `aes256gcm$${toBase64(nonce)}$${toBase64(new Uint8Array(buf))}`;
 }
+
+/**
+ * Decrypt AES-256-GCM string (`aes256gcm$<nonce_b64>$<ct_b64>`) in memory.
+ */
+export async function decryptAes256Gcm(encoded, masterKeyHex) {
+  if (!encoded || !String(encoded).startsWith("aes256gcm$")) {
+    throw new Error("unsupported encrypted secret format");
+  }
+  if (!masterKeyHex) {
+    throw new Error("APP_MASTER_KEY secret is not configured on Worker");
+  }
+  const parts = String(encoded).slice("aes256gcm$".length).split("$");
+  if (parts.length !== 2) throw new Error("malformed aes256gcm payload");
+  const nonce = base64ToBytes(parts[0]);
+  const ct = base64ToBytes(parts[1]);
+  if (nonce.length !== 12) throw new Error("invalid AES-GCM nonce length");
+  const keyBytes = hexToBytes(masterKeyHex);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "AES-GCM" },
+    false,
+    ["decrypt"]
+  );
+  const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, ct);
+  return new TextDecoder().decode(plainBuf);
+}

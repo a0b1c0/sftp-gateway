@@ -1,5 +1,6 @@
 import {
   constantTimeEqual,
+  decryptAes256Gcm,
   encryptAes256Gcm,
   hashPassword,
   newId,
@@ -8,6 +9,14 @@ import {
 } from "./crypto.js";
 import { uuidBlob, xsqldQuery } from "./xsqld.js";
 import { renderAppHtml, renderLoginHtml } from "./ui.js";
+import {
+  DEFAULT_PORTS,
+  addMissingManagedRules,
+  buildDesiredManagedRules,
+  listManagedFirewallRules,
+  pruneObsoleteManagedRules,
+  validatePortConfig,
+} from "./upcloud.js";
 import {
   issueChallenge,
   verifyAuthentication,
@@ -153,21 +162,56 @@ async function deriveReloadToken(masterKeyHex) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function loadGatewayPorts(env) {
+  try {
+    const { rows } = await xsqldQuery(
+      env,
+      "SELECT value FROM gateway_settings WHERE key = 'ports' LIMIT 1"
+    );
+    if (rows?.[0]?.value) {
+      return { ...DEFAULT_PORTS, ...JSON.parse(rows[0].value) };
+    }
+  } catch {
+    // Fall back to defaults if table/row missing
+  }
+  return { ...DEFAULT_PORTS };
+}
+
+async function loadUpcloudFirewallCred(env) {
+  if (!env.APP_MASTER_KEY) return null;
+  const { rows } = await xsqldQuery(
+    env,
+    "SELECT ciphertext FROM app_secrets WHERE key = 'upcloud_firewall' LIMIT 1"
+  ).catch(() => ({ rows: [] }));
+  const ct = rows?.[0]?.ciphertext;
+  if (!ct) return null;
+  const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY);
+  const parsed = JSON.parse(plain);
+  if (!parsed?.server_uuid || !parsed?.auth_header) return null;
+  return parsed;
+}
+
+async function callGatewayWebhook(env, port, path = "/internal/reload") {
+  const host = env.GATEWAY_HOST;
+  if (!host || host === "your-gateway-host" || !env.APP_MASTER_KEY) return false;
+  const url = env.GATEWAY_RELOAD_URL && path === "/internal/reload" && port === DEFAULT_PORTS.reload_port
+    ? env.GATEWAY_RELOAD_URL
+    : `https://${host}:${port}${path}`;
+  const token = await deriveReloadToken(env.APP_MASTER_KEY);
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(5000),
+  });
+  return res.ok;
+}
+
 function notifyGatewayReload(ctx, env) {
-  const reloadUrl =
-    env.GATEWAY_RELOAD_URL ||
-    (env.GATEWAY_HOST && env.GATEWAY_HOST !== "your-gateway-host"
-      ? `https://${env.GATEWAY_HOST}:8443/internal/reload`
-      : "");
-  if (!reloadUrl || !env.APP_MASTER_KEY) return;
+  if (!env.APP_MASTER_KEY) return;
   const task = (async () => {
     try {
-      const token = await deriveReloadToken(env.APP_MASTER_KEY);
-      await fetch(reloadUrl, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(5000),
-      });
+      const ports = await loadGatewayPorts(env);
+      await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
     } catch {
       // Non-fatal: gateway also performs 1-hour fallback sync
     }
@@ -187,10 +231,12 @@ export default {
     if ((pathname === "/" || pathname === "/index.html") && method === "GET") {
       const authed = await isAuthenticatedCookie(request, env, url);
       if (authed) {
+        const ports = await loadGatewayPorts(env);
         return htmlResp(
           renderAppHtml({
             gatewayHost: env.GATEWAY_HOST || "your-gateway-host",
             bucketLabel: env.S3_BUCKET_LABEL || "your-bucket/sftp/",
+            ports,
           })
         );
       }
@@ -846,6 +892,100 @@ export default {
         });
         notifyGatewayReload(ctx, env);
         return json({ ok: true });
+      }
+
+      // ---------------- Gateway Ports & UpCloud Firewall ----------------
+      if (pathname === "/api/gateway-ports" && method === "GET") {
+        const ports = await loadGatewayPorts(env);
+        const cred = await loadUpcloudFirewallCred(env).catch(() => null);
+        let managed_rules = [];
+        let firewall_error = "";
+        if (cred) {
+          try {
+            managed_rules = await listManagedFirewallRules(cred);
+          } catch (e) {
+            firewall_error = e?.message || String(e);
+          }
+        }
+        return json({
+          ports,
+          firewall_linked: Boolean(cred),
+          managed_rules,
+          firewall_error,
+        });
+      }
+
+      if (pathname === "/api/gateway-ports" && method === "PUT") {
+        const body = await request.json();
+        let nextPorts;
+        try {
+          nextPorts = validatePortConfig(body);
+        } catch (e) {
+          return json({ error: e.message }, 400);
+        }
+
+        const oldPorts = await loadGatewayPorts(env);
+        const cred = await loadUpcloudFirewallCred(env).catch(() => null);
+        const desired = buildDesiredManagedRules(nextPorts);
+
+        // 1. Add new UpCloud firewall rules FIRST (safe add-before-delete)
+        if (cred) {
+          await addMissingManagedRules(cred, desired);
+        }
+
+        // 2. Persist new ports to XSQLD gateway_settings
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO gateway_settings (id, key, value, updated_at) VALUES (?, 'ports', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          [uuidBlob(id), JSON.stringify(nextPorts), now]
+        );
+
+        // 3. Trigger graceful gateway restart via old reload port
+        let restarted = false;
+        try {
+          restarted = await callGatewayWebhook(env, oldPorts.reload_port, "/internal/restart");
+        } catch {
+          restarted = false;
+        }
+
+        // 4. Verify gateway came back up on new reload port
+        let verified = false;
+        for (let i = 0; i < 4; i++) {
+          await new Promise((r) => setTimeout(r, i === 0 ? 2200 : 1200));
+          try {
+            if (await callGatewayWebhook(env, nextPorts.reload_port, "/internal/reload")) {
+              verified = true;
+              break;
+            }
+          } catch {
+            // Retry while systemd restarts gateway
+          }
+        }
+
+        // 5. ONLY prune obsolete [sftp-gw-managed] firewall rules after verifying new port is live
+        let pruned = false;
+        if (cred && verified) {
+          await pruneObsoleteManagedRules(cred, desired);
+          pruned = true;
+        }
+
+        await writeAdminAudit(env, request, {
+          action: "ports_update",
+          path: `sftp:${nextPorts.sftp_enabled ? nextPorts.sftp_port : "off"},ftp:${nextPorts.ftp_enabled ? nextPorts.ftp_port : "off"}`,
+          status: verified ? "ok" : "warn",
+          detail: `pasv=${nextPorts.pasv_start}-${nextPorts.pasv_end}, reload=${nextPorts.reload_port}, fw_synced=${Boolean(cred)}, restarted=${restarted}, verified=${verified}, pruned=${pruned}`,
+        });
+
+        return json({
+          ok: true,
+          ports: nextPorts,
+          firewall_synced: Boolean(cred),
+          restarted,
+          verified,
+          pruned,
+        });
       }
 
       // ---------------- Audit Logs ----------------

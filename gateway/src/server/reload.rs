@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
 
@@ -98,6 +99,7 @@ pub async fn run_reload_server(
     key_path: String,
     expected_token: String,
     auth: AuthService,
+    shutdown: Arc<Notify>,
 ) -> Result<()> {
     let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
     let listener = TcpListener::bind(&listen_addr)
@@ -119,9 +121,10 @@ pub async fn run_reload_server(
         let acceptor = acceptor.clone();
         let expected = expected.clone();
         let auth = auth.clone();
+        let shutdown = shutdown.clone();
 
         tokio::spawn(async move {
-            let fut = handle_conn(tcp, acceptor, &expected, auth);
+            let fut = handle_conn(tcp, acceptor, &expected, auth, shutdown);
             if let Err(e) = timeout(Duration::from_secs(10), fut).await {
                 tracing::debug!(%peer, error = %e, "reload webhook connection timed out");
             }
@@ -134,6 +137,7 @@ async fn handle_conn(
     acceptor: TlsAcceptor,
     expected_token: &str,
     auth: AuthService,
+    shutdown: Arc<Notify>,
 ) {
     let Ok(mut stream) = acceptor.accept(tcp).await else {
         return;
@@ -173,12 +177,19 @@ async fn handle_conn(
         }
     }
 
-    let (status, body) = if method != "POST" || path != "/internal/reload" {
+    let mut trigger_restart = false;
+    let (status, body) = if method != "POST"
+        || (path != "/internal/reload" && path != "/internal/restart")
+    {
         ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
     } else {
         let token = auth_header.strip_prefix("Bearer ").unwrap_or("").trim();
         if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
             ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
+        } else if path == "/internal/restart" {
+            tracing::info!("accepted graceful restart request via webhook");
+            trigger_restart = true;
+            ("200 OK", r#"{"ok":true,"restarting":true}"#.to_string())
         } else {
             match auth.reload_from_db().await {
                 Ok((users, bans)) => {
@@ -205,6 +216,11 @@ async fn handle_conn(
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.shutdown().await;
+
+    if trigger_restart {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        shutdown.notify_one();
+    }
 }
 
 #[cfg(test)]

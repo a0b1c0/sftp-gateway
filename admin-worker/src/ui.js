@@ -274,6 +274,9 @@ export function renderLoginHtml(opts = {}) {
 export function renderAppHtml(opts = {}) {
   const gatewayHost = String(opts.gatewayHost || "your-gateway-host").replace(/["'\\<>]/g, "");
   const bucketLabel = String(opts.bucketLabel || "your-bucket/sftp/").replace(/["'\\<>]/g, "");
+  const ports = opts.ports || { sftp_enabled: true, sftp_port: 2222, ftp_enabled: true, ftp_port: 21, pasv_start: 50000, pasv_end: 50009, reload_port: 8443 };
+  const sftpPort = Number(ports.sftp_port || 2222);
+  const ftpPort = Number(ports.ftp_port || 21);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -669,6 +672,9 @@ export function renderAppHtml(opts = {}) {
         <button class="nav-item" data-tab="bans" onclick="switchTab('bans')">
           <span>IP 封禁</span><span id="cnt-bans" class="nav-badge">0</span>
         </button>
+        <button class="nav-item" data-tab="ports" onclick="switchTab('ports')">
+          <span>端口与防火墙</span><span id="cnt-ports" class="nav-badge">0</span>
+        </button>
         <button class="nav-item" data-tab="passkeys" onclick="switchTab('passkeys')">
           <span>Passkey 安全</span><span id="cnt-passkeys" class="nav-badge">0</span>
         </button>
@@ -694,8 +700,8 @@ export function renderAppHtml(opts = {}) {
           <div class="guide-top">
             <div class="guide-endpoints">
               <strong style="font-size:13px">对外传输入口（给合作方连接）</strong>
-              <span class="ep-pill" onclick="copyText('${gatewayHost}:2222', '已复制 SFTP 地址')" title="点击复制">SFTP：<code>${gatewayHost}:2222</code></span>
-              <span class="ep-pill" onclick="copyText('${gatewayHost}:21', '已复制 FTPS/FTP 地址')" title="点击复制">FTPS / FTP：<code>${gatewayHost}:21</code></span>
+              <span id="epSftpPill" class="ep-pill" onclick="copyText('${gatewayHost}:' + GATEWAY_PORTS.sftp_port, '已复制 SFTP 地址')" title="点击复制">SFTP：<code id="epSftpCode">${gatewayHost}:${sftpPort}</code></span>
+              <span id="epFtpPill" class="ep-pill" onclick="copyText('${gatewayHost}:' + GATEWAY_PORTS.ftp_port, '已复制 FTPS/FTP 地址')" title="点击复制">FTPS / FTP：<code id="epFtpCode">${gatewayHost}:${ftpPort}</code></span>
             </div>
             <span style="font-size:11px;color:var(--muted)">当前后台仅限内部管理，与外部传输入口隔离</span>
           </div>
@@ -800,6 +806,49 @@ export function renderAppHtml(opts = {}) {
           </div>
         </section>
 
+        <section id="sec-ports" class="card hidden">
+          <div class="card-head">
+            <h3>端口配置与 UpCloud 防火墙自动联动 <span id="fwLinkBadge" class="badge badge-gray">检测中</span></h3>
+            <button id="savePortsBtn" class="btn btn-primary btn-sm" onclick="saveGatewayPorts()">保存并同步防火墙</button>
+          </div>
+          <div style="padding:18px 20px">
+            <p style="margin:0 0 16px;font-size:12px;color:var(--muted);line-height:1.6">
+              修改后将自动执行：<b>先放行新单端口 → 平滑重启网关绑定新端口 → 校验生效后再移除旧规则</b>（仅管理带 <code>[sftp-gw-managed]</code> 标记的规则，绝不触碰 SSH/80 等系统规则；PASV 连续端口硬限制最多 10 个）。
+            </p>
+            <div class="form-row">
+              <div class="field">
+                <label><input id="p_sftp_en" type="checkbox" style="width:auto;margin-right:6px" />启用 SFTP 服务</label>
+                <input id="p_sftp" type="number" min="1" max="65535" placeholder="2222" />
+              </div>
+              <div class="field">
+                <label><input id="p_ftp_en" type="checkbox" style="width:auto;margin-right:6px" />启用 FTP / FTPS 服务</label>
+                <input id="p_ftp" type="number" min="1" max="65535" placeholder="21" />
+              </div>
+              <div class="field">
+                <label>内部 HTTPS 重载回调端口（1024-65535）</label>
+                <input id="p_reload" type="number" min="1024" max="65535" placeholder="8443" />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label>FTP PASV 起始端口（仅启用 FTP 时放行）</label>
+                <input id="p_pasv_s" type="number" min="1024" max="65535" placeholder="50000" oninput="updatePasvHint()" />
+              </div>
+              <div class="field">
+                <label>FTP PASV 结束端口 <span id="pasvCountHint" style="color:var(--primary);font-weight:600"></span></label>
+                <input id="p_pasv_e" type="number" min="1024" max="65535" placeholder="50009" oninput="updatePasvHint()" />
+              </div>
+            </div>
+          </div>
+          <div class="card-head" style="border-top:1px solid var(--border)"><h3>当前 UpCloud 防火墙受管规则（仅显示 <code>[sftp-gw-managed]</code>）</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>位置</th><th>协议</th><th>放行端口</th><th>规则标识</th></tr></thead>
+              <tbody id="tb-ports"></tbody>
+            </table>
+          </div>
+        </section>
+
         <section id="sec-passkeys" class="card hidden">
           <div class="card-head"><h3>已绑定的 Passkey / 生物识别设备（当前域名专属）</h3></div>
           <div class="table-wrap">
@@ -836,7 +885,8 @@ export function renderAppHtml(opts = {}) {
     let EDIT_CONTEXT = null; // { kind: "user"|"rule"|"target"|"route"|"pull", id }
     let SELECTED_ROLE_PRESET = "none";
     const GATEWAY_HOST = "${gatewayHost}";
-    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], passkeys: [] };
+    let GATEWAY_PORTS = { sftp_enabled: ${Boolean(ports.sftp_enabled)}, sftp_port: ${sftpPort}, ftp_enabled: ${Boolean(ports.ftp_enabled)}, ftp_port: ${ftpPort}, pasv_start: ${Number(ports.pasv_start || 50000)}, pasv_end: ${Number(ports.pasv_end || 50009)}, reload_port: ${Number(ports.reload_port || 8443)} };
+    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], portsInfo: null, passkeys: [] };
 
     const TAB_META = {
       users:    { title: "登录账号",     action: "+ 新建账号" },
@@ -847,6 +897,7 @@ export function renderAppHtml(opts = {}) {
       jobs:     { title: "投递任务",     action: "+ 手动触发投递" },
       logs:     { title: "审计日志",     action: null },
       bans:     { title: "IP 封禁",      action: "+ 手动封禁 IP" },
+      ports:    { title: "端口与防火墙", action: null },
       passkeys: { title: "Passkey 安全", action: "+ 绑定本机 Passkey" },
     };
 
@@ -918,7 +969,7 @@ export function renderAppHtml(opts = {}) {
 
     async function refreshAll(showToast = false) {
       try {
-        const [u, r, t, rt, p, j, l, b, pk] = await Promise.all([
+        const [u, r, t, rt, p, j, l, b, gp, pk] = await Promise.all([
           api("/api/users"),
           api("/api/path-rules"),
           api("/api/targets"),
@@ -927,8 +978,10 @@ export function renderAppHtml(opts = {}) {
           api("/api/jobs"),
           api("/api/audit-logs"),
           api("/api/ip-bans"),
+          api("/api/gateway-ports"),
           api("/api/passkeys"),
         ]);
+        if (gp?.ports) GATEWAY_PORTS = gp.ports;
         STATE = {
           users: u.users || [],
           rules: r.path_rules || [],
@@ -938,6 +991,7 @@ export function renderAppHtml(opts = {}) {
           jobs: j.jobs || [],
           logs: l.logs || [],
           bans: b.bans || [],
+          portsInfo: gp || null,
           passkeys: pk.passkeys || [],
         };
         renderAll();
@@ -963,7 +1017,13 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
       document.getElementById("cnt-logs").textContent = STATE.logs.length;
       document.getElementById("cnt-bans").textContent = STATE.bans.length;
+      document.getElementById("cnt-ports").textContent = (STATE.portsInfo?.managed_rules || []).length;
       document.getElementById("cnt-passkeys").textContent = STATE.passkeys.length;
+
+      const sftpCode = document.getElementById("epSftpCode");
+      const ftpCode = document.getElementById("epFtpCode");
+      if (sftpCode) sftpCode.textContent = GATEWAY_PORTS.sftp_enabled ? (GATEWAY_HOST + ":" + GATEWAY_PORTS.sftp_port) : "已停用";
+      if (ftpCode) ftpCode.textContent = GATEWAY_PORTS.ftp_enabled ? (GATEWAY_HOST + ":" + GATEWAY_PORTS.ftp_port) : "已停用";
 
       document.getElementById("kpi-users").textContent = STATE.users.filter((x) => x.enabled).length + " / " + STATE.users.length;
       document.getElementById("kpi-rules").textContent = STATE.rules.length;
@@ -1109,7 +1169,95 @@ export function renderAppHtml(opts = {}) {
           </tr>\`).join("")
         : '<tr><td colspan="6" class="empty">尚未绑定 Passkey，点击右上角「+ 绑定本机 Passkey」开启 Touch ID / 面容 / 硬件密钥登录</td></tr>';
 
+      renderPortsPanel();
       renderLogs();
+    }
+
+    function updatePasvHint() {
+      const s = Number(document.getElementById("p_pasv_s")?.value || 0);
+      const e = Number(document.getElementById("p_pasv_e")?.value || 0);
+      const hint = document.getElementById("pasvCountHint");
+      if (!hint) return;
+      if (s > 0 && e >= s) {
+        const cnt = e - s + 1;
+        hint.textContent = "（共 " + cnt + " 个端口，上限 10）";
+        hint.style.color = cnt > 10 ? "var(--danger)" : "var(--primary)";
+      } else {
+        hint.textContent = "（区间无效）";
+        hint.style.color = "var(--danger)";
+      }
+    }
+
+    function renderPortsPanel() {
+      const info = STATE.portsInfo;
+      if (!info) return;
+      const p = info.ports || GATEWAY_PORTS;
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+      setChk("p_sftp_en", p.sftp_enabled);
+      setVal("p_sftp", p.sftp_port);
+      setChk("p_ftp_en", p.ftp_enabled);
+      setVal("p_ftp", p.ftp_port);
+      setVal("p_pasv_s", p.pasv_start);
+      setVal("p_pasv_e", p.pasv_end);
+      setVal("p_reload", p.reload_port);
+      updatePasvHint();
+
+      const badge = document.getElementById("fwLinkBadge");
+      if (badge) {
+        if (info.firewall_linked && !info.firewall_error) {
+          badge.className = "badge badge-ok";
+          badge.textContent = "单机专属 UpCloud Key 已加密关联";
+        } else if (info.firewall_error) {
+          badge.className = "badge badge-err";
+          badge.textContent = "防火墙读取异常：" + info.firewall_error;
+        } else {
+          badge.className = "badge badge-warn";
+          badge.textContent = "未配置 UpCloud 密钥（仅保存端口）";
+        }
+      }
+
+      const rules = info.managed_rules || [];
+      document.getElementById("tb-ports").innerHTML = rules.length
+        ? rules.map((r) => \`<tr>
+            <td class="nowrap">#\${esc(r.position)}</td>
+            <td class="nowrap"><span class="badge badge-blue">\${esc(r.protocol)}</span></td>
+            <td class="nowrap"><code>\${r.start === r.end ? esc(r.start) : (esc(r.start) + ' - ' + esc(r.end))}</code></td>
+            <td>\${esc(r.comment)}</td>
+          </tr>\`).join("")
+        : '<tr><td colspan="4" class="empty">暂无受管的 UpCloud 防火墙规则</td></tr>';
+    }
+
+    async function saveGatewayPorts() {
+      const btn = document.getElementById("savePortsBtn");
+      btn.disabled = true;
+      btn.textContent = "同步防火墙并重启网关...";
+      try {
+        const payload = {
+          sftp_enabled: document.getElementById("p_sftp_en").checked,
+          sftp_port: Number(document.getElementById("p_sftp").value),
+          ftp_enabled: document.getElementById("p_ftp_en").checked,
+          ftp_port: Number(document.getElementById("p_ftp").value),
+          pasv_start: Number(document.getElementById("p_pasv_s").value),
+          pasv_end: Number(document.getElementById("p_pasv_e").value),
+          reload_port: Number(document.getElementById("p_reload").value),
+        };
+        const res = await api("/api/gateway-ports", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        if (res.verified) {
+          toast(res.firewall_synced ? "端口已切换，UpCloud 防火墙已自动同步" : "端口已切换生效");
+        } else {
+          toast("端口已保存并放行新规则，等待网关完成重启（旧规则已暂留保护）", "ok");
+        }
+        await refreshAll(false);
+      } catch (e) {
+        toast("保存失败：" + e.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存并同步防火墙";
+      }
     }
 
     function b64uToBuf(s) {
@@ -1159,7 +1307,10 @@ export function renderAppHtml(opts = {}) {
     }
 
     function copyConn(username) {
-      const text = "SFTP: sftp -P 2222 " + username + "@" + GATEWAY_HOST + " | FTP: ftp://" + username + "@" + GATEWAY_HOST + ":21";
+      const parts = [];
+      if (GATEWAY_PORTS.sftp_enabled) parts.push("SFTP: sftp -P " + GATEWAY_PORTS.sftp_port + " " + username + "@" + GATEWAY_HOST);
+      if (GATEWAY_PORTS.ftp_enabled) parts.push("FTP: ftp://" + username + "@" + GATEWAY_HOST + ":" + GATEWAY_PORTS.ftp_port);
+      const text = parts.join(" | ");
       navigator.clipboard?.writeText(text).then(
         () => toast("已复制连接信息：" + username + "@" + GATEWAY_HOST),
         () => prompt("复制连接信息：", text)

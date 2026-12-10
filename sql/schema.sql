@@ -157,4 +157,11 @@ CREATE TABLE IF NOT EXISTS ip_bans (
 );
 CREATE INDEX IF NOT EXISTS idx_ip_bans_until ON ip_bans (banned_until);
 
+CREATE TABLE IF NOT EXISTS gateway_settings (
+    id BLOB PRIMARY KEY NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 
