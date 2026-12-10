@@ -287,13 +287,10 @@ impl StorageBackend<FtpUser> for FtpVfsBackend {
         path: P,
         start_pos: u64,
     ) -> unftp_core::storage::Result<Box<dyn AsyncRead + Send + Sync + Unpin>> {
-        let data = self
-            .vfs
-            .read_all(&user.account, &path_to_str(path), self.protocol, "")
+        self.vfs
+            .open_streaming_reader(&user.account, &path_to_str(path), start_pos, self.protocol, "")
             .await
-            .map_err(map_err)?;
-        let start = (start_pos as usize).min(data.len());
-        Ok(Box::new(std::io::Cursor::new(data.slice(start..))))
+            .map_err(map_err)
     }
 
     async fn put<P: AsRef<Path> + Send + Debug, R: AsyncRead + Send + Sync + Unpin + 'static>(

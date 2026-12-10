@@ -1,14 +1,14 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::{DeliveryTarget, Protocol};
-use crate::delivery::sftp_client::PulledFile;
+use crate::delivery::sftp_client::PulledFileRecord;
 use anyhow::{anyhow, Context, Result};
-use bytes::Bytes;
+use opendal::Operator;
 use rustls::{ClientConfig, RootCertStore};
 use std::future::Future;
 use std::sync::Arc;
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_rustls::TlsConnector;
 
 async fn connect_ftp(target: &DeliveryTarget) -> Result<AsyncRustlsFtpStream> {
@@ -44,11 +44,11 @@ async fn connect_ftp(target: &DeliveryTarget) -> Result<AsyncRustlsFtpStream> {
     Ok(ftp)
 }
 
-pub async fn push_ftp(
+pub async fn push_ftp<R: AsyncRead + Unpin>(
     target: &DeliveryTarget,
     remote_subpath: &str,
     remote_filename: &str,
-    data: Bytes,
+    mut reader: R,
 ) -> Result<()> {
     let mut ftp = connect_ftp(target).await?;
 
@@ -67,10 +67,9 @@ pub async fn push_ftp(
         }
     }
 
-    let mut cursor = std::io::Cursor::new(data);
     if target.use_temp_suffix {
         let tmp_name = format!("{remote_filename}.part");
-        ftp.put_file(&tmp_name, &mut cursor)
+        ftp.put_file(&tmp_name, &mut reader)
             .await
             .with_context(|| format!("FTP upload failed for {tmp_name}"))?;
         let _ = ftp.rm(remote_filename).await;
@@ -78,7 +77,7 @@ pub async fn push_ftp(
             .await
             .with_context(|| format!("FTP rename {tmp_name} -> {remote_filename} failed"))?;
     } else {
-        ftp.put_file(remote_filename, &mut cursor)
+        ftp.put_file(remote_filename, &mut reader)
             .await
             .with_context(|| format!("FTP upload failed for {remote_filename}"))?;
     }
@@ -91,9 +90,11 @@ pub async fn pull_ftp_files<F, Fut>(
     target: &DeliveryTarget,
     remote_dir: &str,
     filename_glob: &str,
+    s3_prefix: &str,
     delete_after_pull: bool,
+    op: &Operator,
     already_pulled: F,
-) -> Result<Vec<PulledFile>>
+) -> Result<Vec<PulledFileRecord>>
 where
     F: Fn(String, u64) -> Fut,
     Fut: Future<Output = bool>,
@@ -108,6 +109,8 @@ where
 
     let names = ftp.nlst(None).await.context("FTP NLST failed")?;
     let mut out = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+
     for raw_name in names {
         let name = raw_name.rsplit('/').next().unwrap_or(&raw_name).trim().to_string();
         if name.is_empty()
@@ -119,7 +122,6 @@ where
         {
             continue;
         }
-        // Skip directories: size() fails on directories on most FTP servers
         let size = match ftp.size(&name).await {
             Ok(s) => s as u64,
             Err(_) => continue,
@@ -133,26 +135,35 @@ where
             continue;
         }
 
+        let s3_key = format!("{s3_prefix}{name}");
         let mut stream = ftp
             .retr_as_stream(&name)
             .await
             .with_context(|| format!("FTP download failed for {remote_path}"))?;
-        let mut raw = Vec::with_capacity(size as usize);
-        stream.read_to_end(&mut raw).await?;
+        let mut writer = op.writer(&s3_key).await?;
+        let mut total = 0u64;
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write(chunk[..n].to_vec()).await?;
+            total += n as u64;
+        }
+        writer.close().await?;
         stream
             .finish()
             .await
             .with_context(|| format!("FTP finish stream failed for {remote_path}"))?;
-        let data = Bytes::from(raw);
 
         if delete_after_pull {
             let _ = ftp.rm(&name).await;
         }
 
-        out.push(PulledFile {
+        out.push(PulledFileRecord {
             remote_path,
-            filename: name,
-            data,
+            s3_key,
+            size_bytes: total,
         });
     }
 

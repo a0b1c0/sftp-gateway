@@ -186,29 +186,37 @@ impl VirtualFs {
         Ok(items.into_values().collect())
     }
 
-    pub async fn read_all(
+    pub async fn open_streaming_reader(
         &self,
         user: &UserAccount,
         raw_path: &str,
+        start_pos: u64,
         protocol: Protocol,
         remote_ip: &str,
-    ) -> Result<bytes::Bytes, VfsError> {
+    ) -> Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>, VfsError> {
+        use tokio_util::compat::FuturesAsyncReadCompatExt;
+
         let resolved = resolve_path(user, raw_path, Permission::Read)?;
-        let buf = self.op.read(&resolved.s3_key).await?;
-        let data = buf.to_bytes();
+        let meta = self.op.stat(&resolved.s3_key).await?;
+        let size = meta.content_length();
+        let start = start_pos.min(size);
+        let reader = self.op.reader(&resolved.s3_key).await?;
+        let stream = reader.into_futures_async_read(start..size).await?;
+
         self.db
             .write_audit(AuditEvent {
                 protocol: protocol.as_str().to_string(),
                 username: user.username.clone(),
                 action: "download".to_string(),
                 path: resolved.virtual_path,
-                size_bytes: data.len() as u64,
+                size_bytes: size.saturating_sub(start),
                 status: "ok".to_string(),
                 detail: resolved.s3_key,
                 remote_ip: remote_ip.to_string(),
             })
             .await;
-        Ok(data)
+
+        Ok(Box::new(stream.compat()))
     }
 
     pub async fn open_reader(

@@ -6,6 +6,7 @@ description = "Stateless Rust SFTP + FTP/FTPS gateway backed by UpCloud Object S
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

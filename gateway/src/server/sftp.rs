@@ -204,6 +204,8 @@ enum OpenHandle {
     },
 }
 
+const MAX_OPEN_HANDLES: usize = 64;
+
 struct SftpSessionHandler {
     user: UserAccount,
     vfs: VirtualFs,
@@ -223,11 +225,19 @@ impl SftpSessionHandler {
         }
     }
 
-    fn alloc_handle(&mut self, handle: OpenHandle) -> SftpHandle {
+    fn alloc_handle(&mut self, handle: OpenHandle) -> Result<SftpHandle, StatusCode> {
+        if self.handles.len() >= MAX_OPEN_HANDLES {
+            tracing::warn!(
+                username = %self.user.username,
+                limit = MAX_OPEN_HANDLES,
+                "SFTP session exceeded max open handles"
+            );
+            return Err(StatusCode::Failure);
+        }
         let id: SftpHandle = format!("h{}", self.next_handle_id).into();
         self.next_handle_id += 1;
         self.handles.insert(id.clone(), handle);
-        id
+        Ok(id)
     }
 }
 
@@ -348,7 +358,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         let handle = self.alloc_handle(OpenHandle::Dir {
             entries,
             read_done: false,
-        });
+        })?;
         Ok(Handle { id, handle })
     }
 
@@ -389,7 +399,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                 virtual_path,
                 s3_key,
                 bytes_written: 0,
-            });
+            })?;
             Ok(Handle { id, handle })
         } else {
             let (reader, size, s3_key) = self
@@ -403,7 +413,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                 virtual_path: normalize_virtual_path(&filename),
                 s3_key,
                 bytes_read: 0,
-            });
+            })?;
             Ok(Handle { id, handle })
         }
     }

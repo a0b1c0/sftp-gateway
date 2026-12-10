@@ -81,13 +81,16 @@ async fn execute_pull(db: &XsqldClient, op: &Operator, sched: &PullSchedule) -> 
         return Err(anyhow!("pull target '{}' is disabled", target.name));
     }
 
+    let prefix = normalize_s3_prefix(&sched.s3_prefix);
     let files = match target.protocol {
         Protocol::Sftp => {
             sftp_client::pull_sftp_files(
                 &target,
                 &sched.remote_dir,
                 &sched.filename_glob,
+                &prefix,
                 sched.delete_after_pull,
+                op,
                 |remote_path, size| {
                     let db_c = db.clone();
                     let sid = sched.id.clone();
@@ -101,7 +104,9 @@ async fn execute_pull(db: &XsqldClient, op: &Operator, sched: &PullSchedule) -> 
                 &target,
                 &sched.remote_dir,
                 &sched.filename_glob,
+                &prefix,
                 sched.delete_after_pull,
+                op,
                 |remote_path, size| {
                     let db_c = db.clone();
                     let sid = sched.id.clone();
@@ -112,20 +117,16 @@ async fn execute_pull(db: &XsqldClient, op: &Operator, sched: &PullSchedule) -> 
         }
     };
 
-    let prefix = normalize_s3_prefix(&sched.s3_prefix);
     let mut pulled = 0usize;
     for item in files {
-        let s3_key = format!("{prefix}{}", item.filename);
-        let size = item.data.len() as u64;
-        op.write(&s3_key, item.data).await?;
-        db.record_pulled_file(&sched.id, &item.remote_path, size, &s3_key)
+        db.record_pulled_file(&sched.id, &item.remote_path, item.size_bytes, &item.s3_key)
             .await?;
         db.write_audit(AuditEvent {
             protocol: "pull".to_string(),
             username: target.name.clone(),
             action: "pull".to_string(),
-            path: format!("{} -> {}", item.remote_path, s3_key),
-            size_bytes: size,
+            path: format!("{} -> {}", item.remote_path, item.s3_key),
+            size_bytes: item.size_bytes,
             status: "ok".to_string(),
             detail: format!("schedule={}", sched.name),
             remote_ip: String::new(),

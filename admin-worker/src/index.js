@@ -35,6 +35,7 @@ function htmlResp(html, status = 200) {
       "cache-control": "no-store",
       "x-frame-options": "DENY",
       "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
     },
   });
 }
@@ -54,7 +55,11 @@ function parseCookie(request, name) {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     if (k === name) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
     }
   }
   return null;
@@ -82,14 +87,17 @@ function isSameOrigin(request, url) {
 }
 
 async function isAuthenticatedCookie(request, env, url) {
-  if (!env.ADMIN_TOKEN) return true;
+  // Fail-closed: never allow access if ADMIN_TOKEN is missing
+  if (!env.ADMIN_TOKEN) return false;
   const val = parseCookie(request, cookieNameFor(url));
   if (!val) return false;
   return verifySessionCookie(val, env.ADMIN_TOKEN);
 }
 
 async function checkApiAuth(request, env, url) {
-  if (!env.ADMIN_TOKEN) return { ok: true };
+  if (!env.ADMIN_TOKEN) {
+    return { ok: false, status: 503, error: "server_misconfigured: ADMIN_TOKEN is not set" };
+  }
 
   // 1. Bearer token (for scripts / CLI)
   const auth = request.headers.get("authorization") || "";
@@ -435,7 +443,20 @@ export default {
       }
 
       if (targetMatch && method === "DELETE") {
-        await xsqldQuery(env, "DELETE FROM delivery_targets WHERE id = ?", [uuidBlob(targetMatch[1])]);
+        const tid = uuidBlob(targetMatch[1]);
+        const [rRef, pRef] = await Promise.all([
+          xsqldQuery(env, "SELECT COUNT(*) AS cnt FROM delivery_routes WHERE target_id = ?", [tid]),
+          xsqldQuery(env, "SELECT COUNT(*) AS cnt FROM pull_schedules WHERE target_id = ?", [tid]),
+        ]);
+        const rCnt = Number(rRef.rows?.[0]?.cnt || 0);
+        const pCnt = Number(pRef.rows?.[0]?.cnt || 0);
+        if (rCnt > 0 || pCnt > 0) {
+          return json(
+            { error: `该目标正被 ${rCnt} 条自动路由和 ${pCnt} 个定时拉取任务引用，请先删除关联配置` },
+            409
+          );
+        }
+        await xsqldQuery(env, "DELETE FROM delivery_targets WHERE id = ?", [tid]);
         return json({ ok: true });
       }
 

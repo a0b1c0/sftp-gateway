@@ -112,6 +112,8 @@ async fn process_job(db: XsqldClient, op: Operator, job: DeliveryJob) {
 }
 
 async fn execute_job(db: &XsqldClient, op: &Operator, job: &DeliveryJob) -> Result<(String, u64)> {
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+
     let target = db
         .get_delivery_target(&job.target_id)
         .await?
@@ -121,15 +123,23 @@ async fn execute_job(db: &XsqldClient, op: &Operator, job: &DeliveryJob) -> Resu
         return Err(anyhow!("delivery target '{}' is disabled", target.name));
     }
 
-    let data = op.read(&job.source_s3_key).await?.to_bytes();
-    let size = data.len() as u64;
+    let meta = op.stat(&job.source_s3_key).await?;
+    let size = meta.content_length();
+    let reader = op
+        .reader(&job.source_s3_key)
+        .await?
+        .into_futures_async_read(0..size)
+        .await?
+        .compat();
 
     match target.protocol {
         Protocol::Sftp => {
-            sftp_client::push_sftp(&target, &job.remote_subpath, &job.remote_filename, data).await?;
+            sftp_client::push_sftp(&target, &job.remote_subpath, &job.remote_filename, reader)
+                .await?;
         }
         Protocol::Ftp | Protocol::Ftps => {
-            ftp_client::push_ftp(&target, &job.remote_subpath, &job.remote_filename, data).await?;
+            ftp_client::push_ftp(&target, &job.remote_subpath, &job.remote_filename, reader)
+                .await?;
         }
     }
 

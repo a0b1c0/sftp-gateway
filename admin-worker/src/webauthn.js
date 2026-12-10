@@ -50,12 +50,20 @@ export function derToP1363(der, componentLen = 32) {
     const lenBytes = der[1] & 0x7f;
     offset = 2 + lenBytes;
   }
+  if (offset >= der.length) {
+    throw new Error("truncated DER signature");
+  }
 
   const readInt = () => {
-    if (der[offset] !== 0x02) throw new Error("expected ASN.1 INTEGER");
+    if (offset + 2 > der.length || der[offset] !== 0x02) {
+      throw new Error("expected ASN.1 INTEGER");
+    }
     offset += 1;
-    let len = der[offset];
+    const len = der[offset];
     offset += 1;
+    if (len === 0 || offset + len > der.length) {
+      throw new Error("truncated ASN.1 INTEGER in DER signature");
+    }
     let slice = der.slice(offset, offset + len);
     offset += len;
     while (slice.length > 0 && slice[0] === 0x00) {
@@ -124,18 +132,14 @@ export async function issueChallenge(env, kind) {
 
 async function consumeChallenge(env, challenge, expectedKind) {
   const now = Date.now();
-  const { rows } = await xsqldQuery(
+  // Single atomic DELETE eliminates TOCTOU replay race conditions
+  const { affected } = await xsqldQuery(
     env,
-    "SELECT id, expires_at FROM webauthn_challenges WHERE challenge = ? AND kind = ? LIMIT 1",
-    [challenge, expectedKind]
+    "DELETE FROM webauthn_challenges WHERE challenge = ? AND kind = ? AND expires_at >= ?",
+    [challenge, expectedKind, now]
   );
-  const row = rows[0];
-  if (!row) {
-    throw new Error("invalid or already-used WebAuthn challenge");
-  }
-  await xsqldQuery(env, "DELETE FROM webauthn_challenges WHERE id = ?", [uuidBlob(row.id)]);
-  if (Number(row.expires_at) < now) {
-    throw new Error("WebAuthn challenge expired");
+  if (affected !== 1) {
+    throw new Error("invalid, expired, or already-used WebAuthn challenge");
   }
 }
 

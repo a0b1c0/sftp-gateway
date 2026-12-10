@@ -1,18 +1,18 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::DeliveryTarget;
 use anyhow::{anyhow, Context, Result};
-use bytes::Bytes;
+use opendal::Operator;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use std::future::Future;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug)]
-pub struct PulledFile {
+pub struct PulledFileRecord {
     pub remote_path: String,
-    pub filename: String,
-    pub data: Bytes,
+    pub s3_key: String,
+    pub size_bytes: u64,
 }
 
 struct ClientHandler {
@@ -111,11 +111,11 @@ async fn connect_sftp(target: &DeliveryTarget) -> Result<SftpSession> {
         .context("failed to initialize SFTP client session")
 }
 
-pub async fn push_sftp(
+pub async fn push_sftp<R: AsyncRead + Unpin>(
     target: &DeliveryTarget,
     remote_subpath: &str,
     remote_filename: &str,
-    data: Bytes,
+    mut reader: R,
 ) -> Result<()> {
     let sftp = connect_sftp(target).await?;
 
@@ -134,7 +134,7 @@ pub async fn push_sftp(
             .create(&tmp_path)
             .await
             .with_context(|| format!("failed to create remote temp file {tmp_path}"))?;
-        f.write_all(&data).await?;
+        tokio::io::copy(&mut reader, &mut f).await?;
         f.shutdown().await?;
         let _ = sftp.remove_file(&final_path).await;
         sftp.rename(&tmp_path, &final_path)
@@ -145,7 +145,7 @@ pub async fn push_sftp(
             .create(&final_path)
             .await
             .with_context(|| format!("failed to create remote file {final_path}"))?;
-        f.write_all(&data).await?;
+        tokio::io::copy(&mut reader, &mut f).await?;
         f.shutdown().await?;
     }
 
@@ -157,9 +157,11 @@ pub async fn pull_sftp_files<F, Fut>(
     target: &DeliveryTarget,
     remote_dir: &str,
     filename_glob: &str,
+    s3_prefix: &str,
     delete_after_pull: bool,
+    op: &Operator,
     already_pulled: F,
-) -> Result<Vec<PulledFile>>
+) -> Result<Vec<PulledFileRecord>>
 where
     F: Fn(String, u64) -> Fut,
     Fut: Future<Output = bool>,
@@ -172,6 +174,8 @@ where
         .with_context(|| format!("failed to read remote SFTP dir {dir}"))?;
 
     let mut out = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+
     for entry in entries {
         let name = entry.file_name();
         if name == "." || name == ".." || entry.file_type().is_dir() {
@@ -190,21 +194,31 @@ where
             continue;
         }
 
+        let s3_key = format!("{s3_prefix}{name}");
         let mut f = sftp
             .open(&remote_path)
             .await
             .with_context(|| format!("failed to open remote file {remote_path}"))?;
-        let mut buf = Vec::with_capacity(size as usize);
-        f.read_to_end(&mut buf).await?;
+        let mut writer = op.writer(&s3_key).await?;
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write(chunk[..n].to_vec()).await?;
+            total += n as u64;
+        }
+        writer.close().await?;
 
         if delete_after_pull {
             let _ = sftp.remove_file(&remote_path).await;
         }
 
-        out.push(PulledFile {
+        out.push(PulledFileRecord {
             remote_path,
-            filename: name,
-            data: Bytes::from(buf),
+            s3_key,
+            size_bytes: total,
         });
     }
 
