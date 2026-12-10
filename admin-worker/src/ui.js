@@ -405,6 +405,58 @@ export function renderAppHtml(opts = {}) {
     }
     .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
     .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+    .guide-banner {
+      background: linear-gradient(135deg, #f8fafc 0%, #eff6ff 100%);
+      border: 1px solid #bfdbfe;
+      border-radius: var(--radius);
+      padding: 14px 18px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .guide-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .guide-endpoints {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .ep-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #ffffff;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .ep-pill:hover { border-color: var(--primary); color: var(--primary); }
+    .guide-flows {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+    .guide-flows div {
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+    }
+    .guide-flows strong { color: var(--text); }
+    .sub-hint { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 8px; }
 
     .card {
       background: var(--surface);
@@ -635,6 +687,22 @@ export function renderAppHtml(opts = {}) {
       </header>
 
       <div class="content">
+        <div id="guideBanner" class="guide-banner">
+          <div class="guide-top">
+            <div class="guide-endpoints">
+              <strong style="font-size:13px">对外传输入口（给合作方连接）</strong>
+              <span class="ep-pill" onclick="copyText('${gatewayHost}:2222', '已复制 SFTP 地址')" title="点击复制">SFTP：<code>${gatewayHost}:2222</code></span>
+              <span class="ep-pill" onclick="copyText('${gatewayHost}:21', '已复制 FTPS/FTP 地址')" title="点击复制">FTPS / FTP：<code>${gatewayHost}:21</code></span>
+            </div>
+            <span style="font-size:11px;color:var(--muted)">当前后台仅限内部管理，与外部传输入口隔离</span>
+          </div>
+          <div class="guide-flows">
+            <div><strong>1. 接收（外部上传给我）</strong>：在「登录账号」建<b>仅接收</b>账号，合作方连 <code>${gatewayHost}</code> 上传到 <code>/inbox</code>，文件直存对象存储。</div>
+            <div><strong>2. 被动发送（外部来拉取）</strong>：在「登录账号」建<b>仅发送</b>账号，合作方连 <code>${gatewayHost}</code> 从 <code>/outbox</code> 只读下载。</div>
+            <div><strong>3. 主动推送 / 定时拉取</strong>：在「外部投递目标」填写<b>对方服务器地址</b>，再到「自动投递路由 / 投递任务 / 定时拉取」配置收发。</div>
+          </div>
+        </div>
+
         <div id="kpiGrid" class="kpi-grid">
           <div class="kpi"><div class="kpi-label">启用账号</div><div id="kpi-users" class="kpi-val">0</div></div>
           <div class="kpi"><div class="kpi-label">路径权限规则</div><div id="kpi-rules" class="kpi-val">0</div></div>
@@ -663,7 +731,7 @@ export function renderAppHtml(opts = {}) {
         </section>
 
         <section id="sec-targets" class="card hidden">
-          <div class="card-head"><h3>外部投递目标服务器（密码与私钥均 AES-256-GCM 加密存库）</h3></div>
+          <div class="card-head"><h3>外部投递目标服务器 <span class="sub-hint">填写外部合作方提供的 SFTP / FTP 地址（用于我方主动推送或定时拉取），密钥加密存库</span></h3></div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>目标名称</th><th>状态</th><th>协议</th><th>地址</th><th>登录账号</th><th>远端目录</th><th>操作</th></tr></thead>
@@ -821,6 +889,7 @@ export function renderAppHtml(opts = {}) {
       document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
       Object.keys(TAB_META).forEach((k) => document.getElementById("sec-" + k).classList.toggle("hidden", k !== tab));
       document.getElementById("kpiGrid").classList.toggle("hidden", tab !== "users");
+      document.getElementById("guideBanner").classList.toggle("hidden", tab !== "users");
       document.getElementById("pageTitle").textContent = TAB_META[tab].title;
       const actBtn = document.getElementById("primaryActionBtn");
       if (TAB_META[tab].action) {
@@ -1027,6 +1096,13 @@ export function renderAppHtml(opts = {}) {
             <td style="color:var(--muted);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="\${esc(x.detail || '')}">\${esc(x.detail || '-')}</td>
           </tr>\`).join("")
         : '<tr><td colspan="8" class="empty">暂无匹配的审计日志</td></tr>';
+    }
+
+    function copyText(text, msg) {
+      navigator.clipboard?.writeText(text).then(
+        () => toast(msg || "已复制"),
+        () => prompt("复制内容：", text)
+      );
     }
 
     function copyConn(username) {
