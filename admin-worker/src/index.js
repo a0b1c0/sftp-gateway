@@ -1,0 +1,574 @@
+import {
+  constantTimeEqual,
+  encryptAes256Gcm,
+  hashPassword,
+  newId,
+  signSessionCookie,
+  verifySessionCookie,
+} from "./crypto.js";
+import { uuidBlob, xsqldQuery } from "./xsqld.js";
+import { renderAppHtml, renderLoginHtml } from "./ui.js";
+
+const SESSION_TTL_SECS = 43200; // 12 hours
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+function htmlResp(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+function isSecureOrigin(url) {
+  return url.protocol === "https:";
+}
+
+function cookieNameFor(url) {
+  return isSecureOrigin(url) ? "__Host-sftp_admin" : "sftp_admin";
+}
+
+function parseCookie(request, name) {
+  const raw = request.headers.get("cookie") || "";
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function buildSetCookie(url, value, maxAgeSecs) {
+  const name = cookieNameFor(url);
+  const attrs = [
+    `${name}=${encodeURIComponent(value)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Strict",
+    `Max-Age=${maxAgeSecs}`,
+  ];
+  if (isSecureOrigin(url)) {
+    attrs.push("Secure");
+  }
+  return attrs.join("; ");
+}
+
+function isSameOrigin(request, url) {
+  const origin = request.headers.get("origin");
+  if (!origin) return false;
+  return origin === url.origin;
+}
+
+async function isAuthenticatedCookie(request, env, url) {
+  if (!env.ADMIN_TOKEN) return true;
+  const val = parseCookie(request, cookieNameFor(url));
+  if (!val) return false;
+  return verifySessionCookie(val, env.ADMIN_TOKEN);
+}
+
+async function checkApiAuth(request, env, url) {
+  if (!env.ADMIN_TOKEN) return { ok: true };
+
+  // 1. Bearer token (for scripts / CLI)
+  const auth = request.headers.get("authorization") || "";
+  if (auth.startsWith("Bearer ")) {
+    const token = auth.slice(7).trim();
+    if (constantTimeEqual(token, env.ADMIN_TOKEN)) {
+      return { ok: true };
+    }
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+
+  // 2. Signed HttpOnly session cookie (for browser UI)
+  const validCookie = await isAuthenticatedCookie(request, env, url);
+  if (!validCookie) {
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+
+  // CSRF protection: non-GET/HEAD requests using cookie must match Origin
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && !isSameOrigin(request, url)) {
+    return { ok: false, status: 403, error: "bad_origin" };
+  }
+
+  return { ok: true };
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const { pathname } = url;
+    const method = request.method.toUpperCase();
+
+    // Server-side gated HTML entry: zero flash, unauthenticated users never receive dashboard HTML
+    if ((pathname === "/" || pathname === "/index.html") && method === "GET") {
+      const authed = await isAuthenticatedCookie(request, env, url);
+      return htmlResp(
+        authed
+          ? renderAppHtml({
+              gatewayHost: env.GATEWAY_HOST || "your-gateway-host",
+              bucketLabel: env.S3_BUCKET_LABEL || "your-bucket/sftp/",
+            })
+          : renderLoginHtml()
+      );
+    }
+
+    // Login: validate ADMIN_TOKEN and issue signed HttpOnly Cookie
+    if (pathname === "/api/login" && method === "POST") {
+      if (request.headers.get("origin") && !isSameOrigin(request, url)) {
+        return json({ error: "bad_origin" }, 403);
+      }
+      const body = await request.json().catch(() => ({}));
+      const token = String(body.token || "").trim();
+      if (!env.ADMIN_TOKEN || !constantTimeEqual(token, env.ADMIN_TOKEN)) {
+        return json({ error: "口令无效" }, 401);
+      }
+      const cookieVal = await signSessionCookie(env.ADMIN_TOKEN, SESSION_TTL_SECS);
+      return json(
+        { ok: true, expires_in_s: SESSION_TTL_SECS },
+        200,
+        { "set-cookie": buildSetCookie(url, cookieVal, SESSION_TTL_SECS) }
+      );
+    }
+
+    // Logout: clear HttpOnly Cookie
+    if (pathname === "/api/logout" && method === "POST") {
+      if (request.headers.get("origin") && !isSameOrigin(request, url)) {
+        return json({ error: "bad_origin" }, 403);
+      }
+      return json(
+        { ok: true },
+        200,
+        { "set-cookie": buildSetCookie(url, "", 0) }
+      );
+    }
+
+    if (!pathname.startsWith("/api/")) {
+      return json({ error: "not found" }, 404);
+    }
+
+    const authCheck = await checkApiAuth(request, env, url);
+    if (!authCheck.ok) {
+      return json({ error: authCheck.error }, authCheck.status);
+    }
+
+    try {
+      const now = Date.now();
+
+      // ---------------- Users ----------------
+      if (pathname === "/api/users" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, username, enabled, allowed_protocols,
+                  CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password,
+                  ssh_public_keys, allowed_ips, note, created_at, updated_at
+           FROM users ORDER BY created_at DESC`
+        );
+        return json({ users: rows });
+      }
+
+      if (pathname === "/api/users" && method === "POST") {
+        const body = await request.json();
+        const username = String(body.username || "").trim();
+        if (!username) return json({ error: "username is required" }, 400);
+
+        const id = newId();
+        const enabled = body.enabled === false ? 0 : 1;
+        const allowed_protocols = String(body.allowed_protocols || "sftp,ftps").trim();
+        const password_hash = body.password ? await hashPassword(String(body.password)) : null;
+        const ssh_public_keys = String(body.ssh_public_keys || "").trim();
+        const allowed_ips = String(body.allowed_ips || "").trim();
+        const note = String(body.note || "").trim();
+
+        await xsqldQuery(
+          env,
+          `INSERT INTO users (id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [uuidBlob(id), username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, now, now]
+        );
+        return json({ id, username }, 201);
+      }
+
+      const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
+      if (userMatch && method === "PUT") {
+        const id = userMatch[1];
+        const body = await request.json();
+        const enabled = body.enabled === false ? 0 : 1;
+        const allowed_protocols = String(body.allowed_protocols || "sftp,ftps").trim();
+        const ssh_public_keys = String(body.ssh_public_keys || "").trim();
+        const allowed_ips = String(body.allowed_ips || "").trim();
+        const note = String(body.note || "").trim();
+
+        if (body.password && String(body.password).length > 0) {
+          const password_hash = await hashPassword(String(body.password));
+          await xsqldQuery(
+            env,
+            `UPDATE users SET enabled = ?, allowed_protocols = ?, password_hash = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?, updated_at = ? WHERE id = ?`,
+            [enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, now, uuidBlob(id)]
+          );
+        } else {
+          await xsqldQuery(
+            env,
+            `UPDATE users SET enabled = ?, allowed_protocols = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?, updated_at = ? WHERE id = ?`,
+            [enabled, allowed_protocols, ssh_public_keys, allowed_ips, note, now, uuidBlob(id)]
+          );
+        }
+        return json({ ok: true });
+      }
+
+      if (userMatch && method === "DELETE") {
+        const id = userMatch[1];
+        await xsqldQuery(env, "DELETE FROM path_rules WHERE user_id = ?", [uuidBlob(id)]);
+        await xsqldQuery(env, "DELETE FROM users WHERE id = ?", [uuidBlob(id)]);
+        return json({ ok: true });
+      }
+
+      // ---------------- Path Rules ----------------
+      if (pathname === "/api/path-rules" && method === "GET") {
+        const userId = url.searchParams.get("user_id");
+        const sql = userId
+          ? "SELECT id, user_id, virtual_path, s3_prefix, permissions, created_at FROM path_rules WHERE user_id = ? ORDER BY virtual_path ASC"
+          : "SELECT id, user_id, virtual_path, s3_prefix, permissions, created_at FROM path_rules ORDER BY user_id, virtual_path ASC";
+        const { rows } = await xsqldQuery(env, sql, userId ? [uuidBlob(userId)] : []);
+        return json({ path_rules: rows });
+      }
+
+      if (pathname === "/api/path-rules" && method === "POST") {
+        const body = await request.json();
+        const user_id = String(body.user_id || "").trim();
+        const virtual_path = String(body.virtual_path || "").trim();
+        const s3_prefix = String(body.s3_prefix || "").trim();
+        const permissions = String(body.permissions || "list,read,write").trim();
+        if (!user_id || !virtual_path) {
+          return json({ error: "user_id and virtual_path are required" }, 400);
+        }
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [uuidBlob(id), uuidBlob(user_id), virtual_path, s3_prefix, permissions, now, now]
+        );
+        return json({ id }, 201);
+      }
+
+      const ruleMatch = pathname.match(/^\/api\/path-rules\/([^/]+)$/);
+      if (ruleMatch && method === "PUT") {
+        const body = await request.json();
+        const virtual_path = String(body.virtual_path || "").trim();
+        const s3_prefix = String(body.s3_prefix || "").trim();
+        const permissions = String(body.permissions || "list,read,write").trim();
+        if (!virtual_path) return json({ error: "virtual_path is required" }, 400);
+        await xsqldQuery(
+          env,
+          "UPDATE path_rules SET virtual_path = ?, s3_prefix = ?, permissions = ?, updated_at = ? WHERE id = ?",
+          [virtual_path, s3_prefix, permissions, now, uuidBlob(ruleMatch[1])]
+        );
+        return json({ ok: true });
+      }
+
+      if (ruleMatch && method === "DELETE") {
+        await xsqldQuery(env, "DELETE FROM path_rules WHERE id = ?", [uuidBlob(ruleMatch[1])]);
+        return json({ ok: true });
+      }
+
+      // ---------------- Delivery Targets ----------------
+      if (pathname === "/api/targets" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, name, protocol, host, port, username,
+                  CASE WHEN password IS NOT NULL AND password != '' THEN 1 ELSE 0 END AS has_password,
+                  CASE WHEN ssh_private_key IS NOT NULL AND ssh_private_key != '' THEN 1 ELSE 0 END AS has_ssh_key,
+                  ssh_host_key_fingerprint, remote_dir, use_temp_suffix, enabled, created_at
+           FROM delivery_targets ORDER BY created_at DESC`
+        );
+        return json({ targets: rows });
+      }
+
+      if (pathname === "/api/targets" && method === "POST") {
+        const body = await request.json();
+        const name = String(body.name || "").trim();
+        const protocol = String(body.protocol || "sftp").trim().toLowerCase();
+        const host = String(body.host || "").trim();
+        const port = Number(body.port || (protocol === "sftp" ? 22 : 21));
+        const username = String(body.username || "").trim();
+        if (!name || !host || !username) {
+          return json({ error: "name, host, username are required" }, 400);
+        }
+        const encPassword = body.password
+          ? await encryptAes256Gcm(String(body.password), env.APP_MASTER_KEY)
+          : null;
+        const encKey = body.ssh_private_key
+          ? await encryptAes256Gcm(String(body.ssh_private_key), env.APP_MASTER_KEY)
+          : null;
+        const fingerprint = String(body.ssh_host_key_fingerprint || "").trim();
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO delivery_targets
+           (id, name, protocol, host, port, username, password, ssh_private_key, ssh_host_key_fingerprint, remote_dir, use_temp_suffix, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            uuidBlob(id),
+            name,
+            protocol,
+            host,
+            port,
+            username,
+            encPassword,
+            encKey,
+            fingerprint,
+            String(body.remote_dir || "/").trim(),
+            body.use_temp_suffix === false ? 0 : 1,
+            body.enabled === false ? 0 : 1,
+            now,
+            now,
+          ]
+        );
+        return json({ id }, 201);
+      }
+
+      const targetMatch = pathname.match(/^\/api\/targets\/([^/]+)$/);
+      if (targetMatch && method === "PUT") {
+        const id = targetMatch[1];
+        const body = await request.json();
+        const name = String(body.name || "").trim();
+        const protocol = String(body.protocol || "sftp").trim().toLowerCase();
+        const host = String(body.host || "").trim();
+        const port = Number(body.port || (protocol === "sftp" ? 22 : 21));
+        const username = String(body.username || "").trim();
+        const remote_dir = String(body.remote_dir || "/").trim();
+        const fingerprint = String(body.ssh_host_key_fingerprint || "").trim();
+        const use_temp_suffix = body.use_temp_suffix === false ? 0 : 1;
+        const enabled = body.enabled === false ? 0 : 1;
+
+        const sets = [
+          "name = ?", "protocol = ?", "host = ?", "port = ?", "username = ?",
+          "ssh_host_key_fingerprint = ?", "remote_dir = ?", "use_temp_suffix = ?", "enabled = ?", "updated_at = ?"
+        ];
+        const args = [name, protocol, host, port, username, fingerprint, remote_dir, use_temp_suffix, enabled, now];
+
+        if (body.password && String(body.password).length > 0) {
+          sets.push("password = ?");
+          args.push(await encryptAes256Gcm(String(body.password), env.APP_MASTER_KEY));
+        }
+        if (body.ssh_private_key && String(body.ssh_private_key).length > 0) {
+          sets.push("ssh_private_key = ?");
+          args.push(await encryptAes256Gcm(String(body.ssh_private_key), env.APP_MASTER_KEY));
+        }
+        args.push(uuidBlob(id));
+
+        await xsqldQuery(env, `UPDATE delivery_targets SET ${sets.join(", ")} WHERE id = ?`, args);
+        return json({ ok: true });
+      }
+
+      if (targetMatch && method === "DELETE") {
+        await xsqldQuery(env, "DELETE FROM delivery_targets WHERE id = ?", [uuidBlob(targetMatch[1])]);
+        return json({ ok: true });
+      }
+
+      // ---------------- Delivery Routes ----------------
+      if (pathname === "/api/routes" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, name, source_user_id, source_path_prefix, filename_glob, target_id, target_subpath, enabled, created_at
+           FROM delivery_routes ORDER BY created_at DESC`
+        );
+        const normalized = rows.map((r) => ({ ...r, source_user_id: r.source_user_id || "*" }));
+        return json({ routes: normalized });
+      }
+
+      if (pathname === "/api/routes" && method === "POST") {
+        const body = await request.json();
+        const name = String(body.name || "").trim();
+        const source_user_id = String(body.source_user_id || "*").trim();
+        const source_path_prefix = String(body.source_path_prefix || "/inbox").trim();
+        const filename_glob = String(body.filename_glob || "*").trim();
+        const target_id = String(body.target_id || "").trim();
+        const target_subpath = String(body.target_subpath || "").trim();
+        if (!name || !target_id) {
+          return json({ error: "name and target_id are required" }, 400);
+        }
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO delivery_routes
+           (id, name, source_user_id, source_path_prefix, filename_glob, target_id, target_subpath, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          [uuidBlob(id), name, uuidBlob(source_user_id), source_path_prefix, filename_glob, uuidBlob(target_id), target_subpath, now, now]
+        );
+        return json({ id }, 201);
+      }
+
+      const routeMatch = pathname.match(/^\/api\/routes\/([^/]+)$/);
+      if (routeMatch && method === "PUT") {
+        const body = await request.json();
+        const name = String(body.name || "").trim();
+        const source_user_id = String(body.source_user_id || "*").trim();
+        const source_path_prefix = String(body.source_path_prefix || "/inbox").trim();
+        const filename_glob = String(body.filename_glob || "*").trim();
+        const target_id = String(body.target_id || "").trim();
+        const target_subpath = String(body.target_subpath || "").trim();
+        const enabled = body.enabled === false ? 0 : 1;
+        await xsqldQuery(
+          env,
+          `UPDATE delivery_routes
+           SET name = ?, source_user_id = ?, source_path_prefix = ?, filename_glob = ?, target_id = ?, target_subpath = ?, enabled = ?, updated_at = ?
+           WHERE id = ?`,
+          [name, uuidBlob(source_user_id), source_path_prefix, filename_glob, uuidBlob(target_id), target_subpath, enabled, now, uuidBlob(routeMatch[1])]
+        );
+        return json({ ok: true });
+      }
+
+      if (routeMatch && method === "DELETE") {
+        await xsqldQuery(env, "DELETE FROM delivery_routes WHERE id = ?", [uuidBlob(routeMatch[1])]);
+        return json({ ok: true });
+      }
+
+      // ---------------- Pull Schedules ----------------
+      if (pathname === "/api/pulls" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, name, target_id, remote_dir, filename_glob, s3_prefix, interval_secs,
+                  delete_after_pull, enabled, last_run_at, next_run_at, last_error, created_at
+           FROM pull_schedules ORDER BY created_at DESC`
+        );
+        return json({ pulls: rows });
+      }
+
+      if (pathname === "/api/pulls" && method === "POST") {
+        const body = await request.json();
+        const name = String(body.name || "").trim();
+        const target_id = String(body.target_id || "").trim();
+        const remote_dir = String(body.remote_dir || "/").trim();
+        const filename_glob = String(body.filename_glob || "*").trim();
+        const s3_prefix = String(body.s3_prefix || "").trim();
+        const interval_secs = Math.max(30, Number(body.interval_secs || 300));
+        const delete_after_pull = body.delete_after_pull ? 1 : 0;
+        const enabled = body.enabled === false ? 0 : 1;
+        if (!name || !target_id || !s3_prefix) {
+          return json({ error: "name, target_id, and s3_prefix are required" }, 400);
+        }
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO pull_schedules
+           (id, name, target_id, remote_dir, filename_glob, s3_prefix, interval_secs, delete_after_pull, enabled, next_run_at, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+          [uuidBlob(id), name, uuidBlob(target_id), remote_dir, filename_glob, s3_prefix, interval_secs, delete_after_pull, enabled, now, now, now]
+        );
+        return json({ id }, 201);
+      }
+
+      const pullRunMatch = pathname.match(/^\/api\/pulls\/([^/]+)\/run$/);
+      if (pullRunMatch && method === "POST") {
+        await xsqldQuery(
+          env,
+          "UPDATE pull_schedules SET next_run_at = ?, updated_at = ? WHERE id = ?",
+          [now, now, uuidBlob(pullRunMatch[1])]
+        );
+        return json({ ok: true });
+      }
+
+      const pullMatch = pathname.match(/^\/api\/pulls\/([^/]+)$/);
+      if (pullMatch && method === "PUT") {
+        const body = await request.json();
+        const name = String(body.name || "").trim();
+        const target_id = String(body.target_id || "").trim();
+        const remote_dir = String(body.remote_dir || "/").trim();
+        const filename_glob = String(body.filename_glob || "*").trim();
+        const s3_prefix = String(body.s3_prefix || "").trim();
+        const interval_secs = Math.max(30, Number(body.interval_secs || 300));
+        const delete_after_pull = body.delete_after_pull ? 1 : 0;
+        const enabled = body.enabled === false ? 0 : 1;
+        await xsqldQuery(
+          env,
+          `UPDATE pull_schedules
+           SET name = ?, target_id = ?, remote_dir = ?, filename_glob = ?, s3_prefix = ?, interval_secs = ?, delete_after_pull = ?, enabled = ?, updated_at = ?
+           WHERE id = ?`,
+          [name, uuidBlob(target_id), remote_dir, filename_glob, s3_prefix, interval_secs, delete_after_pull, enabled, now, uuidBlob(pullMatch[1])]
+        );
+        return json({ ok: true });
+      }
+
+      if (pullMatch && method === "DELETE") {
+        await xsqldQuery(env, "DELETE FROM pull_history WHERE schedule_id = ?", [uuidBlob(pullMatch[1])]);
+        await xsqldQuery(env, "DELETE FROM pull_schedules WHERE id = ?", [uuidBlob(pullMatch[1])]);
+        return json({ ok: true });
+      }
+
+      // ---------------- Delivery Jobs ----------------
+      if (pathname === "/api/jobs" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, route_id, target_id, source_s3_key, remote_filename, remote_subpath,
+                  status, retry_count, max_retries, next_retry_at, last_error, created_at, finished_at
+           FROM delivery_jobs ORDER BY created_at DESC LIMIT 100`
+        );
+        return json({ jobs: rows });
+      }
+
+      if (pathname === "/api/jobs" && method === "POST") {
+        const body = await request.json();
+        const target_id = String(body.target_id || "").trim();
+        const source_s3_key = String(body.source_s3_key || "").trim();
+        const remote_filename =
+          String(body.remote_filename || "").trim() || source_s3_key.split("/").pop();
+        const remote_subpath = String(body.remote_subpath || "").trim();
+        if (!target_id || !source_s3_key) {
+          return json({ error: "target_id and source_s3_key are required" }, 400);
+        }
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO delivery_jobs
+           (id, route_id, target_id, source_s3_key, remote_filename, remote_subpath, status, retry_count, max_retries, next_retry_at, last_error, created_at, updated_at)
+           VALUES (?, NULL, ?, ?, ?, ?, 'pending', 0, 5, ?, '', ?, ?)`,
+          [uuidBlob(id), uuidBlob(target_id), source_s3_key, remote_filename, remote_subpath, now, now, now]
+        );
+        return json({ id }, 201);
+      }
+
+      const retryMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/retry$/);
+      if (retryMatch && method === "POST") {
+        await xsqldQuery(
+          env,
+          "UPDATE delivery_jobs SET status = 'pending', retry_count = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE id = ?",
+          [now, now, uuidBlob(retryMatch[1])]
+        );
+        return json({ ok: true });
+      }
+
+      // ---------------- Audit Logs ----------------
+      if (pathname === "/api/audit-logs" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at
+           FROM audit_logs ORDER BY created_at DESC LIMIT 100`
+        );
+        return json({ logs: rows });
+      }
+
+      return json({ error: "not found" }, 404);
+    } catch (err) {
+      return json({ error: err?.message || String(err) }, 500);
+    }
+  },
+};

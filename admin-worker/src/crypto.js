@@ -1,0 +1,169 @@
+/**
+ * Hash password using WebCrypto PBKDF2-HMAC-SHA256.
+ * Format: pbkdf2_sha256$<iterations>$<base64_salt>$<base64_hash>
+ * Verified directly by Rust gateway `src/auth/mod.rs`.
+ */
+export async function hashPassword(password, iterations = 100000) {
+  const enc = new TextEncoder();
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+    keyMaterial,
+    256
+  );
+  const hashBytes = new Uint8Array(bits);
+  return `pbkdf2_sha256$${iterations}$${toBase64(salt)}$${toBase64(hashBytes)}`;
+}
+
+function toBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function toHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function constantTimeEqual(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const len = Math.max(sa.length, sb.length);
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (sa.charCodeAt(i) || 0) ^ (sb.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+async function hmacHex(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return toHex(new Uint8Array(sig));
+}
+
+/**
+ * Issue a signed session cookie value: "<exp_sec>.<nonce>.<hmac_hex>"
+ */
+export async function signSessionCookie(secret, ttlSeconds = 43200) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const nonce = toHex(crypto.getRandomValues(new Uint8Array(12)));
+  const payload = `${exp}.${nonce}`;
+  const sig = await hmacHex(secret, `sftp-admin-session:${payload}`);
+  return `${payload}.${sig}`;
+}
+
+/**
+ * Verify a signed session cookie value and check expiration.
+ */
+export async function verifySessionCookie(cookieVal, secret) {
+  if (!cookieVal || !secret) return false;
+  const parts = String(cookieVal).split(".");
+  if (parts.length !== 3) return false;
+  const [expStr, nonce, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expected = await hmacHex(secret, `sftp-admin-session:${expStr}.${nonce}`);
+  return constantTimeEqual(sig, expected);
+}
+
+/**
+ * Generate RFC 9562 UUID v7 (48-bit UTC unix ms timestamp + version 7 + variant 2 + 74-bit CSPRNG).
+ */
+export function newId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const ms = BigInt(Date.now());
+  bytes[0] = Number((ms >> 40n) & 0xffn);
+  bytes[1] = Number((ms >> 32n) & 0xffn);
+  bytes[2] = Number((ms >> 24n) & 0xffn);
+  bytes[3] = Number((ms >> 16n) & 0xffn);
+  bytes[4] = Number((ms >> 8n) & 0xffn);
+  bytes[5] = Number(ms & 0xffn);
+  bytes[6] = (bytes[6] & 0x0f) | 0x70; // version 7
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122/9562 variant 10xx
+  return bytesToUuid(bytes);
+}
+
+export function bytesToUuid(bytes) {
+  const hex = toHex(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function uuidToBase64(uuidStr) {
+  const clean = String(uuidStr || "").replace(/-/g, "").trim();
+  if (clean.length !== 32 || !/^[0-9a-fA-F]{32}$/.test(clean)) {
+    throw new Error(`invalid UUID: ${uuidStr}`);
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return toBase64(bytes);
+}
+
+export function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function hexToBytes(hex) {
+  const clean = String(hex || "").trim();
+  if (clean.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(clean)) {
+    throw new Error("APP_MASTER_KEY must be 64 hex chars (32 bytes)");
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Encrypt sensitive string with AES-256-GCM using APP_MASTER_KEY.
+ * Format: aes256gcm$<nonce_b64>$<ciphertext_plus_tag_b64>
+ * Decrypted in memory by Rust gateway `decrypt_aes256gcm`.
+ */
+export async function encryptAes256Gcm(plaintext, masterKeyHex) {
+  if (!plaintext) return null;
+  if (!masterKeyHex) {
+    throw new Error("APP_MASTER_KEY secret is not configured on Worker");
+  }
+  const keyBytes = hexToBytes(masterKeyHex);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"]
+  );
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const enc = new TextEncoder().encode(String(plaintext));
+  const buf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, enc);
+  return `aes256gcm$${toBase64(nonce)}$${toBase64(new Uint8Array(buf))}`;
+}

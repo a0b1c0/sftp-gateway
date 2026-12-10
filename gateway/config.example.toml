@@ -1,0 +1,43 @@
+# sftp-gateway configuration example
+# Copy to config.toml or override via environment variables.
+
+[xsqld]
+# XSQLD / libSQL Hrana HTTP database endpoint (without /v2/pipeline)
+db_url = "https://<your-db-id>.xsqld.dev"
+# Read from env XSQLD_KEY if omitted here
+api_key = ""
+
+[s3]
+# Any S3-compatible object storage (UpCloud, AWS S3, Cloudflare R2, MinIO)
+endpoint = "https://<your-endpoint>.upcloudobjects.com"
+region = "us-1"
+bucket = "your-bucket"
+# All SFTP/FTP files are isolated under this root prefix inside the bucket
+root_prefix = "sftp/"
+# Leave empty to load AES-256-GCM encrypted credentials from XSQLD `app_secrets`
+# using APP_MASTER_KEY env var, or set S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY.
+access_key_id = ""
+secret_access_key = ""
+
+[sftp]
+enabled = true
+listen_addr = "0.0.0.0:2222"
+# Path to Ed25519 host key PEM; auto-generated on first boot if absent
+host_key_path = "./sftp_host_key.pem"
+
+[ftp]
+enabled = true
+listen_addr = "0.0.0.0:21"
+# Public IPv4 or DNS announced in PASV responses (required behind NAT)
+passive_host = "127.0.0.1"
+passive_port_start = 50000
+passive_port_end = 50100
+# Optional FTPS TLS cert/key (PEM). Leave empty to run plain FTP only.
+ftps_cert_path = ""
+ftps_key_path = ""
+ftps_required = false
+
+[delivery]
+enabled = true
+poll_interval_secs = 15
+max_concurrency = 3

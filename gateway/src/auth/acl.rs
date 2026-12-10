@@ -1,0 +1,238 @@
+use crate::db::models::{PathRule, Permission, UserAccount};
+use std::collections::BTreeSet;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AclError {
+    #[error("permission denied for {0}")]
+    PermissionDenied(String),
+    #[error("no mount rule matches path: {0}")]
+    NotFound(String),
+}
+
+/// Normalize a virtual path to canonical Unix form starting with `/`,
+/// resolving `.` and `..` safely without ever escaping `/`.
+pub fn normalize_virtual_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Normalize an S3 relative prefix (no leading `/`, ends with `/` if non-empty).
+pub fn normalize_s3_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPath {
+    pub virtual_path: String,
+    /// Relative key under the configured S3 root_prefix (no leading `/`).
+    pub s3_key: String,
+}
+
+/// Find the longest matching PathRule for `virtual_path` and verify `required` permission.
+pub fn resolve_path(
+    user: &UserAccount,
+    raw_path: &str,
+    required: Permission,
+) -> Result<ResolvedPath, AclError> {
+    let norm = normalize_virtual_path(raw_path);
+
+    let mut best: Option<(&PathRule, String)> = None;
+    let mut best_len = 0usize;
+
+    for rule in &user.path_rules {
+        let mount = normalize_virtual_path(&rule.virtual_path);
+        let matched_rel = if mount == "/" {
+            Some(norm.trim_start_matches('/').to_string())
+        } else if norm == mount {
+            Some(String::new())
+        } else {
+            norm.strip_prefix(&format!("{mount}/"))
+                .map(ToString::to_string)
+        };
+
+        if let Some(rel) = matched_rel {
+            let mlen = mount.len();
+            if best.is_none() || mlen > best_len {
+                best = Some((rule, rel));
+                best_len = mlen;
+            }
+        }
+    }
+
+    let (rule, rel) = best.ok_or_else(|| AclError::NotFound(norm.clone()))?;
+
+    if !rule.permissions.contains(&required) {
+        return Err(AclError::PermissionDenied(format!(
+            "{} requires {:?}",
+            norm, required
+        )));
+    }
+
+    let prefix = normalize_s3_prefix(&rule.s3_prefix);
+    let s3_key = if rel.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}{rel}")
+    };
+
+    Ok(ResolvedPath {
+        virtual_path: norm,
+        s3_key,
+    })
+}
+
+/// Returns virtual child directory names that exist as mount ancestors under `dir_path`.
+/// For example, if user has mounts `/inbox` and `/partner/outbox`, listing `/` returns
+/// `["inbox", "partner"]`, and listing `/partner` returns `["outbox"]`.
+pub fn virtual_mount_children(user: &UserAccount, raw_dir: &str) -> Vec<String> {
+    let dir = normalize_virtual_path(raw_dir);
+    let mut children = BTreeSet::new();
+
+    for rule in &user.path_rules {
+        let mount = normalize_virtual_path(&rule.virtual_path);
+        if mount == "/" || mount == dir {
+            continue;
+        }
+        let rest = if dir == "/" {
+            mount.strip_prefix('/')
+        } else {
+            mount.strip_prefix(&format!("{dir}/"))
+        };
+        if let Some(rest) = rest {
+            if let Some(first) = rest.split('/').next() {
+                if !first.is_empty() {
+                    children.insert(first.to_string());
+                }
+            }
+        }
+    }
+
+    children.into_iter().collect()
+}
+
+/// Simple wildcard glob matcher supporting `*` and `?` (case-sensitive).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_idx, mut match_idx) = (None, 0);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn sample_user() -> UserAccount {
+        UserAccount {
+            id: "u1".into(),
+            username: "partner_a".into(),
+            enabled: true,
+            allowed_protocols: HashSet::new(),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![
+                PathRule {
+                    virtual_path: "/inbox".into(),
+                    s3_prefix: "partners/a/inbox".into(),
+                    permissions: [Permission::List, Permission::Write].into_iter().collect(),
+                },
+                PathRule {
+                    virtual_path: "/outbox".into(),
+                    s3_prefix: "partners/a/outbox/".into(),
+                    permissions: [Permission::List, Permission::Read].into_iter().collect(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn test_normalize_prevents_traversal() {
+        assert_eq!(normalize_virtual_path("/inbox/../../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_virtual_path("///inbox//./sub/file.csv"), "/inbox/sub/file.csv");
+        assert_eq!(normalize_virtual_path(".."), "/");
+    }
+
+    #[test]
+    fn test_resolve_permissions_and_mapping() {
+        let user = sample_user();
+        let res = resolve_path(&user, "/inbox/order.csv", Permission::Write).unwrap();
+        assert_eq!(res.s3_key, "partners/a/inbox/order.csv");
+
+        // Reading from write-only inbox must fail
+        assert!(matches!(
+            resolve_path(&user, "/inbox/order.csv", Permission::Read),
+            Err(AclError::PermissionDenied(_))
+        ));
+
+        // Writing to read-only outbox must fail
+        assert!(matches!(
+            resolve_path(&user, "/outbox/report.csv", Permission::Write),
+            Err(AclError::PermissionDenied(_))
+        ));
+
+        // Unmounted path must fail
+        assert!(matches!(
+            resolve_path(&user, "/secret/data.txt", Permission::Read),
+            Err(AclError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_virtual_mount_children() {
+        let user = sample_user();
+        assert_eq!(virtual_mount_children(&user, "/"), vec!["inbox", "outbox"]);
+    }
+
+    #[test]
+    fn test_glob_match() {
+        assert!(glob_match("*", "anything.csv"));
+        assert!(glob_match("*.csv", "orders_2026.csv"));
+        assert!(!glob_match("*.csv", "orders.tmp"));
+        assert!(glob_match("order_??.txt", "order_01.txt"));
+    }
+}

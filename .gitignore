@@ -1,0 +1,10 @@
+target/
+.env
+*.env
+config.toml
+node_modules/
+admin-worker/.wrangler/
+admin-worker/.dev.vars
+*.pem
+*.key
+.DS_Store

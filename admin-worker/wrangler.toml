@@ -1,0 +1,13 @@
+name = "sftp-gateway-admin"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+XSQLD_DB_URL = "https://<your-db-id>.xsqld.dev"
+GATEWAY_HOST = "sftp.example.com"
+S3_BUCKET_LABEL = "your-bucket/sftp/"
+
+# Required secrets (set via `wrangler secret put`):
+# - XSQLD_KEY: XSQLD database API key
+# - ADMIN_TOKEN: Admin password for Web UI login (HttpOnly Cookie) and Bearer API
+# - APP_MASTER_KEY: 64-char hex (32-byte) AES-256-GCM master key shared with Rust gateway

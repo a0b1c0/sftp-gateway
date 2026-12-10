@@ -1,0 +1,1495 @@
+const COMMON_STYLES = `
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-secondary: #475569;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --primary-soft: #eff6ff;
+    --danger: #dc2626;
+    --danger-soft: #fef2f2;
+    --success: #16a34a;
+    --success-soft: #f0fdf4;
+    --warn: #d97706;
+    --warn-soft: #fffbeb;
+    --radius: 10px;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --shadow-md: 0 10px 30px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  .hidden { display: none !important; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .field label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+  input, select, textarea {
+    width: 100%;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+    font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: all 0.15s;
+    white-space: nowrap;
+  }
+  .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+  .btn-ghost { background: var(--surface); border-color: var(--border-strong); color: var(--text-secondary); }
+  .btn-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+  .btn-danger { background: var(--danger-soft); color: var(--danger); border-color: #fecaca; }
+  .btn-danger:hover:not(:disabled) { background: #fee2e2; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+  .btn-full { width: 100%; padding: 10px 16px; }
+`;
+
+export function renderLoginHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>登录 · SFTP / FTP 网关控制台</title>
+  <style>
+    ${COMMON_STYLES}
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: radial-gradient(circle at 20% 20%, #e0f2fe 0%, transparent 45%),
+                  radial-gradient(circle at 80% 80%, #ede9fe 0%, transparent 45%),
+                  var(--bg);
+    }
+    .login-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 36px 32px;
+      box-shadow: var(--shadow-md);
+    }
+    .login-logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #2563eb, #0ea5e9);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 18px;
+      margin-bottom: 18px;
+      box-shadow: 0 6px 16px rgba(37, 99, 235, 0.25);
+    }
+    .login-card h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .login-card p { margin: 0 0 24px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .login-error {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border: 1px solid #fecaca;
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 12px;
+      margin-bottom: 14px;
+    }
+    .hint { margin-top: 16px; font-size: 11px; color: var(--muted); text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="login-wrap">
+    <form class="login-card" onsubmit="handleLogin(event)">
+      <div class="login-logo">SF</div>
+      <h1>SFTP / FTP 网关控制台</h1>
+      <p>输入管理员口令以建立安全会话（HttpOnly Cookie · 12 小时有效）。</p>
+      <div id="loginErr" class="login-error hidden"></div>
+      <div class="field">
+        <label for="loginToken">管理员口令</label>
+        <input id="loginToken" type="password" placeholder="粘贴 admin-worker-token.txt 内容" autocomplete="current-password" autofocus required />
+      </div>
+      <button id="loginBtn" type="submit" class="btn btn-primary btn-full">登录控制台</button>
+      <div class="hint">会话使用 __Host- HttpOnly · Secure · SameSite=Strict Cookie 保护</div>
+    </form>
+  </div>
+  <script>
+    // Clean up any legacy token from earlier version
+    try { localStorage.removeItem("sftp_gw_admin_token"); } catch {}
+
+    async function handleLogin(ev) {
+      ev.preventDefault();
+      const input = document.getElementById("loginToken");
+      const errBox = document.getElementById("loginErr");
+      const btn = document.getElementById("loginBtn");
+      const token = input.value.trim();
+      errBox.classList.add("hidden");
+      if (!token) return;
+
+      btn.disabled = true;
+      btn.textContent = "正在验证...";
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || ("HTTP " + res.status));
+        }
+        location.reload();
+      } catch (e) {
+        errBox.textContent = "登录失败：" + e.message;
+        errBox.classList.remove("hidden");
+        btn.disabled = false;
+        btn.textContent = "登录控制台";
+      }
+    }
+  </script>
+</body>
+</html>`;
+}
+
+export function renderAppHtml(opts = {}) {
+  const gatewayHost = String(opts.gatewayHost || "your-gateway-host").replace(/["'\\<>]/g, "");
+  const bucketLabel = String(opts.bucketLabel || "your-bucket/sftp/").replace(/["'\\<>]/g, "");
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SFTP / FTP 网关控制台</title>
+  <style>
+    ${COMMON_STYLES}
+    .app { display: flex; min-height: 100vh; }
+    .sidebar {
+      width: 224px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 8px 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #2563eb, #0ea5e9);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .brand-title { font-size: 14px; font-weight: 700; line-height: 1.2; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+    .nav-list { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.12s;
+    }
+    .nav-item:hover { background: var(--surface-2); color: var(--text); }
+    .nav-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    .nav-badge {
+      font-size: 11px;
+      background: var(--surface-2);
+      color: var(--muted);
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .nav-item.active .nav-badge { background: #dbeafe; color: var(--primary); }
+    .sidebar-footer {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--success);
+      font-weight: 600;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+
+    .main-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .topbar {
+      min-height: 56px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 10px clamp(14px, 2.5vw, 28px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .topbar h2 { margin: 0; font-size: 16px; font-weight: 700; }
+    .topbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+    .content { padding: clamp(14px, 2vw, 24px) clamp(14px, 2.5vw, 28px); width: 100%; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    @media (max-width: 1024px) {
+      .app { flex-direction: column; }
+      .sidebar {
+        width: 100%;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 10px 14px;
+        gap: 10px;
+      }
+      .brand { padding: 0 0 8px; margin-bottom: 0; }
+      .nav-list { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+      .nav-item { padding: 6px 10px; gap: 6px; }
+      .sidebar-footer { flex-direction: row; justify-content: space-between; align-items: center; padding-top: 8px; }
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
+    .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .card-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th {
+      background: #f8fafc;
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    td.nowrap { white-space: nowrap; }
+    .filter-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .filter-bar input { width: 220px; padding: 6px 10px; font-size: 12px; }
+    .pass-row { display: flex; gap: 6px; }
+    .pass-row input { flex: 1; }
+    .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+    .preset-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-secondary);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .preset-btn.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #fafcff; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface-2);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #0f172a;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      margin-right: 4px;
+    }
+    .badge-ok { background: var(--success-soft); color: var(--success); }
+    .badge-err { background: var(--danger-soft); color: var(--danger); }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); }
+    .badge-blue { background: var(--primary-soft); color: var(--primary); }
+    .badge-gray { background: var(--surface-2); color: var(--text-secondary); }
+    .empty { text-align: center; padding: 44px 20px; color: var(--muted); font-size: 13px; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      backdrop-filter: blur(2px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      background: var(--surface);
+      border-radius: 14px;
+      box-shadow: var(--shadow-md);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .modal-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .modal-head h3 { margin: 0; font-size: 15px; font-weight: 700; }
+    .modal-body { padding: 18px 20px; max-height: 75vh; overflow-y: auto; }
+    .modal-foot {
+      padding: 12px 20px;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+    .checks { display: flex; flex-wrap: wrap; gap: 10px; padding-top: 4px; }
+    .checks label {
+      display: inline-flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .checks input { width: auto; }
+
+    .toast {
+      position: fixed;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-16px) scale(0.86);
+      opacity: 0;
+      pointer-events: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 9px 18px 9px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      color: #f8fafc;
+      background: rgba(10, 15, 28, 0.92);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      z-index: 120;
+      transition: transform 0.34s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.22s ease;
+      max-width: calc(100vw - 32px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .toast.show {
+      transform: translateX(-50%) translateY(0) scale(1);
+      opacity: 1;
+    }
+    .toast-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: #38bdf8;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
+    }
+    .toast.ok .toast-dot {
+      background: #22c55e;
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.85);
+    }
+    .toast.err .toast-dot {
+      background: #ef4444;
+      box-shadow: 0 0 10px rgba(239, 68, 68, 0.85);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">SF</div>
+        <div>
+          <div class="brand-title">File Gateway</div>
+          <div class="brand-sub">SFTP · FTP · FTPS</div>
+        </div>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="users" onclick="switchTab('users')">
+          <span>登录账号</span><span id="cnt-users" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="rules" onclick="switchTab('rules')">
+          <span>路径与权限</span><span id="cnt-rules" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="targets" onclick="switchTab('targets')">
+          <span>外部投递目标</span><span id="cnt-targets" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="routes" onclick="switchTab('routes')">
+          <span>自动投递路由</span><span id="cnt-routes" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="pulls" onclick="switchTab('pulls')">
+          <span>定时拉取</span><span id="cnt-pulls" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="jobs" onclick="switchTab('jobs')">
+          <span>投递任务</span><span id="cnt-jobs" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="logs" onclick="switchTab('logs')">
+          <span>审计日志</span><span id="cnt-logs" class="nav-badge">0</span>
+        </button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="status-pill"><span class="dot"></span>XSQLD 已连接</div>
+        <div>桶前缀：<code>${bucketLabel}</code></div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <h2 id="pageTitle">登录账号</h2>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost btn-sm" onclick="refreshAll(true)">刷新</button>
+          <button id="primaryActionBtn" class="btn btn-primary btn-sm" onclick="openCurrentModal()">+ 新建账号</button>
+          <button class="btn btn-ghost btn-sm" onclick="logout()">退出登录</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <div id="kpiGrid" class="kpi-grid">
+          <div class="kpi"><div class="kpi-label">启用账号</div><div id="kpi-users" class="kpi-val">0</div></div>
+          <div class="kpi"><div class="kpi-label">路径权限规则</div><div id="kpi-rules" class="kpi-val">0</div></div>
+          <div class="kpi"><div class="kpi-label">外部投递目标</div><div id="kpi-targets" class="kpi-val">0</div></div>
+          <div class="kpi"><div class="kpi-label">待处理 / 失败任务</div><div id="kpi-jobs" class="kpi-val">0</div></div>
+        </div>
+
+        <section id="sec-users" class="card">
+          <div class="card-head"><h3>SFTP / FTP 登录账号</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>用户名</th><th>状态</th><th>允许协议</th><th>认证方式</th><th>IP 白名单</th><th>备注</th><th>操作</th></tr></thead>
+              <tbody id="tb-users"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-rules" class="card hidden">
+          <div class="card-head"><h3>虚拟路径映射与权限（实际存储于对象存储 sftp/ 下）</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>账号</th><th>虚拟路径</th><th>S3 子前缀</th><th>权限</th><th>操作</th></tr></thead>
+              <tbody id="tb-rules"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-targets" class="card hidden">
+          <div class="card-head"><h3>外部投递目标服务器（密码与私钥均 AES-256-GCM 加密存库）</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>目标名称</th><th>状态</th><th>协议</th><th>地址</th><th>登录账号</th><th>远端目录</th><th>操作</th></tr></thead>
+              <tbody id="tb-targets"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-routes" class="card hidden">
+          <div class="card-head"><h3>上传完成自动投递路由</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>规则名称</th><th>状态</th><th>来源账号</th><th>虚拟路径前缀</th><th>文件名匹配</th><th>目标服务器</th><th>操作</th></tr></thead>
+              <tbody id="tb-routes"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-pulls" class="card hidden">
+          <div class="card-head"><h3>定时主动拉取（从外部 SFTP / FTP 拉取文件写入 S3）</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>任务名称</th><th>状态</th><th>外部目标</th><th>远端目录 / 匹配</th><th>写入 S3 前缀</th><th>周期</th><th>上次执行 / 错误</th><th>操作</th></tr></thead>
+              <tbody id="tb-pulls"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-jobs" class="card hidden">
+          <div class="card-head"><h3>投递任务队列（最近 100 条）</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>状态</th><th>源对象 Key</th><th>目标文件名</th><th>重试</th><th>错误信息</th><th>创建时间</th><th>操作</th></tr></thead>
+              <tbody id="tb-jobs"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-logs" class="card hidden">
+          <div class="card-head">
+            <h3>系统审计日志（最近 100 条）</h3>
+            <div class="filter-bar">
+              <input id="logFilter" placeholder="筛选用户 / 协议 / 动作 / 路径..." oninput="renderLogs()" />
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>时间</th><th>协议</th><th>用户</th><th>动作</th><th>路径</th><th>大小</th><th>结果</th><th>详情</th></tr></thead>
+              <tbody id="tb-logs"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modalTitle">新建</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal()">关闭</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button id="modalSubmitBtn" class="btn btn-primary" onclick="submitModal()">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"><span class="toast-dot"></span><span id="toastText"></span></div>
+
+  <script>
+    try { localStorage.removeItem("sftp_gw_admin_token"); } catch {}
+
+    let CURRENT_TAB = "users";
+    let EDIT_CONTEXT = null; // { kind: "user"|"rule"|"target"|"route"|"pull", id }
+    let SELECTED_ROLE_PRESET = "none";
+    const GATEWAY_HOST = "${gatewayHost}";
+    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [] };
+
+    const TAB_META = {
+      users:   { title: "登录账号",     action: "+ 新建账号" },
+      rules:   { title: "路径与权限",   action: "+ 添加路径规则" },
+      targets: { title: "外部投递目标", action: "+ 新增投递目标" },
+      routes:  { title: "自动投递路由", action: "+ 新增自动路由" },
+      pulls:   { title: "定时拉取",     action: "+ 新增拉取任务" },
+      jobs:    { title: "投递任务",     action: "+ 手动触发投递" },
+      logs:    { title: "审计日志",     action: null },
+    };
+
+    function toast(text, type = "ok") {
+      const el = document.getElementById("toast");
+      const txt = document.getElementById("toastText");
+      txt.textContent = text;
+      el.className = "toast " + type;
+      void el.offsetWidth;
+      el.classList.add("show");
+      clearTimeout(window._toastTimer);
+      window._toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function fmtTime(ms) {
+      return ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "-";
+    }
+
+    function fmtBytes(n) {
+      if (!n) return "0 B";
+      const units = ["B", "KB", "MB", "GB"];
+      let i = 0, v = Number(n);
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return (i === 0 ? v : v.toFixed(1)) + " " + units[i];
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        credentials: "same-origin",
+        headers: {
+          "content-type": "application/json",
+          ...(opts.headers || {}),
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = new Error(data.error || ("HTTP " + res.status));
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    async function logout() {
+      await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
+      location.reload();
+    }
+
+    function switchTab(tab) {
+      CURRENT_TAB = tab;
+      document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+      Object.keys(TAB_META).forEach((k) => document.getElementById("sec-" + k).classList.toggle("hidden", k !== tab));
+      document.getElementById("kpiGrid").classList.toggle("hidden", tab !== "users");
+      document.getElementById("pageTitle").textContent = TAB_META[tab].title;
+      const actBtn = document.getElementById("primaryActionBtn");
+      if (TAB_META[tab].action) {
+        actBtn.textContent = TAB_META[tab].action;
+        actBtn.classList.remove("hidden");
+      } else {
+        actBtn.classList.add("hidden");
+      }
+    }
+
+    async function refreshAll(showToast = false) {
+      try {
+        const [u, r, t, rt, p, j, l] = await Promise.all([
+          api("/api/users"),
+          api("/api/path-rules"),
+          api("/api/targets"),
+          api("/api/routes"),
+          api("/api/pulls"),
+          api("/api/jobs"),
+          api("/api/audit-logs"),
+        ]);
+        STATE = {
+          users: u.users || [],
+          rules: r.path_rules || [],
+          targets: t.targets || [],
+          routes: rt.routes || [],
+          pulls: p.pulls || [],
+          jobs: j.jobs || [],
+          logs: l.logs || [],
+        };
+        renderAll();
+        if (showToast) toast("数据已刷新");
+      } catch (e) {
+        if (e.status === 401) {
+          location.reload();
+        } else {
+          toast("加载失败：" + e.message, "err");
+        }
+      }
+    }
+
+    function renderAll() {
+      const userMap = Object.fromEntries(STATE.users.map((x) => [x.id, x.username]));
+      const targetMap = Object.fromEntries(STATE.targets.map((x) => [x.id, x.name]));
+
+      document.getElementById("cnt-users").textContent = STATE.users.length;
+      document.getElementById("cnt-rules").textContent = STATE.rules.length;
+      document.getElementById("cnt-targets").textContent = STATE.targets.length;
+      document.getElementById("cnt-routes").textContent = STATE.routes.length;
+      document.getElementById("cnt-pulls").textContent = STATE.pulls.length;
+      document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
+      document.getElementById("cnt-logs").textContent = STATE.logs.length;
+
+      document.getElementById("kpi-users").textContent = STATE.users.filter((x) => x.enabled).length + " / " + STATE.users.length;
+      document.getElementById("kpi-rules").textContent = STATE.rules.length;
+      document.getElementById("kpi-targets").textContent = STATE.targets.length;
+      document.getElementById("kpi-jobs").textContent = STATE.jobs.filter((x) => x.status === "pending" || x.status === "failed").length;
+
+      document.getElementById("tb-users").innerHTML = STATE.users.length
+        ? STATE.users.map((x) => \`<tr>
+            <td><strong>\${esc(x.username)}</strong></td>
+            <td><span class="badge \${x.enabled ? 'badge-ok' : 'badge-err'}">\${x.enabled ? '启用' : '停用'}</span></td>
+            <td>\${x.allowed_protocols.split(',').filter(Boolean).map((p) => \`<span class="badge badge-blue">\${esc(p)}</span>\`).join('')}</td>
+            <td>\${x.has_password ? '<span class="badge badge-gray">密码</span>' : ''}\${x.ssh_public_keys ? '<span class="badge badge-gray">SSH公钥</span>' : ''}</td>
+            <td>\${x.allowed_ips ? \`<code>\${esc(x.allowed_ips)}</code>\` : '<span style="color:var(--muted)">不限</span>'}</td>
+            <td>\${esc(x.note || '-')}</td>
+            <td class="nowrap">
+              <button class="btn btn-ghost btn-sm" onclick="copyConn('\${esc(x.username)}')">连接</button>
+              <button class="btn btn-ghost btn-sm" onclick="openEditUser('\${esc(x.id)}')">编辑</button>
+              <button class="btn btn-ghost btn-sm" onclick="toggleUser('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" onclick="delItem('/api/users/\${esc(x.id)}', '删除账号及关联路径规则？')">删除</button>
+            </td>
+          </tr>\`).join("")
+        : '<tr><td colspan="7" class="empty">暂无登录账号，点击右上角「+ 新建账号」创建第一个 SFTP/FTP 账号</td></tr>';
+
+      document.getElementById("tb-rules").innerHTML = STATE.rules.length
+        ? STATE.rules.map((x) => \`<tr>
+            <td><strong>\${esc(userMap[x.user_id] || x.user_id)}</strong></td>
+            <td><code>\${esc(x.virtual_path)}</code></td>
+            <td><code>sftp/\${esc(x.s3_prefix.replace(/^\\/+/, ''))}</code></td>
+            <td>\${x.permissions.split(',').filter(Boolean).map((p) => \`<span class="badge badge-gray">\${esc(p)}</span>\`).join('')}</td>
+            <td class="nowrap">
+              <button class="btn btn-ghost btn-sm" onclick="openEditRule('\${esc(x.id)}')">编辑</button>
+              <button class="btn btn-danger btn-sm" onclick="delItem('/api/path-rules/\${esc(x.id)}', '确认删除该路径规则？')">删除</button>
+            </td>
+          </tr>\`).join("")
+        : '<tr><td colspan="5" class="empty">暂无路径映射规则，请先创建账号再配置虚拟路径与权限</td></tr>';
+
+      document.getElementById("tb-targets").innerHTML = STATE.targets.length
+        ? STATE.targets.map((x) => \`<tr>
+            <td><strong>\${esc(x.name)}</strong>\${x.ssh_host_key_fingerprint ? ' <span class="badge badge-ok" title="已绑定 Host Key 指纹">指纹校验</span>' : ''}</td>
+            <td><span class="badge \${x.enabled ? 'badge-ok' : 'badge-err'}">\${x.enabled ? '启用' : '停用'}</span></td>
+            <td><span class="badge badge-blue">\${esc(x.protocol)}</span></td>
+            <td><code>\${esc(x.host)}:\${esc(x.port)}</code></td>
+            <td>\${esc(x.username)}</td>
+            <td><code>\${esc(x.remote_dir)}</code></td>
+            <td class="nowrap">
+              <button class="btn btn-ghost btn-sm" onclick="openEditTarget('\${esc(x.id)}')">编辑</button>
+              <button class="btn btn-ghost btn-sm" onclick="toggleTarget('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" onclick="delItem('/api/targets/\${esc(x.id)}', '确认删除该外部投递目标？')">删除</button>
+            </td>
+          </tr>\`).join("")
+        : '<tr><td colspan="7" class="empty">暂无外部投递目标，点击右上角「+ 新增投递目标」配置</td></tr>';
+
+      document.getElementById("tb-routes").innerHTML = STATE.routes.length
+        ? STATE.routes.map((x) => \`<tr>
+            <td><strong>\${esc(x.name)}</strong></td>
+            <td><span class="badge \${x.enabled ? 'badge-ok' : 'badge-err'}">\${x.enabled ? '启用' : '停用'}</span></td>
+            <td>\${esc(x.source_user_id === '*' ? '全部账号 (*)' : (userMap[x.source_user_id] || x.source_user_id))}</td>
+            <td><code>\${esc(x.source_path_prefix)}</code></td>
+            <td><code>\${esc(x.filename_glob)}</code></td>
+            <td><span class="badge badge-blue">\${esc(targetMap[x.target_id] || x.target_id)}</span></td>
+            <td class="nowrap">
+              <button class="btn btn-ghost btn-sm" onclick="openEditRoute('\${esc(x.id)}')">编辑</button>
+              <button class="btn btn-ghost btn-sm" onclick="toggleRoute('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" onclick="delItem('/api/routes/\${esc(x.id)}', '确认删除该自动路由？')">删除</button>
+            </td>
+          </tr>\`).join("")
+        : '<tr><td colspan="7" class="empty">暂无自动投递路由，配置后收到文件将自动推送到外部目标</td></tr>';
+
+      document.getElementById("tb-pulls").innerHTML = STATE.pulls.length
+        ? STATE.pulls.map((x) => \`<tr>
+            <td><strong>\${esc(x.name)}</strong></td>
+            <td><span class="badge \${x.enabled ? 'badge-ok' : 'badge-err'}">\${x.enabled ? '启用' : '停用'}</span></td>
+            <td><span class="badge badge-blue">\${esc(targetMap[x.target_id] || x.target_id)}</span></td>
+            <td><code>\${esc(x.remote_dir)}</code> · <code>\${esc(x.filename_glob)}</code></td>
+            <td><code>sftp/\${esc(x.s3_prefix.replace(/^\\/+/, ''))}</code></td>
+            <td class="nowrap">每 \${esc(x.interval_secs)}s\${x.delete_after_pull ? ' · 拉后删' : ''}</td>
+            <td style="max-width:220px;word-break:break-word">\${x.last_error ? \`<span style="color:var(--danger)">\${esc(x.last_error)}</span>\` : fmtTime(x.last_run_at)}</td>
+            <td class="nowrap">
+              <button class="btn btn-ghost btn-sm" onclick="runPullNow('\${esc(x.id)}')">立即拉取</button>
+              <button class="btn btn-ghost btn-sm" onclick="openEditPull('\${esc(x.id)}')">编辑</button>
+              <button class="btn btn-ghost btn-sm" onclick="togglePull('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" onclick="delItem('/api/pulls/\${esc(x.id)}', '确认删除该定时拉取任务？')">删除</button>
+            </td>
+          </tr>\`).join("")
+        : '<tr><td colspan="8" class="empty">暂无定时拉取任务，可配置定期从外部 SFTP/FTP 拉取文件存入 S3</td></tr>';
+
+      document.getElementById("tb-jobs").innerHTML = STATE.jobs.length
+        ? STATE.jobs.map((x) => {
+            const cls = x.status === "success" ? "badge-ok" : (x.status === "failed" ? "badge-err" : "badge-warn");
+            return \`<tr>
+              <td><span class="badge \${cls}">\${esc(x.status)}</span></td>
+              <td><code>\${esc(x.source_s3_key)}</code></td>
+              <td>\${esc(x.remote_filename)}</td>
+              <td>\${esc(x.retry_count)} / \${esc(x.max_retries)}</td>
+              <td style="color:var(--danger);max-width:260px;word-break:break-word">\${esc(x.last_error || '-')}</td>
+              <td>\${fmtTime(x.created_at)}</td>
+              <td><button class="btn btn-ghost btn-sm" onclick="retryJob('\${esc(x.id)}')">重试</button></td>
+            </tr>\`;
+          }).join("")
+        : '<tr><td colspan="7" class="empty">暂无投递任务</td></tr>';
+
+      renderLogs();
+    }
+
+    function renderLogs() {
+      const q = (document.getElementById("logFilter")?.value || "").trim().toLowerCase();
+      const list = q
+        ? STATE.logs.filter((x) =>
+            [x.protocol, x.username, x.action, x.path, x.status, x.detail]
+              .some((v) => String(v || "").toLowerCase().includes(q))
+          )
+        : STATE.logs;
+
+      document.getElementById("tb-logs").innerHTML = list.length
+        ? list.map((x) => \`<tr>
+            <td class="nowrap">\${fmtTime(x.created_at)}</td>
+            <td class="nowrap"><span class="badge badge-blue">\${esc(x.protocol)}</span></td>
+            <td class="nowrap"><strong>\${esc(x.username)}</strong></td>
+            <td class="nowrap">\${esc(x.action)}</td>
+            <td><code>\${esc(x.path || '-')}</code></td>
+            <td class="nowrap">\${fmtBytes(x.size_bytes)}</td>
+            <td class="nowrap"><span class="badge \${x.status === 'ok' ? 'badge-ok' : 'badge-err'}">\${esc(x.status)}</span></td>
+            <td style="color:var(--muted);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="\${esc(x.detail || '')}">\${esc(x.detail || '-')}</td>
+          </tr>\`).join("")
+        : '<tr><td colspan="8" class="empty">暂无匹配的审计日志</td></tr>';
+    }
+
+    function copyConn(username) {
+      const text = "SFTP: sftp -P 2222 " + username + "@" + GATEWAY_HOST + " | FTP: ftp://" + username + "@" + GATEWAY_HOST + ":21";
+      navigator.clipboard?.writeText(text).then(
+        () => toast("已复制连接信息：" + username + "@" + GATEWAY_HOST),
+        () => prompt("复制连接信息：", text)
+      );
+    }
+
+    function genPass(inputId) {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%";
+      const arr = crypto.getRandomValues(new Uint8Array(16));
+      let pw = "";
+      for (const b of arr) pw += chars[b % chars.length];
+      const el = document.getElementById(inputId);
+      el.type = "text";
+      el.value = pw;
+      navigator.clipboard?.writeText(pw).catch(() => {});
+      toast("已生成随机密码并复制到剪贴板");
+    }
+
+    function togglePassVis(inputId) {
+      const el = document.getElementById(inputId);
+      el.type = el.type === "password" ? "text" : "password";
+    }
+
+    function selectRolePreset(preset, btn) {
+      SELECTED_ROLE_PRESET = preset;
+      document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const subWrap = document.getElementById("f_preset_s3_wrap");
+      if (subWrap) subWrap.classList.toggle("hidden", preset === "none");
+    }
+
+    function applyPermPreset(perms) {
+      document.querySelectorAll('input[name="f_perm"]').forEach((cb) => {
+        cb.checked = perms.includes(cb.value);
+      });
+    }
+
+    function openEditUser(id) {
+      const u = STATE.users.find((x) => x.id === id);
+      if (!u) return;
+      EDIT_CONTEXT = { kind: "user", id };
+      const protos = u.allowed_protocols.split(",").map((s) => s.trim());
+      document.getElementById("modalTitle").textContent = "编辑账号 · " + u.username;
+      document.getElementById("modalBody").innerHTML = \`
+        <div class="field"><label>重置登录密码（留空则保持原密码不变）</label>
+          <div class="pass-row">
+            <input id="f_pass" type="password" placeholder="留空不修改密码" />
+            <button type="button" class="btn btn-ghost btn-sm" onclick="togglePassVis('f_pass')">显隐</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="genPass('f_pass')">随机</button>
+          </div>
+        </div>
+        <div class="field"><label>允许协议</label>
+          <div class="checks">
+            <label><input type="checkbox" name="f_proto" value="sftp" \${protos.includes('sftp') ? 'checked' : ''} /> SFTP</label>
+            <label><input type="checkbox" name="f_proto" value="ftps" \${protos.includes('ftps') ? 'checked' : ''} /> FTPS</label>
+            <label><input type="checkbox" name="f_proto" value="ftp" \${protos.includes('ftp') ? 'checked' : ''} /> FTP（明文）</label>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>IP 白名单（可选 CIDR）</label><input id="f_ips" value="\${esc(u.allowed_ips)}" placeholder="203.0.113.0/24" /></div>
+          <div class="field"><label>备注</label><input id="f_note" value="\${esc(u.note)}" /></div>
+        </div>
+        <div class="field"><label>SSH 公钥（多行）</label><textarea id="f_keys" rows="3">\${esc(u.ssh_public_keys)}</textarea></div>\`;
+      document.getElementById("modalBackdrop").classList.remove("hidden");
+    }
+
+    function openEditRule(id) {
+      const r = STATE.rules.find((x) => x.id === id);
+      if (!r) return;
+      EDIT_CONTEXT = { kind: "rule", id };
+      const perms = r.permissions.split(",").map((s) => s.trim());
+      document.getElementById("modalTitle").textContent = "编辑路径规则";
+      document.getElementById("modalBody").innerHTML = \`
+        <div class="form-row">
+          <div class="field"><label>虚拟路径 *</label><input id="f_vpath" value="\${esc(r.virtual_path)}" /></div>
+          <div class="field"><label>S3 子前缀（相对 sftp/）*</label><input id="f_s3" value="\${esc(r.s3_prefix)}" /></div>
+        </div>
+        <div class="field"><label>快捷权限模板</label>
+          <div class="preset-row">
+            <button type="button" class="preset-btn" onclick="applyPermPreset(['list','write','rename'])">仅接收</button>
+            <button type="button" class="preset-btn" onclick="applyPermPreset(['list','read'])">仅发送</button>
+            <button type="button" class="preset-btn" onclick="applyPermPreset(['list','read','write','mkdir','rename','delete'])">全部权限</button>
+          </div>
+        </div>
+        <div class="field"><label>允许操作权限</label>
+          <div class="checks">
+            \${['list','read','write','mkdir','rename','delete'].map((p) => \`<label><input type="checkbox" name="f_perm" value="\${p}" \${perms.includes(p) ? 'checked' : ''} /> \${p}</label>\`).join('')}
+          </div>
+        </div>\`;
+      document.getElementById("modalBackdrop").classList.remove("hidden");
+    }
+
+    function openEditTarget(id) {
+      const t = STATE.targets.find((x) => x.id === id);
+      if (!t) return;
+      EDIT_CONTEXT = { kind: "target", id };
+      document.getElementById("modalTitle").textContent = "编辑外部投递目标 · " + t.name;
+      document.getElementById("modalBody").innerHTML = \`
+        <div class="form-row">
+          <div class="field"><label>目标名称 *</label><input id="f_tname" value="\${esc(t.name)}" /></div>
+          <div class="field"><label>协议 *</label><select id="f_tproto"><option value="sftp" \${t.protocol==='sftp'?'selected':''}>SFTP</option><option value="ftps" \${t.protocol==='ftps'?'selected':''}>FTPS</option><option value="ftp" \${t.protocol==='ftp'?'selected':''}>FTP</option></select></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>服务器地址 (Host) *</label><input id="f_thost" value="\${esc(t.host)}" /></div>
+          <div class="field"><label>端口 *</label><input id="f_tport" type="number" value="\${esc(t.port)}" /></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>用户名 *</label><input id="f_tuser" value="\${esc(t.username)}" /></div>
+          <div class="field"><label>重置密码（留空保持不变）</label><input id="f_tpass" type="password" placeholder="留空不修改" /></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>远端基础目录</label><input id="f_tdir" value="\${esc(t.remote_dir)}" /></div>
+          <div class="field"><label>SSH Host Key 指纹（可选，防 MITM）</label><input id="f_tfp" value="\${esc(t.ssh_host_key_fingerprint || '')}" placeholder="SHA256:..." /></div>
+        </div>
+        <div class="field"><label>重置 SSH 私钥 PEM（留空保持不变）</label><textarea id="f_tkey" rows="2" placeholder="留空不修改"></textarea></div>\`;
+      document.getElementById("modalBackdrop").classList.remove("hidden");
+    }
+
+    function openEditRoute(id) {
+      const r = STATE.routes.find((x) => x.id === id);
+      if (!r) return;
+      EDIT_CONTEXT = { kind: "route", id };
+      const userOpts = STATE.users.map((x) => \`<option value="\${esc(x.id)}" \${r.source_user_id===x.id?'selected':''}>\${esc(x.username)}</option>\`).join("");
+      const targetOpts = STATE.targets.map((x) => \`<option value="\${esc(x.id)}" \${r.target_id===x.id?'selected':''}>\${esc(x.name)} (\${esc(x.protocol)})</option>\`).join("");
+      document.getElementById("modalTitle").textContent = "编辑自动投递路由";
+      document.getElementById("modalBody").innerHTML = \`
+        <div class="field"><label>规则名称 *</label><input id="f_rname" value="\${esc(r.name)}" /></div>
+        <div class="form-row">
+          <div class="field"><label>来源账号</label><select id="f_ruser"><option value="*" \${r.source_user_id==='*'?'selected':''}>全部账号 (*)</option>\${userOpts}</select></div>
+          <div class="field"><label>投递目标 *</label><select id="f_rtarget">\${targetOpts}</select></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>虚拟路径前缀</label><input id="f_rprefix" value="\${esc(r.source_path_prefix)}" /></div>
+          <div class="field"><label>文件名匹配 (Glob)</label><input id="f_rglob" value="\${esc(r.filename_glob)}" /></div>
+        </div>
+        <div class="field"><label>远端子目录（可选）</label><input id="f_rsub" value="\${esc(r.target_subpath)}" /></div>\`;
+      document.getElementById("modalBackdrop").classList.remove("hidden");
+    }
+
+    function openEditPull(id) {
+      const p = STATE.pulls.find((x) => x.id === id);
+      if (!p) return;
+      EDIT_CONTEXT = { kind: "pull", id };
+      const targetOpts = STATE.targets.map((x) => \`<option value="\${esc(x.id)}" \${p.target_id===x.id?'selected':''}>\${esc(x.name)} (\${esc(x.protocol)})</option>\`).join("");
+      document.getElementById("modalTitle").textContent = "编辑定时拉取任务";
+      document.getElementById("modalBody").innerHTML = \`
+        <div class="form-row">
+          <div class="field"><label>任务名称 *</label><input id="f_pname" value="\${esc(p.name)}" /></div>
+          <div class="field"><label>外部目标 *</label><select id="f_ptarget">\${targetOpts}</select></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>远端目录</label><input id="f_pdir" value="\${esc(p.remote_dir)}" /></div>
+          <div class="field"><label>文件名匹配 (Glob)</label><input id="f_pglob" value="\${esc(p.filename_glob)}" /></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>写入 S3 子前缀（相对 sftp/）*</label><input id="f_ps3" value="\${esc(p.s3_prefix)}" /></div>
+          <div class="field"><label>拉取间隔（秒，最小 30）</label><input id="f_pinterval" type="number" min="30" value="\${esc(p.interval_secs)}" /></div>
+        </div>
+        <div class="checks"><label><input id="f_pdel" type="checkbox" \${p.delete_after_pull ? 'checked' : ''} /> 拉取成功后删除远端文件</label></div>\`;
+      document.getElementById("modalBackdrop").classList.remove("hidden");
+    }
+
+    function openCurrentModal() {
+      EDIT_CONTEXT = null;
+      SELECTED_ROLE_PRESET = "receiver";
+      const title = document.getElementById("modalTitle");
+      const body = document.getElementById("modalBody");
+      const userOpts = STATE.users.map((x) => \`<option value="\${esc(x.id)}">\${esc(x.username)}</option>\`).join("");
+      const targetOpts = STATE.targets.map((x) => \`<option value="\${esc(x.id)}">\${esc(x.name)} (\${esc(x.protocol)})</option>\`).join("");
+
+      if (CURRENT_TAB === "users") {
+        title.textContent = "新建 SFTP / FTP 账号";
+        body.innerHTML = \`
+          <div class="field"><label>角色预设（一步自动配好路径与最小权限）</label>
+            <div class="preset-row">
+              <button type="button" class="preset-btn active" onclick="selectRolePreset('receiver', this)">仅接收 (/inbox 只写)</button>
+              <button type="button" class="preset-btn" onclick="selectRolePreset('sender', this)">仅发送 (/outbox 只读)</button>
+              <button type="button" class="preset-btn" onclick="selectRolePreset('both', this)">双向 (/inbox + /outbox)</button>
+              <button type="button" class="preset-btn" onclick="selectRolePreset('none', this)">仅建账号（稍后配路径）</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>用户名 *</label><input id="f_name" placeholder="例如 sftp_in / partner_a" /></div>
+            <div class="field"><label>登录密码（仅公钥可留空）</label>
+              <div class="pass-row">
+                <input id="f_pass" type="password" placeholder="设置密码" />
+                <button type="button" class="btn btn-ghost btn-sm" onclick="togglePassVis('f_pass')">显隐</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="genPass('f_pass')">随机</button>
+              </div>
+            </div>
+          </div>
+          <div id="f_preset_s3_wrap" class="field"><label>S3 业务目录名（留空默认同用户名，最终落在 sftp/&lt;目录&gt;/ 下）</label>
+            <input id="f_preset_s3" placeholder="留空自动使用用户名" />
+          </div>
+          <div class="field"><label>允许协议</label>
+            <div class="checks">
+              <label><input type="checkbox" name="f_proto" value="sftp" checked /> SFTP</label>
+              <label><input type="checkbox" name="f_proto" value="ftps" checked /> FTPS</label>
+              <label><input type="checkbox" name="f_proto" value="ftp" /> FTP（明文）</label>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>IP 白名单（可选 CIDR，逗号分隔）</label><input id="f_ips" placeholder="203.0.113.0/24" /></div>
+            <div class="field"><label>备注</label><input id="f_note" placeholder="合作方说明" /></div>
+          </div>
+          <div class="field"><label>SSH 公钥（可选，多行）</label><textarea id="f_keys" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea></div>\`;
+      } else if (CURRENT_TAB === "rules") {
+        if (!STATE.users.length) return toast("请先创建至少一个登录账号", "err");
+        title.textContent = "添加路径映射与权限";
+        body.innerHTML = \`
+          <div class="field"><label>所属账号 *</label><select id="f_user">\${userOpts}</select></div>
+          <div class="form-row">
+            <div class="field"><label>虚拟路径 *</label><input id="f_vpath" placeholder="/inbox 或 /outbox" /></div>
+            <div class="field"><label>S3 子前缀（相对 sftp/）*</label><input id="f_s3" placeholder="partners/a/inbox/" /></div>
+          </div>
+          <div class="field"><label>快捷权限模板</label>
+            <div class="preset-row">
+              <button type="button" class="preset-btn" onclick="applyPermPreset(['list','write','rename'])">仅接收 (list+write+rename)</button>
+              <button type="button" class="preset-btn" onclick="applyPermPreset(['list','read'])">仅发送/拉取 (list+read)</button>
+              <button type="button" class="preset-btn" onclick="applyPermPreset(['list','read','write','mkdir','rename','delete'])">全部权限</button>
+            </div>
+          </div>
+          <div class="field"><label>允许操作权限</label>
+            <div class="checks">
+              <label><input type="checkbox" name="f_perm" value="list" checked /> 列目录 (list)</label>
+              <label><input type="checkbox" name="f_perm" value="read" /> 下载 (read)</label>
+              <label><input type="checkbox" name="f_perm" value="write" checked /> 上传 (write)</label>
+              <label><input type="checkbox" name="f_perm" value="mkdir" /> 建目录 (mkdir)</label>
+              <label><input type="checkbox" name="f_perm" value="rename" checked /> 重命名 (rename)</label>
+              <label><input type="checkbox" name="f_perm" value="delete" /> 删除 (delete)</label>
+            </div>
+          </div>\`;
+      } else if (CURRENT_TAB === "targets") {
+        title.textContent = "新增外部投递目标";
+        body.innerHTML = \`
+          <div class="form-row">
+            <div class="field"><label>目标名称 *</label><input id="f_tname" placeholder="partner_sftp" /></div>
+            <div class="field"><label>协议 *</label><select id="f_tproto" onchange="document.getElementById('f_tport').value=this.value==='sftp'?22:21"><option value="sftp">SFTP</option><option value="ftps">FTPS</option><option value="ftp">FTP</option></select></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>服务器地址 (Host) *</label><input id="f_thost" placeholder="sftp.example.com" /></div>
+            <div class="field"><label>端口 *</label><input id="f_tport" type="number" value="22" /></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>用户名 *</label><input id="f_tuser" /></div>
+            <div class="field"><label>密码（可选）</label><input id="f_tpass" type="password" /></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>远端基础目录</label><input id="f_tdir" value="/" /></div>
+            <div class="field"><label>SSH Host Key 指纹（可选，防 MITM）</label><input id="f_tfp" placeholder="SHA256:..." /></div>
+          </div>
+          <div class="field"><label>SSH 私钥 PEM（仅 SFTP 公钥登录需要，将加密存库）</label><textarea id="f_tkey" rows="3"></textarea></div>\`;
+      } else if (CURRENT_TAB === "routes") {
+        if (!STATE.targets.length) return toast("请先创建至少一个外部投递目标", "err");
+        title.textContent = "新增自动投递路由";
+        body.innerHTML = \`
+          <div class="field"><label>规则名称 *</label><input id="f_rname" placeholder="收到订单自动转发" /></div>
+          <div class="form-row">
+            <div class="field"><label>来源账号</label><select id="f_ruser"><option value="*">全部账号 (*)</option>\${userOpts}</select></div>
+            <div class="field"><label>投递目标 *</label><select id="f_rtarget">\${targetOpts}</select></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>虚拟路径前缀</label><input id="f_rprefix" value="/inbox" /></div>
+            <div class="field"><label>文件名匹配 (Glob)</label><input id="f_rglob" value="*" placeholder="*.csv" /></div>
+          </div>
+          <div class="field"><label>远端子目录（可选）</label><input id="f_rsub" placeholder="incoming" /></div>\`;
+      } else if (CURRENT_TAB === "pulls") {
+        if (!STATE.targets.length) return toast("请先创建至少一个外部投递目标", "err");
+        title.textContent = "新增定时拉取任务";
+        body.innerHTML = \`
+          <div class="form-row">
+            <div class="field"><label>任务名称 *</label><input id="f_pname" placeholder="拉取银行对账单" /></div>
+            <div class="field"><label>外部目标 *</label><select id="f_ptarget">\${targetOpts}</select></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>远端目录</label><input id="f_pdir" value="/" /></div>
+            <div class="field"><label>文件名匹配 (Glob)</label><input id="f_pglob" value="*" placeholder="*.csv" /></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>写入 S3 子前缀（相对 sftp/）*</label><input id="f_ps3" placeholder="pulled/bank/" /></div>
+            <div class="field"><label>拉取间隔（秒，最小 30）</label><input id="f_pinterval" type="number" min="30" value="300" /></div>
+          </div>
+          <div class="checks"><label><input id="f_pdel" type="checkbox" /> 拉取成功后删除远端文件</label></div>\`;
+      } else if (CURRENT_TAB === "jobs") {
+        if (!STATE.targets.length) return toast("请先创建至少一个外部投递目标", "err");
+        title.textContent = "手动触发投递任务";
+        body.innerHTML = \`
+          <div class="field"><label>投递目标 *</label><select id="f_jtarget">\${targetOpts}</select></div>
+          <div class="field"><label>源 S3 对象 Key（相对 sftp/）*</label><input id="f_jkey" placeholder="partners/a/outbox/report.csv" /></div>
+          <div class="form-row">
+            <div class="field"><label>远端文件名（留空同源名）</label><input id="f_jname" /></div>
+            <div class="field"><label>远端子目录（可选）</label><input id="f_jsub" /></div>
+          </div>\`;
+      }
+
+      document.getElementById("modalBackdrop").classList.remove("hidden");
+    }
+
+    function closeModal() {
+      document.getElementById("modalBackdrop").classList.add("hidden");
+    }
+
+    async function submitModal() {
+      const btn = document.getElementById("modalSubmitBtn");
+      btn.disabled = true;
+      try {
+        if (EDIT_CONTEXT) {
+          const { kind, id } = EDIT_CONTEXT;
+          if (kind === "user") {
+            const u = STATE.users.find((x) => x.id === id);
+            const protos = [...document.querySelectorAll('input[name="f_proto"]:checked')].map((x) => x.value).join(",");
+            await api("/api/users/" + id, {
+              method: "PUT",
+              body: JSON.stringify({
+                enabled: u ? Boolean(u.enabled) : true,
+                password: document.getElementById("f_pass").value,
+                allowed_protocols: protos || "sftp",
+                allowed_ips: document.getElementById("f_ips").value,
+                ssh_public_keys: document.getElementById("f_keys").value,
+                note: document.getElementById("f_note").value,
+              }),
+            });
+            toast("账号已更新");
+          } else if (kind === "rule") {
+            const perms = [...document.querySelectorAll('input[name="f_perm"]:checked')].map((x) => x.value).join(",");
+            await api("/api/path-rules/" + id, {
+              method: "PUT",
+              body: JSON.stringify({
+                virtual_path: document.getElementById("f_vpath").value,
+                s3_prefix: document.getElementById("f_s3").value,
+                permissions: perms || "list",
+              }),
+            });
+            toast("路径规则已更新");
+          } else if (kind === "target") {
+            const t = STATE.targets.find((x) => x.id === id);
+            await api("/api/targets/" + id, {
+              method: "PUT",
+              body: JSON.stringify({
+                name: document.getElementById("f_tname").value,
+                protocol: document.getElementById("f_tproto").value,
+                host: document.getElementById("f_thost").value,
+                port: Number(document.getElementById("f_tport").value),
+                username: document.getElementById("f_tuser").value,
+                password: document.getElementById("f_tpass").value,
+                remote_dir: document.getElementById("f_tdir").value,
+                ssh_host_key_fingerprint: document.getElementById("f_tfp").value,
+                ssh_private_key: document.getElementById("f_tkey").value,
+                enabled: t ? Boolean(t.enabled) : true,
+              }),
+            });
+            toast("外部目标已更新");
+          } else if (kind === "route") {
+            const r = STATE.routes.find((x) => x.id === id);
+            await api("/api/routes/" + id, {
+              method: "PUT",
+              body: JSON.stringify({
+                name: document.getElementById("f_rname").value,
+                source_user_id: document.getElementById("f_ruser").value,
+                target_id: document.getElementById("f_rtarget").value,
+                source_path_prefix: document.getElementById("f_rprefix").value,
+                filename_glob: document.getElementById("f_rglob").value,
+                target_subpath: document.getElementById("f_rsub").value,
+                enabled: r ? Boolean(r.enabled) : true,
+              }),
+            });
+            toast("自动路由已更新");
+          } else if (kind === "pull") {
+            const p = STATE.pulls.find((x) => x.id === id);
+            await api("/api/pulls/" + id, {
+              method: "PUT",
+              body: JSON.stringify({
+                name: document.getElementById("f_pname").value,
+                target_id: document.getElementById("f_ptarget").value,
+                remote_dir: document.getElementById("f_pdir").value,
+                filename_glob: document.getElementById("f_pglob").value,
+                s3_prefix: document.getElementById("f_ps3").value,
+                interval_secs: Number(document.getElementById("f_pinterval").value),
+                delete_after_pull: document.getElementById("f_pdel").checked,
+                enabled: p ? Boolean(p.enabled) : true,
+              }),
+            });
+            toast("定时拉取任务已更新");
+          }
+          EDIT_CONTEXT = null;
+        } else if (CURRENT_TAB === "users") {
+          const username = document.getElementById("f_name").value.trim();
+          const protos = [...document.querySelectorAll('input[name="f_proto"]:checked')].map((x) => x.value).join(",");
+          const created = await api("/api/users", {
+            method: "POST",
+            body: JSON.stringify({
+              username,
+              password: document.getElementById("f_pass").value,
+              allowed_protocols: protos || "sftp",
+              allowed_ips: document.getElementById("f_ips").value,
+              ssh_public_keys: document.getElementById("f_keys").value,
+              note: document.getElementById("f_note").value,
+            }),
+          });
+          const baseDir = (document.getElementById("f_preset_s3")?.value || "").trim().replace(/^\\/+|\\/+$/g, "") || username;
+          if (SELECTED_ROLE_PRESET === "receiver" || SELECTED_ROLE_PRESET === "both") {
+            await api("/api/path-rules", {
+              method: "POST",
+              body: JSON.stringify({
+                user_id: created.id,
+                virtual_path: "/inbox",
+                s3_prefix: baseDir + "/inbox/",
+                permissions: "list,write,rename",
+              }),
+            });
+          }
+          if (SELECTED_ROLE_PRESET === "sender" || SELECTED_ROLE_PRESET === "both") {
+            await api("/api/path-rules", {
+              method: "POST",
+              body: JSON.stringify({
+                user_id: created.id,
+                virtual_path: "/outbox",
+                s3_prefix: baseDir + "/outbox/",
+                permissions: "list,read",
+              }),
+            });
+          }
+          toast(SELECTED_ROLE_PRESET === "none" ? "账号已创建" : "账号与路径权限已一步创建完成");
+        } else if (CURRENT_TAB === "rules") {
+          const perms = [...document.querySelectorAll('input[name="f_perm"]:checked')].map((x) => x.value).join(",");
+          await api("/api/path-rules", {
+            method: "POST",
+            body: JSON.stringify({
+              user_id: document.getElementById("f_user").value,
+              virtual_path: document.getElementById("f_vpath").value,
+              s3_prefix: document.getElementById("f_s3").value,
+              permissions: perms || "list",
+            }),
+          });
+          toast("路径规则已添加");
+        } else if (CURRENT_TAB === "targets") {
+          await api("/api/targets", {
+            method: "POST",
+            body: JSON.stringify({
+              name: document.getElementById("f_tname").value,
+              protocol: document.getElementById("f_tproto").value,
+              host: document.getElementById("f_thost").value,
+              port: Number(document.getElementById("f_tport").value),
+              username: document.getElementById("f_tuser").value,
+              password: document.getElementById("f_tpass").value,
+              remote_dir: document.getElementById("f_tdir").value,
+              ssh_host_key_fingerprint: document.getElementById("f_tfp").value,
+              ssh_private_key: document.getElementById("f_tkey").value,
+            }),
+          });
+          toast("投递目标已加密保存");
+        } else if (CURRENT_TAB === "routes") {
+          await api("/api/routes", {
+            method: "POST",
+            body: JSON.stringify({
+              name: document.getElementById("f_rname").value,
+              source_user_id: document.getElementById("f_ruser").value,
+              target_id: document.getElementById("f_rtarget").value,
+              source_path_prefix: document.getElementById("f_rprefix").value,
+              filename_glob: document.getElementById("f_rglob").value,
+              target_subpath: document.getElementById("f_rsub").value,
+            }),
+          });
+          toast("自动路由已创建");
+        } else if (CURRENT_TAB === "pulls") {
+          await api("/api/pulls", {
+            method: "POST",
+            body: JSON.stringify({
+              name: document.getElementById("f_pname").value,
+              target_id: document.getElementById("f_ptarget").value,
+              remote_dir: document.getElementById("f_pdir").value,
+              filename_glob: document.getElementById("f_pglob").value,
+              s3_prefix: document.getElementById("f_ps3").value,
+              interval_secs: Number(document.getElementById("f_pinterval").value),
+              delete_after_pull: document.getElementById("f_pdel").checked,
+            }),
+          });
+          toast("定时拉取任务已创建");
+        } else if (CURRENT_TAB === "jobs") {
+          await api("/api/jobs", {
+            method: "POST",
+            body: JSON.stringify({
+              target_id: document.getElementById("f_jtarget").value,
+              source_s3_key: document.getElementById("f_jkey").value,
+              remote_filename: document.getElementById("f_jname").value,
+              remote_subpath: document.getElementById("f_jsub").value,
+            }),
+          });
+          toast("投递任务已入队");
+        }
+        closeModal();
+        await refreshAll(false);
+      } catch (e) {
+        toast("保存失败：" + e.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function toggleUser(id, nextEnabled) {
+      const u = STATE.users.find((x) => x.id === id);
+      if (!u) return;
+      try {
+        await api("/api/users/" + id, {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: Boolean(nextEnabled),
+            allowed_protocols: u.allowed_protocols,
+            ssh_public_keys: u.ssh_public_keys,
+            allowed_ips: u.allowed_ips,
+            note: u.note,
+          }),
+        });
+        toast(nextEnabled ? "账号已启用" : "账号已停用");
+        await refreshAll(false);
+      } catch (e) {
+        toast("操作失败：" + e.message, "err");
+      }
+    }
+
+    async function toggleTarget(id, nextEnabled) {
+      const t = STATE.targets.find((x) => x.id === id);
+      if (!t) return;
+      try {
+        await api("/api/targets/" + id, {
+          method: "PUT",
+          body: JSON.stringify({ ...t, password: "", ssh_private_key: "", enabled: Boolean(nextEnabled) }),
+        });
+        toast(nextEnabled ? "目标已启用" : "目标已停用");
+        await refreshAll(false);
+      } catch (e) { toast("操作失败：" + e.message, "err"); }
+    }
+
+    async function toggleRoute(id, nextEnabled) {
+      const r = STATE.routes.find((x) => x.id === id);
+      if (!r) return;
+      try {
+        await api("/api/routes/" + id, {
+          method: "PUT",
+          body: JSON.stringify({ ...r, enabled: Boolean(nextEnabled) }),
+        });
+        toast(nextEnabled ? "路由已启用" : "路由已停用");
+        await refreshAll(false);
+      } catch (e) { toast("操作失败：" + e.message, "err"); }
+    }
+
+    async function togglePull(id, nextEnabled) {
+      const p = STATE.pulls.find((x) => x.id === id);
+      if (!p) return;
+      try {
+        await api("/api/pulls/" + id, {
+          method: "PUT",
+          body: JSON.stringify({ ...p, enabled: Boolean(nextEnabled) }),
+        });
+        toast(nextEnabled ? "拉取任务已启用" : "拉取任务已停用");
+        await refreshAll(false);
+      } catch (e) { toast("操作失败：" + e.message, "err"); }
+    }
+
+    async function runPullNow(id) {
+      try {
+        await api("/api/pulls/" + id + "/run", { method: "POST" });
+        toast("已触发立即拉取");
+        await refreshAll(false);
+      } catch (e) { toast("触发失败：" + e.message, "err"); }
+    }
+
+    async function retryJob(id) {
+      try {
+        await api("/api/jobs/" + id + "/retry", { method: "POST" });
+        toast("任务已重新入队");
+        await refreshAll(false);
+      } catch (e) {
+        toast("重试失败：" + e.message, "err");
+      }
+    }
+
+    async function delItem(url, msg) {
+      if (!confirm(msg)) return;
+      try {
+        await api(url, { method: "DELETE" });
+        toast("已删除");
+        await refreshAll(false);
+      } catch (e) {
+        toast("删除失败：" + e.message, "err");
+      }
+    }
+
+    refreshAll(false);
+  </script>
+</body>
+</html>`;
+}

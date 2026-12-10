@@ -1,0 +1,725 @@
+pub mod models;
+
+use crate::db::models::*;
+use anyhow::{anyhow, Context, Result};
+use base64::{
+    engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD},
+    Engine,
+};
+use chrono::Utc;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct XsqldClient {
+    http: Client,
+    pipeline_url: String,
+    api_key: String,
+    master_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PipelineRequest {
+    requests: Vec<HranaReq>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HranaReq {
+    Execute { stmt: HranaStmt },
+    Close,
+}
+
+#[derive(Debug, Serialize)]
+struct HranaStmt {
+    sql: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<HranaArg>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HranaArg {
+    Null,
+    Integer { value: String },
+    Text { value: String },
+    Blob { base64: String },
+}
+
+impl HranaArg {
+    pub fn text(s: impl Into<String>) -> Self {
+        Self::Text { value: s.into() }
+    }
+    pub fn int(n: i64) -> Self {
+        Self::Integer {
+            value: n.to_string(),
+        }
+    }
+    pub fn uuid_blob(uuid_str: &str) -> Result<Self> {
+        let parsed = Uuid::parse_str(uuid_str.trim())
+            .with_context(|| format!("invalid UUID string: {uuid_str}"))?;
+        Ok(Self::Blob {
+            base64: B64.encode(parsed.as_bytes()),
+        })
+    }
+    pub fn opt_uuid_blob(uuid_str: Option<&str>) -> Result<Self> {
+        match uuid_str {
+            Some(s) if !s.trim().is_empty() && s.trim() != "*" => Self::uuid_blob(s),
+            _ => Ok(Self::Null),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PipelineResponse {
+    results: Vec<HranaResItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HranaResItem {
+    #[serde(rename = "type")]
+    kind: String,
+    response: Option<HranaOkResp>,
+    error: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HranaOkResp {
+    result: Option<HranaExecResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HranaExecResult {
+    #[serde(default)]
+    cols: Vec<HranaCol>,
+    #[serde(default)]
+    rows: Vec<Vec<HranaCell>>,
+    #[serde(default)]
+    affected_row_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HranaCol {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HranaCell {
+    #[serde(rename = "type")]
+    kind: String,
+    value: Option<Value>,
+    base64: Option<String>,
+}
+
+pub type Row = HashMap<String, Option<String>>;
+
+fn cell_to_opt_string(cell: &HranaCell) -> Option<String> {
+    if cell.kind == "null" {
+        return None;
+    }
+    if cell.kind == "blob" {
+        let b64 = cell.base64.as_deref()?;
+        let bytes = B64_NO_PAD.decode(b64.trim_end_matches('=')).ok()?;
+        if bytes.len() == 16 {
+            return Uuid::from_slice(&bytes).ok().map(|u| u.to_string());
+        }
+        return Some(b64.to_string());
+    }
+    match &cell.value {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::Bool(b)) => Some(b.to_string()),
+        Some(v) => Some(v.to_string()),
+        None => None,
+    }
+}
+
+fn col_str(row: &Row, key: &str) -> String {
+    row.get(key)
+        .and_then(|v| v.as_ref())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn col_opt_str(row: &Row, key: &str) -> Option<String> {
+    row.get(key).and_then(|v| v.as_ref()).cloned()
+}
+
+fn col_i64(row: &Row, key: &str) -> i64 {
+    row.get(key)
+        .and_then(|v| v.as_ref())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+impl XsqldClient {
+    pub fn new(db_url: &str, api_key: &str, master_key: Option<String>) -> Result<Self> {
+        let base = db_url.trim_end_matches('/');
+        let pipeline_url = format!("{base}/v2/pipeline");
+        let http = Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .context("failed to build reqwest client")?;
+        Ok(Self {
+            http,
+            pipeline_url,
+            api_key: api_key.to_string(),
+            master_key,
+        })
+    }
+
+    fn decrypt_if_needed(&self, val: Option<String>) -> Result<Option<String>> {
+        match val {
+            Some(s) if s.starts_with("aes256gcm$") => {
+                let mk = self.master_key.as_deref().ok_or_else(|| {
+                    anyhow!("encrypted target secret found but APP_MASTER_KEY is not set")
+                })?;
+                Ok(Some(decrypt_aes256gcm(&s, mk)?))
+            }
+            other => Ok(other),
+        }
+    }
+
+    pub async fn query(
+        &self,
+        sql: &str,
+        args: Vec<HranaArg>,
+        primary: bool,
+    ) -> Result<(Vec<Row>, u64)> {
+        let body = PipelineRequest {
+            requests: vec![
+                HranaReq::Execute {
+                    stmt: HranaStmt {
+                        sql: sql.to_string(),
+                        args,
+                    },
+                },
+                HranaReq::Close,
+            ],
+        };
+
+        let mut req = self
+            .http
+            .post(&self.pipeline_url)
+            .bearer_auth(&self.api_key)
+            .json(&body);
+
+        if primary {
+            req = req.header("x-xsqld-read", "primary");
+        }
+
+        let resp = req.send().await.context("xsqld HTTP request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("xsqld HTTP {}: {}", status, txt));
+        }
+
+        let parsed: PipelineResponse = resp
+            .json()
+            .await
+            .context("failed to decode xsqld pipeline response")?;
+        let first = parsed
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("empty xsqld pipeline response"))?;
+
+        if first.kind == "error" {
+            return Err(anyhow!("xsqld SQL error: {:?}", first.error));
+        }
+
+        let exec = first
+            .response
+            .and_then(|r| r.result)
+            .ok_or_else(|| anyhow!("missing xsqld execute result"))?;
+
+        let col_names: Vec<String> = exec
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("col_{i}")))
+            .collect();
+
+        let mut rows = Vec::with_capacity(exec.rows.len());
+        for raw_row in exec.rows {
+            let mut map = HashMap::with_capacity(col_names.len());
+            for (idx, cell) in raw_row.iter().enumerate() {
+                if let Some(name) = col_names.get(idx) {
+                    map.insert(name.clone(), cell_to_opt_string(cell));
+                }
+            }
+            rows.push(map);
+        }
+
+        Ok((rows, exec.affected_row_count))
+    }
+
+    pub async fn find_user_by_username(&self, username: &str) -> Result<Option<UserAccount>> {
+        let (rows, _) = self
+            .query(
+                "SELECT id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips
+                 FROM users WHERE username = ? LIMIT 1",
+                vec![HranaArg::text(username)],
+                true,
+            )
+            .await?;
+
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+
+        let user_id = col_str(row, "id");
+        let (rule_rows, _) = self
+            .query(
+                "SELECT virtual_path, s3_prefix, permissions
+                 FROM path_rules WHERE user_id = ?",
+                vec![HranaArg::uuid_blob(&user_id)?],
+                true,
+            )
+            .await?;
+
+        let path_rules = rule_rows
+            .iter()
+            .map(|r| {
+                let perms: HashSet<Permission> = col_str(r, "permissions")
+                    .split(',')
+                    .filter_map(Permission::parse)
+                    .collect();
+                PathRule {
+                    virtual_path: col_str(r, "virtual_path"),
+                    s3_prefix: col_str(r, "s3_prefix"),
+                    permissions: perms,
+                }
+            })
+            .collect();
+
+        let allowed_protocols: HashSet<Protocol> = col_str(row, "allowed_protocols")
+            .split(',')
+            .filter_map(Protocol::parse)
+            .collect();
+
+        let ssh_public_keys: Vec<String> = col_str(row, "ssh_public_keys")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(ToString::to_string)
+            .collect();
+
+        let allowed_ips: Vec<String> = col_str(row, "allowed_ips")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        Ok(Some(UserAccount {
+            id: user_id,
+            username: col_str(row, "username"),
+            enabled: col_i64(row, "enabled") != 0,
+            allowed_protocols,
+            password_hash: col_opt_str(row, "password_hash").filter(|s| !s.is_empty()),
+            ssh_public_keys,
+            allowed_ips,
+            path_rules,
+        }))
+    }
+
+    pub async fn list_enabled_routes_for_user(&self, user_id: &str) -> Result<Vec<DeliveryRoute>> {
+        let (rows, _) = self
+            .query(
+                "SELECT id, name, source_path_prefix, filename_glob, target_id, target_subpath
+                 FROM delivery_routes
+                 WHERE enabled = 1 AND (source_user_id = ? OR source_user_id IS NULL)",
+                vec![HranaArg::uuid_blob(user_id)?],
+                true,
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|r| DeliveryRoute {
+                id: col_str(r, "id"),
+                name: col_str(r, "name"),
+                source_path_prefix: col_str(r, "source_path_prefix"),
+                filename_glob: col_str(r, "filename_glob"),
+                target_id: col_str(r, "target_id"),
+                target_subpath: col_str(r, "target_subpath"),
+            })
+            .collect())
+    }
+
+    pub async fn enqueue_delivery_job(
+        &self,
+        route_id: Option<String>,
+        target_id: &str,
+        source_s3_key: &str,
+        remote_filename: &str,
+        remote_subpath: &str,
+    ) -> Result<String> {
+        let id = Uuid::now_v7().to_string();
+        let now = Utc::now().timestamp_millis();
+        self.query(
+            "INSERT INTO delivery_jobs
+             (id, route_id, target_id, source_s3_key, remote_filename, remote_subpath, status, retry_count, max_retries, next_retry_at, last_error, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 5, ?, '', ?, ?)",
+            vec![
+                HranaArg::uuid_blob(&id)?,
+                HranaArg::opt_uuid_blob(route_id.as_deref())?,
+                HranaArg::uuid_blob(target_id)?,
+                HranaArg::text(source_s3_key),
+                HranaArg::text(remote_filename),
+                HranaArg::text(remote_subpath),
+                HranaArg::int(now),
+                HranaArg::int(now),
+                HranaArg::int(now),
+            ],
+            true,
+        )
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn reset_stale_running_jobs(&self) -> Result<u64> {
+        let now = Utc::now().timestamp_millis();
+        let (_, affected) = self
+            .query(
+                "UPDATE delivery_jobs SET status = 'pending', next_retry_at = ?, updated_at = ? WHERE status = 'running'",
+                vec![HranaArg::int(now), HranaArg::int(now)],
+                true,
+            )
+            .await?;
+        Ok(affected)
+    }
+
+    pub async fn claim_due_jobs(&self, limit: i64) -> Result<Vec<DeliveryJob>> {
+        let now = Utc::now().timestamp_millis();
+        let (rows, _) = self
+            .query(
+                "SELECT id, target_id, source_s3_key, remote_filename, remote_subpath, retry_count, max_retries
+                 FROM delivery_jobs
+                 WHERE status = 'pending' AND next_retry_at <= ?
+                 ORDER BY next_retry_at ASC
+                 LIMIT ?",
+                vec![HranaArg::int(now), HranaArg::int(limit)],
+                true,
+            )
+            .await?;
+
+        let mut claimed = Vec::new();
+        for r in rows {
+            let id = col_str(&r, "id");
+            let (_, affected) = self
+                .query(
+                    "UPDATE delivery_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'",
+                    vec![HranaArg::int(now), HranaArg::uuid_blob(&id)?],
+                    true,
+                )
+                .await?;
+            if affected == 1 {
+                claimed.push(DeliveryJob {
+                    id,
+                    target_id: col_str(&r, "target_id"),
+                    source_s3_key: col_str(&r, "source_s3_key"),
+                    remote_filename: col_str(&r, "remote_filename"),
+                    remote_subpath: col_str(&r, "remote_subpath"),
+                    retry_count: col_i64(&r, "retry_count"),
+                    max_retries: col_i64(&r, "max_retries"),
+                });
+            }
+        }
+        Ok(claimed)
+    }
+
+    pub async fn get_delivery_target(&self, target_id: &str) -> Result<Option<DeliveryTarget>> {
+        let (rows, _) = self
+            .query(
+                "SELECT name, protocol, host, port, username, password, ssh_private_key, ssh_host_key_fingerprint, remote_dir, use_temp_suffix, enabled
+                 FROM delivery_targets WHERE id = ? LIMIT 1",
+                vec![HranaArg::uuid_blob(target_id)?],
+                true,
+            )
+            .await?;
+
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+
+        let proto = Protocol::parse(&col_str(r, "protocol")).unwrap_or(Protocol::Sftp);
+        let password = self.decrypt_if_needed(col_opt_str(r, "password").filter(|s| !s.is_empty()))?;
+        let ssh_private_key =
+            self.decrypt_if_needed(col_opt_str(r, "ssh_private_key").filter(|s| !s.is_empty()))?;
+
+        Ok(Some(DeliveryTarget {
+            name: col_str(r, "name"),
+            protocol: proto,
+            host: col_str(r, "host"),
+            port: col_i64(r, "port") as u16,
+            username: col_str(r, "username"),
+            password,
+            ssh_private_key,
+            ssh_host_key_fingerprint: col_str(r, "ssh_host_key_fingerprint"),
+            remote_dir: col_str(r, "remote_dir"),
+            use_temp_suffix: col_i64(r, "use_temp_suffix") != 0,
+            enabled: col_i64(r, "enabled") != 0,
+        }))
+    }
+
+    pub async fn mark_job_success(&self, job_id: &str) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        self.query(
+            "UPDATE delivery_jobs SET status = 'success', last_error = '', updated_at = ?, finished_at = ? WHERE id = ?",
+            vec![HranaArg::int(now), HranaArg::int(now), HranaArg::uuid_blob(job_id)?],
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_job_retry_or_failed(
+        &self,
+        job_id: &str,
+        retry_count: i64,
+        max_retries: i64,
+        err_msg: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let next_retry = retry_count + 1;
+        if next_retry >= max_retries {
+            self.query(
+                "UPDATE delivery_jobs SET status = 'failed', retry_count = ?, last_error = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+                vec![
+                    HranaArg::int(next_retry),
+                    HranaArg::text(err_msg),
+                    HranaArg::int(now),
+                    HranaArg::int(now),
+                    HranaArg::uuid_blob(job_id)?,
+                ],
+                true,
+            )
+            .await?;
+        } else {
+            let delay_secs = match next_retry {
+                1 => 10,
+                2 => 60,
+                3 => 300,
+                4 => 1800,
+                _ => 3600,
+            };
+            let next_at = now + delay_secs * 1000;
+            self.query(
+                "UPDATE delivery_jobs SET status = 'pending', retry_count = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                vec![
+                    HranaArg::int(next_retry),
+                    HranaArg::int(next_at),
+                    HranaArg::text(err_msg),
+                    HranaArg::int(now),
+                    HranaArg::uuid_blob(job_id)?,
+                ],
+                true,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    // ---------------- Pull Schedules ----------------
+
+    pub async fn list_due_pull_schedules(&self) -> Result<Vec<PullSchedule>> {
+        let now = Utc::now().timestamp_millis();
+        let (rows, _) = self
+            .query(
+                "SELECT id, name, target_id, remote_dir, filename_glob, s3_prefix, interval_secs, delete_after_pull
+                 FROM pull_schedules
+                 WHERE enabled = 1 AND next_run_at <= ?
+                 ORDER BY next_run_at ASC LIMIT 10",
+                vec![HranaArg::int(now)],
+                true,
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|r| PullSchedule {
+                id: col_str(r, "id"),
+                name: col_str(r, "name"),
+                target_id: col_str(r, "target_id"),
+                remote_dir: col_str(r, "remote_dir"),
+                filename_glob: col_str(r, "filename_glob"),
+                s3_prefix: col_str(r, "s3_prefix"),
+                interval_secs: col_i64(r, "interval_secs").max(30),
+                delete_after_pull: col_i64(r, "delete_after_pull") != 0,
+            })
+            .collect())
+    }
+
+    pub async fn has_pulled_file(
+        &self,
+        schedule_id: &str,
+        remote_path: &str,
+        size_bytes: u64,
+    ) -> Result<bool> {
+        let (rows, _) = self
+            .query(
+                "SELECT 1 AS hit FROM pull_history WHERE schedule_id = ? AND remote_path = ? AND size_bytes = ? LIMIT 1",
+                vec![
+                    HranaArg::uuid_blob(schedule_id)?,
+                    HranaArg::text(remote_path),
+                    HranaArg::int(size_bytes as i64),
+                ],
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    pub async fn record_pulled_file(
+        &self,
+        schedule_id: &str,
+        remote_path: &str,
+        size_bytes: u64,
+        s3_key: &str,
+    ) -> Result<()> {
+        let id = Uuid::now_v7().to_string();
+        let now = Utc::now().timestamp_millis();
+        self.query(
+            "INSERT OR IGNORE INTO pull_history (id, schedule_id, remote_path, size_bytes, s3_key, pulled_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                HranaArg::uuid_blob(&id)?,
+                HranaArg::uuid_blob(schedule_id)?,
+                HranaArg::text(remote_path),
+                HranaArg::int(size_bytes as i64),
+                HranaArg::text(s3_key),
+                HranaArg::int(now),
+            ],
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_pull_schedule_result(
+        &self,
+        schedule_id: &str,
+        interval_secs: i64,
+        last_error: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let next_run = now + interval_secs.max(30) * 1000;
+        self.query(
+            "UPDATE pull_schedules SET last_run_at = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            vec![
+                HranaArg::int(now),
+                HranaArg::int(next_run),
+                HranaArg::text(last_error),
+                HranaArg::int(now),
+                HranaArg::uuid_blob(schedule_id)?,
+            ],
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    // ---------------- Secrets & Maintenance ----------------
+
+    pub async fn get_encrypted_secret(
+        &self,
+        key: &str,
+        master_key_hex: &str,
+    ) -> Result<Option<String>> {
+        let (rows, _) = self
+            .query(
+                "SELECT ciphertext FROM app_secrets WHERE key = ? LIMIT 1",
+                vec![HranaArg::text(key)],
+                true,
+            )
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let ct = col_str(row, "ciphertext");
+        let plaintext = decrypt_aes256gcm(&ct, master_key_hex)?;
+        Ok(Some(plaintext))
+    }
+
+    pub async fn prune_old_audit_logs(&self, retain_days: i64) -> Result<u64> {
+        let cutoff = Utc::now().timestamp_millis() - retain_days * 86_400_000;
+        let (_, affected) = self
+            .query(
+                "DELETE FROM audit_logs WHERE created_at < ?",
+                vec![HranaArg::int(cutoff)],
+                true,
+            )
+            .await?;
+        Ok(affected)
+    }
+
+    pub async fn write_audit(&self, ev: AuditEvent) {
+        let id = Uuid::now_v7().to_string();
+        let Ok(id_arg) = HranaArg::uuid_blob(&id) else {
+            return;
+        };
+        let now = Utc::now().timestamp_millis();
+        let res = self
+            .query(
+                "INSERT INTO audit_logs (id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    id_arg,
+                    HranaArg::text(&ev.protocol),
+                    HranaArg::text(&ev.username),
+                    HranaArg::text(&ev.action),
+                    HranaArg::text(&ev.path),
+                    HranaArg::int(ev.size_bytes as i64),
+                    HranaArg::text(&ev.status),
+                    HranaArg::text(&ev.detail),
+                    HranaArg::text(&ev.remote_ip),
+                    HranaArg::int(now),
+                ],
+                true,
+            )
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "failed to write audit log to xsqld");
+        }
+    }
+}
+
+pub fn decrypt_aes256gcm(encoded: &str, master_key_hex: &str) -> Result<String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let rest = encoded
+        .strip_prefix("aes256gcm$")
+        .ok_or_else(|| anyhow!("unsupported secret cipher format"))?;
+    let parts: Vec<&str> = rest.split('$').collect();
+    if parts.len() != 2 {
+        return Err(anyhow!("malformed aes256gcm payload"));
+    }
+    let key_bytes = hex::decode(master_key_hex.trim()).context("invalid APP_MASTER_KEY hex")?;
+    if key_bytes.len() != 32 {
+        return Err(anyhow!("APP_MASTER_KEY must be 32 bytes (64 hex chars)"));
+    }
+    let nonce_bytes = B64_NO_PAD
+        .decode(parts[0].trim_end_matches('='))
+        .context("invalid nonce base64")?;
+    let ct_bytes = B64_NO_PAD
+        .decode(parts[1].trim_end_matches('='))
+        .context("invalid ciphertext base64")?;
+    if nonce_bytes.len() != 12 {
+        return Err(anyhow!("invalid AES-256-GCM nonce length"));
+    }
+
+    let cipher =
+        Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| anyhow!("invalid AES key: {e}"))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let pt = cipher
+        .decrypt(nonce, ct_bytes.as_ref())
+        .map_err(|_| anyhow!("AES-256-GCM decryption failed (wrong APP_MASTER_KEY or corrupted data)"))?;
+    String::from_utf8(pt).context("decrypted secret is not valid UTF-8")
+}
