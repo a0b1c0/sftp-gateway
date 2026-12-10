@@ -8,6 +8,11 @@ import {
 } from "./crypto.js";
 import { uuidBlob, xsqldQuery } from "./xsqld.js";
 import { renderAppHtml, renderLoginHtml } from "./ui.js";
+import {
+  issueChallenge,
+  verifyAuthentication,
+  verifyRegistration,
+} from "./webauthn.js";
 
 const SESSION_TTL_SECS = 43200; // 12 hours
 
@@ -120,14 +125,64 @@ export default {
     // Server-side gated HTML entry: zero flash, unauthenticated users never receive dashboard HTML
     if ((pathname === "/" || pathname === "/index.html") && method === "GET") {
       const authed = await isAuthenticatedCookie(request, env, url);
-      return htmlResp(
-        authed
-          ? renderAppHtml({
-              gatewayHost: env.GATEWAY_HOST || "your-gateway-host",
-              bucketLabel: env.S3_BUCKET_LABEL || "your-bucket/sftp/",
-            })
-          : renderLoginHtml()
+      if (authed) {
+        return htmlResp(
+          renderAppHtml({
+            gatewayHost: env.GATEWAY_HOST || "your-gateway-host",
+            bucketLabel: env.S3_BUCKET_LABEL || "your-bucket/sftp/",
+          })
+        );
+      }
+      const { rows } = await xsqldQuery(env, "SELECT COUNT(*) AS cnt FROM admin_passkeys").catch(
+        () => ({ rows: [{ cnt: 0 }] })
       );
+      const hasPasskeys = Number(rows?.[0]?.cnt || 0) > 0;
+      return htmlResp(renderLoginHtml({ hasPasskeys }));
+    }
+
+    // Passkey login options (public)
+    if (pathname === "/api/login/passkey/options" && method === "POST") {
+      if (request.headers.get("origin") && !isSameOrigin(request, url)) {
+        return json({ error: "bad_origin" }, 403);
+      }
+      const { rows } = await xsqldQuery(
+        env,
+        "SELECT credential_id, transports FROM admin_passkeys"
+      );
+      if (!rows.length) {
+        return json({ error: "尚未绑定任何 Passkey，请先使用口令登录后绑定" }, 400);
+      }
+      const challenge = await issueChallenge(env, "login");
+      return json({
+        challenge,
+        rpId: url.hostname,
+        timeout: 60000,
+        userVerification: "preferred",
+        allowCredentials: rows.map((r) => ({
+          id: r.credential_id,
+          type: "public-key",
+          transports: r.transports ? r.transports.split(",").filter(Boolean) : undefined,
+        })),
+      });
+    }
+
+    // Passkey login verify (public) -> issues signed HttpOnly Cookie
+    if (pathname === "/api/login/passkey/verify" && method === "POST") {
+      if (request.headers.get("origin") && !isSameOrigin(request, url)) {
+        return json({ error: "bad_origin" }, 403);
+      }
+      try {
+        const body = await request.json().catch(() => ({}));
+        const keyInfo = await verifyAuthentication(env, url, body);
+        const cookieVal = await signSessionCookie(env.ADMIN_TOKEN, SESSION_TTL_SECS);
+        return json(
+          { ok: true, passkey: keyInfo.name, expires_in_s: SESSION_TTL_SECS },
+          200,
+          { "set-cookie": buildSetCookie(url, cookieVal, SESSION_TTL_SECS) }
+        );
+      } catch (err) {
+        return json({ error: err?.message || "Passkey 验证失败" }, 401);
+      }
     }
 
     // Login: validate ADMIN_TOKEN and issue signed HttpOnly Cookie
@@ -553,6 +608,52 @@ export default {
           "UPDATE delivery_jobs SET status = 'pending', retry_count = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE id = ?",
           [now, now, uuidBlob(retryMatch[1])]
         );
+        return json({ ok: true });
+      }
+
+      // ---------------- Passkeys (Authenticated Management) ----------------
+      if (pathname === "/api/passkeys" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          "SELECT id, name, alg, sign_count, transports, created_at, last_used_at FROM admin_passkeys ORDER BY created_at DESC"
+        );
+        return json({ passkeys: rows });
+      }
+
+      if (pathname === "/api/passkeys/register/options" && method === "POST") {
+        const { rows } = await xsqldQuery(env, "SELECT credential_id FROM admin_passkeys");
+        const challenge = await issueChallenge(env, "register");
+        return json({
+          challenge,
+          rp: { id: url.hostname, name: "SFTP Gateway Admin" },
+          user: {
+            id: "YWRtaW4", // base64url("admin")
+            name: "admin@" + url.hostname,
+            displayName: "Gateway Admin",
+          },
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 },
+          ],
+          authenticatorSelection: {
+            residentKey: "preferred",
+            userVerification: "preferred",
+          },
+          timeout: 60000,
+          attestation: "none",
+          excludeCredentials: rows.map((r) => ({ id: r.credential_id, type: "public-key" })),
+        });
+      }
+
+      if (pathname === "/api/passkeys/register/verify" && method === "POST") {
+        const body = await request.json();
+        const created = await verifyRegistration(env, url, body);
+        return json(created, 201);
+      }
+
+      const pkMatch = pathname.match(/^\/api\/passkeys\/([^/]+)$/);
+      if (pkMatch && method === "DELETE") {
+        await xsqldQuery(env, "DELETE FROM admin_passkeys WHERE id = ?", [uuidBlob(pkMatch[1])]);
         return json({ ok: true });
       }
 

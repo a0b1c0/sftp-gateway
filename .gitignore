@@ -5,6 +5,7 @@ config.toml
 node_modules/
 admin-worker/.wrangler/
 admin-worker/.dev.vars
+admin-worker/wrangler.local.toml
 *.pem
 *.key
 .DS_Store

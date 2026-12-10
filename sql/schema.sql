@@ -124,3 +124,24 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs (username, created_at);
+
+CREATE TABLE IF NOT EXISTS admin_passkeys (
+    id BLOB PRIMARY KEY NOT NULL,
+    credential_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    public_key_spki TEXT NOT NULL,
+    alg INTEGER NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS webauthn_challenges (
+    id BLOB PRIMARY KEY NOT NULL,
+    challenge TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_exp ON webauthn_challenges (expires_at);
+

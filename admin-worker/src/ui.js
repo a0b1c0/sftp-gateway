@@ -73,7 +73,8 @@ const COMMON_STYLES = `
   .btn-full { width: 100%; padding: 10px 16px; }
 `;
 
-export function renderLoginHtml() {
+export function renderLoginHtml(opts = {}) {
+  const hasPasskeys = Boolean(opts.hasPasskeys);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -127,26 +128,113 @@ export function renderLoginHtml() {
       margin-bottom: 14px;
     }
     .hint { margin-top: 16px; font-size: 11px; color: var(--muted); text-align: center; }
+    .divider { display: flex; align-items: center; gap: 10px; margin: 18px 0; color: var(--muted); font-size: 12px; }
+    .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+    .btn-passkey {
+      background: linear-gradient(135deg, #0f172a, #1e293b);
+      color: #fff;
+      border: 1px solid #334155;
+      box-shadow: 0 6px 16px rgba(15, 23, 42, 0.18);
+    }
+    .btn-passkey:hover:not(:disabled) { background: #020617; }
   </style>
 </head>
 <body>
   <div class="login-wrap">
-    <form class="login-card" onsubmit="handleLogin(event)">
+    <div class="login-card">
       <div class="login-logo">SF</div>
       <h1>SFTP / FTP 网关控制台</h1>
-      <p>输入管理员口令以建立安全会话（HttpOnly Cookie · 12 小时有效）。</p>
+      <p>${hasPasskeys ? "推荐使用已绑定的 Passkey / 生物识别快速登录，或使用管理员口令。" : "输入管理员口令建立安全会话，登录后可在「Passkey 安全」中绑定本机生物识别。"}</p>
       <div id="loginErr" class="login-error hidden"></div>
-      <div class="field">
-        <label for="loginToken">管理员口令</label>
-        <input id="loginToken" type="password" placeholder="粘贴 admin-worker-token.txt 内容" autocomplete="current-password" autofocus required />
-      </div>
-      <button id="loginBtn" type="submit" class="btn btn-primary btn-full">登录控制台</button>
+      ${
+        hasPasskeys
+          ? `<button id="passkeyBtn" type="button" class="btn btn-passkey btn-full" onclick="handlePasskeyLogin()">使用 Passkey / Touch ID 登录</button>
+             <div class="divider">或使用管理员口令</div>`
+          : ""
+      }
+      <form onsubmit="handleLogin(event)">
+        <div class="field">
+          <label for="loginToken">管理员口令</label>
+          <input id="loginToken" type="password" placeholder="粘贴管理员口令" autocomplete="current-password" ${hasPasskeys ? "" : "autofocus"} required />
+        </div>
+        <button id="loginBtn" type="submit" class="btn ${hasPasskeys ? "btn-ghost" : "btn-primary"} btn-full">口令登录</button>
+      </form>
       <div class="hint">会话使用 __Host- HttpOnly · Secure · SameSite=Strict Cookie 保护</div>
-    </form>
+    </div>
   </div>
   <script>
-    // Clean up any legacy token from earlier version
     try { localStorage.removeItem("sftp_gw_admin_token"); } catch {}
+
+    function b64uToBuf(s) {
+      const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+      const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out.buffer;
+    }
+
+    function bufToB64u(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+    }
+
+    async function handlePasskeyLogin() {
+      const errBox = document.getElementById("loginErr");
+      const btn = document.getElementById("passkeyBtn");
+      errBox.classList.add("hidden");
+      if (!window.PublicKeyCredential) {
+        errBox.textContent = "当前浏览器不支持 WebAuthn Passkey";
+        errBox.classList.remove("hidden");
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "等待 Passkey 验证...";
+      try {
+        const optRes = await fetch("/api/login/passkey/options", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        const opts = await optRes.json().catch(() => ({}));
+        if (!optRes.ok) throw new Error(opts.error || ("HTTP " + optRes.status));
+
+        const publicKey = {
+          challenge: b64uToBuf(opts.challenge),
+          rpId: opts.rpId,
+          timeout: opts.timeout || 60000,
+          userVerification: opts.userVerification || "preferred",
+          allowCredentials: (opts.allowCredentials || []).map((c) => ({
+            type: "public-key",
+            id: b64uToBuf(c.id),
+            ...(c.transports ? { transports: c.transports } : {}),
+          })),
+        };
+
+        const cred = await navigator.credentials.get({ publicKey });
+        if (!cred) throw new Error("未获取到 Passkey 凭证");
+
+        const verRes = await fetch("/api/login/passkey/verify", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            credential_id: cred.id,
+            client_data_json: bufToB64u(cred.response.clientDataJSON),
+            authenticator_data: bufToB64u(cred.response.authenticatorData),
+            signature: bufToB64u(cred.response.signature),
+          }),
+        });
+        const verData = await verRes.json().catch(() => ({}));
+        if (!verRes.ok) throw new Error(verData.error || ("HTTP " + verRes.status));
+        location.reload();
+      } catch (e) {
+        errBox.textContent = "Passkey 登录失败：" + (e.message || e);
+        errBox.classList.remove("hidden");
+        btn.disabled = false;
+        btn.textContent = "使用 Passkey / Touch ID 登录";
+      }
+    }
 
     async function handleLogin(ev) {
       ev.preventDefault();
@@ -175,7 +263,7 @@ export function renderLoginHtml() {
         errBox.textContent = "登录失败：" + e.message;
         errBox.classList.remove("hidden");
         btn.disabled = false;
-        btn.textContent = "登录控制台";
+        btn.textContent = "口令登录";
       }
     }
   </script>
@@ -526,6 +614,9 @@ export function renderAppHtml(opts = {}) {
         <button class="nav-item" data-tab="logs" onclick="switchTab('logs')">
           <span>审计日志</span><span id="cnt-logs" class="nav-badge">0</span>
         </button>
+        <button class="nav-item" data-tab="passkeys" onclick="switchTab('passkeys')">
+          <span>Passkey 安全</span><span id="cnt-passkeys" class="nav-badge">0</span>
+        </button>
       </nav>
       <div class="sidebar-footer">
         <div class="status-pill"><span class="dot"></span>XSQLD 已连接</div>
@@ -625,6 +716,16 @@ export function renderAppHtml(opts = {}) {
             </table>
           </div>
         </section>
+
+        <section id="sec-passkeys" class="card hidden">
+          <div class="card-head"><h3>已绑定的 Passkey / 生物识别设备（当前域名专属）</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>设备名称</th><th>算法</th><th>签名计数</th><th>绑定时间</th><th>最近登录</th><th>操作</th></tr></thead>
+              <tbody id="tb-passkeys"></tbody>
+            </table>
+          </div>
+        </section>
       </div>
     </div>
   </div>
@@ -652,16 +753,17 @@ export function renderAppHtml(opts = {}) {
     let EDIT_CONTEXT = null; // { kind: "user"|"rule"|"target"|"route"|"pull", id }
     let SELECTED_ROLE_PRESET = "none";
     const GATEWAY_HOST = "${gatewayHost}";
-    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [] };
+    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], passkeys: [] };
 
     const TAB_META = {
-      users:   { title: "登录账号",     action: "+ 新建账号" },
-      rules:   { title: "路径与权限",   action: "+ 添加路径规则" },
-      targets: { title: "外部投递目标", action: "+ 新增投递目标" },
-      routes:  { title: "自动投递路由", action: "+ 新增自动路由" },
-      pulls:   { title: "定时拉取",     action: "+ 新增拉取任务" },
-      jobs:    { title: "投递任务",     action: "+ 手动触发投递" },
-      logs:    { title: "审计日志",     action: null },
+      users:    { title: "登录账号",     action: "+ 新建账号" },
+      rules:    { title: "路径与权限",   action: "+ 添加路径规则" },
+      targets:  { title: "外部投递目标", action: "+ 新增投递目标" },
+      routes:   { title: "自动投递路由", action: "+ 新增自动路由" },
+      pulls:    { title: "定时拉取",     action: "+ 新增拉取任务" },
+      jobs:     { title: "投递任务",     action: "+ 手动触发投递" },
+      logs:     { title: "审计日志",     action: null },
+      passkeys: { title: "Passkey 安全", action: "+ 绑定本机 Passkey" },
     };
 
     function toast(text, type = "ok") {
@@ -731,7 +833,7 @@ export function renderAppHtml(opts = {}) {
 
     async function refreshAll(showToast = false) {
       try {
-        const [u, r, t, rt, p, j, l] = await Promise.all([
+        const [u, r, t, rt, p, j, l, pk] = await Promise.all([
           api("/api/users"),
           api("/api/path-rules"),
           api("/api/targets"),
@@ -739,6 +841,7 @@ export function renderAppHtml(opts = {}) {
           api("/api/pulls"),
           api("/api/jobs"),
           api("/api/audit-logs"),
+          api("/api/passkeys"),
         ]);
         STATE = {
           users: u.users || [],
@@ -748,6 +851,7 @@ export function renderAppHtml(opts = {}) {
           pulls: p.pulls || [],
           jobs: j.jobs || [],
           logs: l.logs || [],
+          passkeys: pk.passkeys || [],
         };
         renderAll();
         if (showToast) toast("数据已刷新");
@@ -771,6 +875,7 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("cnt-pulls").textContent = STATE.pulls.length;
       document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
       document.getElementById("cnt-logs").textContent = STATE.logs.length;
+      document.getElementById("cnt-passkeys").textContent = STATE.passkeys.length;
 
       document.getElementById("kpi-users").textContent = STATE.users.filter((x) => x.enabled).length + " / " + STATE.users.length;
       document.getElementById("kpi-rules").textContent = STATE.rules.length;
@@ -872,7 +977,33 @@ export function renderAppHtml(opts = {}) {
           }).join("")
         : '<tr><td colspan="7" class="empty">暂无投递任务</td></tr>';
 
+      document.getElementById("tb-passkeys").innerHTML = STATE.passkeys.length
+        ? STATE.passkeys.map((x) => \`<tr>
+            <td><strong>\${esc(x.name)}</strong></td>
+            <td><span class="badge badge-blue">\${x.alg === -7 ? 'ES256 (P-256)' : (x.alg === -257 ? 'RS256' : x.alg)}</span></td>
+            <td>\${esc(x.sign_count)}</td>
+            <td class="nowrap">\${fmtTime(x.created_at)}</td>
+            <td class="nowrap">\${fmtTime(x.last_used_at)}</td>
+            <td class="nowrap"><button class="btn btn-danger btn-sm" onclick="delItem('/api/passkeys/\${esc(x.id)}', '确认解绑该 Passkey 设备？')">解绑</button></td>
+          </tr>\`).join("")
+        : '<tr><td colspan="6" class="empty">尚未绑定 Passkey，点击右上角「+ 绑定本机 Passkey」开启 Touch ID / 面容 / 硬件密钥登录</td></tr>';
+
       renderLogs();
+    }
+
+    function b64uToBuf(s) {
+      const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+      const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out.buffer;
+    }
+
+    function bufToB64u(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
     }
 
     function renderLogs() {
@@ -1193,6 +1324,11 @@ export function renderAppHtml(opts = {}) {
             <div class="field"><label>远端文件名（留空同源名）</label><input id="f_jname" /></div>
             <div class="field"><label>远端子目录（可选）</label><input id="f_jsub" /></div>
           </div>\`;
+      } else if (CURRENT_TAB === "passkeys") {
+        title.textContent = "绑定本机 Passkey";
+        body.innerHTML = \`
+          <div class="field"><label>设备名称 *</label><input id="f_pkname" placeholder="例如 MacBook Touch ID / iPhone / YubiKey" value="MacBook Passkey" /></div>
+          <p style="font-size:12px;color:var(--muted);margin:0">点击保存后将唤起浏览器生物识别或安全密钥窗口，凭证绑定到当前域名（<code>\${esc(location.hostname)}</code>）。</p>\`;
       }
 
       document.getElementById("modalBackdrop").classList.remove("hidden");
@@ -1389,6 +1525,48 @@ export function renderAppHtml(opts = {}) {
             }),
           });
           toast("投递任务已入队");
+        } else if (CURRENT_TAB === "passkeys") {
+          if (!window.PublicKeyCredential) throw new Error("当前浏览器不支持 Passkey");
+          const pkName = (document.getElementById("f_pkname").value || "").trim() || "Passkey 设备";
+          const opts = await api("/api/passkeys/register/options", { method: "POST" });
+          const publicKey = {
+            challenge: b64uToBuf(opts.challenge),
+            rp: opts.rp,
+            user: {
+              id: b64uToBuf(opts.user.id),
+              name: opts.user.name,
+              displayName: opts.user.displayName,
+            },
+            pubKeyCredParams: opts.pubKeyCredParams,
+            authenticatorSelection: opts.authenticatorSelection,
+            timeout: opts.timeout || 60000,
+            attestation: opts.attestation || "none",
+            excludeCredentials: (opts.excludeCredentials || []).map((c) => ({
+              type: "public-key",
+              id: b64uToBuf(c.id),
+            })),
+          };
+          const cred = await navigator.credentials.create({ publicKey });
+          if (!cred) throw new Error("已取消 Passkey 注册");
+          const spki = cred.response.getPublicKey?.();
+          const authData = cred.response.getAuthenticatorData?.();
+          const alg = cred.response.getPublicKeyAlgorithm?.() ?? -7;
+          if (!spki || !authData) {
+            throw new Error("浏览器未提供 SPKI 公钥接口，请升级至现代 Chrome/Safari/Edge");
+          }
+          await api("/api/passkeys/register/verify", {
+            method: "POST",
+            body: JSON.stringify({
+              name: pkName,
+              credential_id: cred.id,
+              client_data_json: bufToB64u(cred.response.clientDataJSON),
+              authenticator_data: bufToB64u(authData),
+              public_key_spki: bufToB64u(spki),
+              alg,
+              transports: cred.response.getTransports?.() || [],
+            }),
+          });
+          toast("Passkey 绑定成功：" + pkName);
         }
         closeModal();
         await refreshAll(false);
