@@ -774,12 +774,12 @@ export function renderAppHtml(opts = {}) {
           <div class="card-head">
             <h3>系统审计日志（最近 100 条）</h3>
             <div class="filter-bar">
-              <input id="logFilter" placeholder="筛选用户 / 协议 / 动作 / 路径..." oninput="renderLogs()" />
+              <input id="logFilter" placeholder="筛选用户 / 协议 / 方式 / IP / 路径..." oninput="renderLogs()" />
             </div>
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>时间</th><th>协议</th><th>用户</th><th>动作</th><th>路径</th><th>大小</th><th>结果</th><th>详情</th></tr></thead>
+              <thead><tr><th>时间</th><th>协议</th><th>用户</th><th>动作</th><th>来源 IP</th><th>路径</th><th>大小</th><th>结果</th><th>详情</th></tr></thead>
               <tbody id="tb-logs"></tbody>
             </table>
           </div>
@@ -1079,7 +1079,7 @@ export function renderAppHtml(opts = {}) {
       const q = (document.getElementById("logFilter")?.value || "").trim().toLowerCase();
       const list = q
         ? STATE.logs.filter((x) =>
-            [x.protocol, x.username, x.action, x.path, x.status, x.detail]
+            [x.protocol, x.username, x.action, x.remote_ip, x.path, x.status, x.detail]
               .some((v) => String(v || "").toLowerCase().includes(q))
           )
         : STATE.logs;
@@ -1087,15 +1087,16 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("tb-logs").innerHTML = list.length
         ? list.map((x) => \`<tr>
             <td class="nowrap">\${fmtTime(x.created_at)}</td>
-            <td class="nowrap"><span class="badge badge-blue">\${esc(x.protocol)}</span></td>
+            <td class="nowrap"><span class="badge \${x.protocol === 'admin' ? 'badge-warn' : 'badge-blue'}">\${esc(x.protocol)}</span></td>
             <td class="nowrap"><strong>\${esc(x.username)}</strong></td>
             <td class="nowrap">\${esc(x.action)}</td>
+            <td class="nowrap">\${x.remote_ip ? \`<code>\${esc(x.remote_ip)}</code>\` : '-'}</td>
             <td><code>\${esc(x.path || '-')}</code></td>
-            <td class="nowrap">\${fmtBytes(x.size_bytes)}</td>
+            <td class="nowrap">\${x.size_bytes ? fmtBytes(x.size_bytes) : '-'}</td>
             <td class="nowrap"><span class="badge \${x.status === 'ok' ? 'badge-ok' : 'badge-err'}">\${esc(x.status)}</span></td>
-            <td style="color:var(--muted);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="\${esc(x.detail || '')}">\${esc(x.detail || '-')}</td>
+            <td style="color:var(--muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="\${esc(x.detail || '')}">\${esc(x.detail || '-')}</td>
           </tr>\`).join("")
-        : '<tr><td colspan="8" class="empty">暂无匹配的审计日志</td></tr>';
+        : '<tr><td colspan="9" class="empty">暂无匹配的审计日志</td></tr>';
     }
 
     function copyText(text, msg) {

@@ -80,6 +80,29 @@ function buildSetCookie(url, value, maxAgeSecs) {
   return attrs.join("; ");
 }
 
+function clientIpOf(request) {
+  return (
+    request.headers.get("cf-connecting-ip") ||
+    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    ""
+  );
+}
+
+async function writeAdminAudit(env, request, { action, path = "", status = "ok", detail = "" }) {
+  try {
+    const id = newId();
+    const now = Date.now();
+    await xsqldQuery(
+      env,
+      `INSERT INTO audit_logs (id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at)
+       VALUES (?, 'admin', 'admin', ?, ?, 0, ?, ?, ?, ?)`,
+      [uuidBlob(id), action, path, status, detail, clientIpOf(request), now]
+    );
+  } catch {
+    // Do not block auth/admin operations if audit insert fails
+  }
+}
+
 function isSameOrigin(request, url) {
   const origin = request.headers.get("origin");
   if (!origin) return false;
@@ -183,13 +206,26 @@ export default {
         const body = await request.json().catch(() => ({}));
         const keyInfo = await verifyAuthentication(env, url, body);
         const cookieVal = await signSessionCookie(env.ADMIN_TOKEN, SESSION_TTL_SECS);
+        await writeAdminAudit(env, request, {
+          action: "login",
+          path: "/api/login/passkey/verify",
+          status: "ok",
+          detail: `method=passkey, device=${keyInfo.name}`,
+        });
         return json(
           { ok: true, passkey: keyInfo.name, expires_in_s: SESSION_TTL_SECS },
           200,
           { "set-cookie": buildSetCookie(url, cookieVal, SESSION_TTL_SECS) }
         );
       } catch (err) {
-        return json({ error: err?.message || "Passkey 验证失败" }, 401);
+        const msg = err?.message || "Passkey 验证失败";
+        await writeAdminAudit(env, request, {
+          action: "login",
+          path: "/api/login/passkey/verify",
+          status: "denied",
+          detail: `method=passkey, ${msg}`,
+        });
+        return json({ error: msg }, 401);
       }
     }
 
@@ -201,9 +237,21 @@ export default {
       const body = await request.json().catch(() => ({}));
       const token = String(body.token || "").trim();
       if (!env.ADMIN_TOKEN || !constantTimeEqual(token, env.ADMIN_TOKEN)) {
+        await writeAdminAudit(env, request, {
+          action: "login",
+          path: "/api/login",
+          status: "denied",
+          detail: "method=password, invalid token",
+        });
         return json({ error: "口令无效" }, 401);
       }
       const cookieVal = await signSessionCookie(env.ADMIN_TOKEN, SESSION_TTL_SECS);
+      await writeAdminAudit(env, request, {
+        action: "login",
+        path: "/api/login",
+        status: "ok",
+        detail: "method=password",
+      });
       return json(
         { ok: true, expires_in_s: SESSION_TTL_SECS },
         200,
@@ -216,6 +264,12 @@ export default {
       if (request.headers.get("origin") && !isSameOrigin(request, url)) {
         return json({ error: "bad_origin" }, 403);
       }
+      await writeAdminAudit(env, request, {
+        action: "logout",
+        path: "/api/logout",
+        status: "ok",
+        detail: "session cleared",
+      });
       return json(
         { ok: true },
         200,
@@ -669,12 +723,24 @@ export default {
       if (pathname === "/api/passkeys/register/verify" && method === "POST") {
         const body = await request.json();
         const created = await verifyRegistration(env, url, body);
+        await writeAdminAudit(env, request, {
+          action: "passkey_register",
+          path: created.id,
+          status: "ok",
+          detail: `device=${created.name}, alg=${created.alg}`,
+        });
         return json(created, 201);
       }
 
       const pkMatch = pathname.match(/^\/api\/passkeys\/([^/]+)$/);
       if (pkMatch && method === "DELETE") {
         await xsqldQuery(env, "DELETE FROM admin_passkeys WHERE id = ?", [uuidBlob(pkMatch[1])]);
+        await writeAdminAudit(env, request, {
+          action: "passkey_delete",
+          path: pkMatch[1],
+          status: "ok",
+          detail: "passkey unbound",
+        });
         return json({ ok: true });
       }
 
