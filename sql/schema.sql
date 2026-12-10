@@ -145,3 +145,16 @@ CREATE TABLE IF NOT EXISTS webauthn_challenges (
 );
 CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_exp ON webauthn_challenges (expires_at);
 
+CREATE TABLE IF NOT EXISTS ip_bans (
+    id BLOB PRIMARY KEY NOT NULL,
+    ip TEXT NOT NULL UNIQUE,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    strike_level INTEGER NOT NULL DEFAULT 0,
+    banned_until INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ip_bans_until ON ip_bans (banned_until);
+
+

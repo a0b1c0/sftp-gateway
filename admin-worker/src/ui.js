@@ -666,6 +666,9 @@ export function renderAppHtml(opts = {}) {
         <button class="nav-item" data-tab="logs" onclick="switchTab('logs')">
           <span>审计日志</span><span id="cnt-logs" class="nav-badge">0</span>
         </button>
+        <button class="nav-item" data-tab="bans" onclick="switchTab('bans')">
+          <span>IP 封禁</span><span id="cnt-bans" class="nav-badge">0</span>
+        </button>
         <button class="nav-item" data-tab="passkeys" onclick="switchTab('passkeys')">
           <span>Passkey 安全</span><span id="cnt-passkeys" class="nav-badge">0</span>
         </button>
@@ -785,6 +788,18 @@ export function renderAppHtml(opts = {}) {
           </div>
         </section>
 
+        <section id="sec-bans" class="card hidden">
+          <div class="card-head">
+            <h3>IP 封禁列表 <span class="sub-hint">连续 5 次认证失败自动递进封禁（10m → 1h → 24h → 7d → 30d），手动封禁/解封 15 秒内同步至网关</span></h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>IP 地址</th><th>类型 / 递进等级</th><th>失败次数</th><th>解封时间 / 剩余</th><th>封禁原因</th><th>更新时间</th><th>操作</th></tr></thead>
+              <tbody id="tb-bans"></tbody>
+            </table>
+          </div>
+        </section>
+
         <section id="sec-passkeys" class="card hidden">
           <div class="card-head"><h3>已绑定的 Passkey / 生物识别设备（当前域名专属）</h3></div>
           <div class="table-wrap">
@@ -821,7 +836,7 @@ export function renderAppHtml(opts = {}) {
     let EDIT_CONTEXT = null; // { kind: "user"|"rule"|"target"|"route"|"pull", id }
     let SELECTED_ROLE_PRESET = "none";
     const GATEWAY_HOST = "${gatewayHost}";
-    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], passkeys: [] };
+    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], passkeys: [] };
 
     const TAB_META = {
       users:    { title: "登录账号",     action: "+ 新建账号" },
@@ -831,6 +846,7 @@ export function renderAppHtml(opts = {}) {
       pulls:    { title: "定时拉取",     action: "+ 新增拉取任务" },
       jobs:     { title: "投递任务",     action: "+ 手动触发投递" },
       logs:     { title: "审计日志",     action: null },
+      bans:     { title: "IP 封禁",      action: "+ 手动封禁 IP" },
       passkeys: { title: "Passkey 安全", action: "+ 绑定本机 Passkey" },
     };
 
@@ -902,7 +918,7 @@ export function renderAppHtml(opts = {}) {
 
     async function refreshAll(showToast = false) {
       try {
-        const [u, r, t, rt, p, j, l, pk] = await Promise.all([
+        const [u, r, t, rt, p, j, l, b, pk] = await Promise.all([
           api("/api/users"),
           api("/api/path-rules"),
           api("/api/targets"),
@@ -910,6 +926,7 @@ export function renderAppHtml(opts = {}) {
           api("/api/pulls"),
           api("/api/jobs"),
           api("/api/audit-logs"),
+          api("/api/ip-bans"),
           api("/api/passkeys"),
         ]);
         STATE = {
@@ -920,6 +937,7 @@ export function renderAppHtml(opts = {}) {
           pulls: p.pulls || [],
           jobs: j.jobs || [],
           logs: l.logs || [],
+          bans: b.bans || [],
           passkeys: pk.passkeys || [],
         };
         renderAll();
@@ -944,6 +962,7 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("cnt-pulls").textContent = STATE.pulls.length;
       document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
       document.getElementById("cnt-logs").textContent = STATE.logs.length;
+      document.getElementById("cnt-bans").textContent = STATE.bans.length;
       document.getElementById("cnt-passkeys").textContent = STATE.passkeys.length;
 
       document.getElementById("kpi-users").textContent = STATE.users.filter((x) => x.enabled).length + " / " + STATE.users.length;
@@ -1045,6 +1064,39 @@ export function renderAppHtml(opts = {}) {
             </tr>\`;
           }).join("")
         : '<tr><td colspan="7" class="empty">暂无投递任务</td></tr>';
+
+      document.getElementById("tb-bans").innerHTML = STATE.bans.length
+        ? STATE.bans.map((x) => {
+            const isPerm = Number(x.banned_until) === -1;
+            const remMs = isPerm ? -1 : Number(x.banned_until) - Date.now();
+            let remText = "";
+            if (isPerm) {
+              remText = '<span class="badge badge-err">永久封禁</span>';
+            } else if (remMs <= 0) {
+              remText = '<span class="badge badge-gray">即将过期</span>';
+            } else {
+              const mins = Math.ceil(remMs / 60000);
+              const label = mins >= 1440
+                ? Math.floor(mins / 1440) + " 天 " + Math.floor((mins % 1440) / 60) + " 小时"
+                : mins >= 60
+                  ? Math.floor(mins / 60) + " 小时 " + (mins % 60) + " 分"
+                  : mins + " 分钟";
+              remText = \`<span class="badge badge-warn">剩余 \${label}</span> <span style="color:var(--muted);font-size:12px">(\${fmtTime(x.banned_until)})</span>\`;
+            }
+            const levelBadge = Number(x.strike_level) > 0
+              ? \`<span class="badge badge-warn">自动 · 第 \${esc(x.strike_level)} 级</span>\`
+              : '<span class="badge badge-err">手动封禁</span>';
+            return \`<tr>
+              <td class="nowrap"><code>\${esc(x.ip)}</code></td>
+              <td class="nowrap">\${levelBadge}</td>
+              <td class="nowrap">\${esc(x.fail_count)}</td>
+              <td class="nowrap">\${remText}</td>
+              <td>\${esc(x.reason || '-')}</td>
+              <td class="nowrap">\${fmtTime(x.updated_at)}</td>
+              <td class="nowrap"><button class="btn btn-danger btn-sm" onclick="delItem('/api/ip-bans/\${esc(x.id)}', '确认解除 IP \${esc(x.ip)} 的封禁？')">解除封禁</button></td>
+            </tr>\`;
+          }).join("")
+        : '<tr><td colspan="7" class="empty">当前没有生效中的 IP 封禁记录</td></tr>';
 
       document.getElementById("tb-passkeys").innerHTML = STATE.passkeys.length
         ? STATE.passkeys.map((x) => \`<tr>
@@ -1401,6 +1453,20 @@ export function renderAppHtml(opts = {}) {
             <div class="field"><label>远端文件名（留空同源名）</label><input id="f_jname" /></div>
             <div class="field"><label>远端子目录（可选）</label><input id="f_jsub" /></div>
           </div>\`;
+      } else if (CURRENT_TAB === "bans") {
+        title.textContent = "手动封禁 IP";
+        body.innerHTML = \`
+          <div class="field"><label>IP 地址 *</label><input id="f_bip" placeholder="例如 203.0.113.10 或 2001:db8::1" /></div>
+          <div class="field"><label>封禁时长 *</label>
+            <select id="f_bdur">
+              <option value="3600">1 小时</option>
+              <option value="86400">24 小时（1 天）</option>
+              <option value="604800">7 天</option>
+              <option value="2592000" selected>30 天</option>
+              <option value="-1">永久封禁</option>
+            </select>
+          </div>
+          <div class="field"><label>封禁原因</label><input id="f_breason" value="手动封禁" placeholder="例如 恶意扫描 / 暴力破解" /></div>\`;
       } else if (CURRENT_TAB === "passkeys") {
         title.textContent = "绑定本机 Passkey";
         body.innerHTML = \`
@@ -1602,6 +1668,16 @@ export function renderAppHtml(opts = {}) {
             }),
           });
           toast("投递任务已入队");
+        } else if (CURRENT_TAB === "bans") {
+          await api("/api/ip-bans", {
+            method: "POST",
+            body: JSON.stringify({
+              ip: document.getElementById("f_bip").value.trim(),
+              duration_secs: Number(document.getElementById("f_bdur").value),
+              reason: document.getElementById("f_breason").value.trim(),
+            }),
+          });
+          toast("已封禁 IP（15 秒内同步至网关）");
         } else if (CURRENT_TAB === "passkeys") {
           if (!window.PublicKeyCredential) throw new Error("当前浏览器不支持 Passkey");
           const pkName = (document.getElementById("f_pkname").value || "").trim() || "Passkey 设备";

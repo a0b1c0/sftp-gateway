@@ -131,3 +131,11 @@ pub struct AuditEvent {
     pub detail: String,
     pub remote_ip: String,
 }
+
+#[derive(Debug, Clone)]
+pub struct IpBanRecord {
+    pub ip: String,
+    pub fail_count: i64,
+    pub strike_level: i64,
+    pub banned_until: i64,
+}

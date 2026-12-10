@@ -625,6 +625,66 @@ impl XsqldClient {
         Ok(())
     }
 
+    // ---------------- IP Bans ----------------
+
+    pub async fn list_active_ip_bans(&self) -> Result<Vec<IpBanRecord>> {
+        let now = Utc::now().timestamp_millis();
+        let (rows, _) = self
+            .query(
+                "SELECT ip, fail_count, strike_level, banned_until
+                 FROM ip_bans
+                 WHERE banned_until = -1 OR banned_until > ?",
+                vec![HranaArg::int(now)],
+                true,
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|r| IpBanRecord {
+                ip: col_str(r, "ip"),
+                fail_count: col_i64(r, "fail_count"),
+                strike_level: col_i64(r, "strike_level"),
+                banned_until: col_i64(r, "banned_until"),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_ip_ban(
+        &self,
+        ip: &str,
+        fail_count: i64,
+        strike_level: i64,
+        banned_until: i64,
+        reason: &str,
+    ) -> Result<()> {
+        let id = Uuid::now_v7().to_string();
+        let now = Utc::now().timestamp_millis();
+        self.query(
+            "INSERT INTO ip_bans (id, ip, fail_count, strike_level, banned_until, reason, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(ip) DO UPDATE SET
+               fail_count = excluded.fail_count,
+               strike_level = excluded.strike_level,
+               banned_until = CASE WHEN ip_bans.banned_until = -1 THEN -1 ELSE excluded.banned_until END,
+               reason = excluded.reason,
+               updated_at = excluded.updated_at",
+            vec![
+                HranaArg::uuid_blob(&id)?,
+                HranaArg::text(ip),
+                HranaArg::int(fail_count),
+                HranaArg::int(strike_level),
+                HranaArg::int(banned_until),
+                HranaArg::text(reason),
+                HranaArg::int(now),
+                HranaArg::int(now),
+            ],
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
     // ---------------- Secrets & Maintenance ----------------
 
     pub async fn get_encrypted_secret(

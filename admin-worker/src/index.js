@@ -744,6 +744,72 @@ export default {
         return json({ ok: true });
       }
 
+      // ---------------- IP Bans ----------------
+      if (pathname === "/api/ip-bans" && method === "GET") {
+        const { rows } = await xsqldQuery(
+          env,
+          `SELECT id, ip, fail_count, strike_level, banned_until, reason, created_at, updated_at
+           FROM ip_bans
+           WHERE banned_until = -1 OR banned_until > ?
+           ORDER BY updated_at DESC`,
+          [now]
+        );
+        return json({ bans: rows });
+      }
+
+      if (pathname === "/api/ip-bans" && method === "POST") {
+        const body = await request.json();
+        const ip = String(body.ip || "").trim();
+        if (!ip || ip.length > 45 || !/^[0-9a-fA-F:.]+$/.test(ip)) {
+          return json({ error: "请输入有效的 IPv4 或 IPv6 地址" }, 400);
+        }
+        const durRaw = Number(body.duration_secs);
+        let banned_until;
+        let durLabel;
+        if (durRaw === -1) {
+          banned_until = -1;
+          durLabel = "permanent";
+        } else {
+          const secs = Math.max(60, Number.isFinite(durRaw) && durRaw > 0 ? Math.floor(durRaw) : 2592000);
+          banned_until = now + secs * 1000;
+          durLabel = secs + "s";
+        }
+        const reason = String(body.reason || "手动封禁").trim() || "手动封禁";
+        const id = newId();
+        await xsqldQuery(
+          env,
+          `INSERT INTO ip_bans (id, ip, fail_count, strike_level, banned_until, reason, created_at, updated_at)
+           VALUES (?, ?, 0, 0, ?, ?, ?, ?)
+           ON CONFLICT(ip) DO UPDATE SET
+             banned_until = excluded.banned_until,
+             reason = excluded.reason,
+             updated_at = excluded.updated_at`,
+          [uuidBlob(id), ip, banned_until, reason, now, now]
+        );
+        await writeAdminAudit(env, request, {
+          action: "ip_ban",
+          path: ip,
+          status: "ok",
+          detail: `manual, duration=${durLabel}, reason=${reason}`,
+        });
+        return json({ id, ip, banned_until }, 201);
+      }
+
+      const banMatch = pathname.match(/^\/api\/ip-bans\/([^/]+)$/);
+      if (banMatch && method === "DELETE") {
+        const bid = uuidBlob(banMatch[1]);
+        const { rows } = await xsqldQuery(env, "SELECT ip FROM ip_bans WHERE id = ?", [bid]);
+        const ip = rows?.[0]?.ip || banMatch[1];
+        await xsqldQuery(env, "DELETE FROM ip_bans WHERE id = ?", [bid]);
+        await writeAdminAudit(env, request, {
+          action: "ip_unban",
+          path: ip,
+          status: "ok",
+          detail: "manual unban",
+        });
+        return json({ ok: true });
+      }
+
       // ---------------- Audit Logs ----------------
       if (pathname === "/api/audit-logs" && method === "GET") {
         const { rows } = await xsqldQuery(

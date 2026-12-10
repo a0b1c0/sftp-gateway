@@ -1,5 +1,7 @@
 pub mod acl;
+pub mod ban;
 
+use crate::auth::ban::IpBanGuard;
 use crate::db::models::{AuditEvent, Protocol, UserAccount};
 use crate::db::XsqldClient;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
@@ -13,15 +15,23 @@ use std::net::IpAddr;
 #[derive(Clone)]
 pub struct AuthService {
     db: XsqldClient,
+    ban_guard: IpBanGuard,
 }
 
 impl AuthService {
     pub fn new(db: XsqldClient) -> Self {
-        Self { db }
+        Self {
+            db,
+            ban_guard: IpBanGuard::new(),
+        }
     }
 
     pub fn db(&self) -> &XsqldClient {
         &self.db
+    }
+
+    pub fn ban_guard(&self) -> &IpBanGuard {
+        &self.ban_guard
     }
 
     pub async fn authenticate_password(
@@ -31,11 +41,18 @@ impl AuthService {
         protocol: Protocol,
         remote_ip: Option<IpAddr>,
     ) -> Option<UserAccount> {
+        if let Some(ip) = remote_ip {
+            if self.ban_guard.is_banned(ip) {
+                tracing::debug!(%ip, username, "rejected password auth from banned IP");
+                return None;
+            }
+        }
+
         let ip_str = remote_ip.map(|ip| ip.to_string()).unwrap_or_default();
         let user = match self.db.find_user_by_username(username).await {
             Ok(Some(u)) => u,
             Ok(None) => {
-                self.audit_login(protocol, username, "denied", "user not found", &ip_str)
+                self.record_auth_failure(protocol, username, "user not found", remote_ip)
                     .await;
                 return None;
             }
@@ -46,23 +63,26 @@ impl AuthService {
         };
 
         if let Err(reason) = check_common_policy(&user, protocol, remote_ip) {
-            self.audit_login(protocol, username, "denied", reason, &ip_str)
+            self.record_auth_failure(protocol, username, reason, remote_ip)
                 .await;
             return None;
         }
 
         let Some(ref stored_hash) = user.password_hash else {
-            self.audit_login(protocol, username, "denied", "password login disabled", &ip_str)
+            self.record_auth_failure(protocol, username, "password login disabled", remote_ip)
                 .await;
             return None;
         };
 
         if verify_password(password, stored_hash) {
+            if let Some(ip) = remote_ip {
+                self.ban_guard.record_success(ip);
+            }
             self.audit_login(protocol, username, "ok", "password auth", &ip_str)
                 .await;
             Some(user)
         } else {
-            self.audit_login(protocol, username, "denied", "bad password", &ip_str)
+            self.record_auth_failure(protocol, username, "bad password", remote_ip)
                 .await;
             None
         }
@@ -74,11 +94,18 @@ impl AuthService {
         key: &PublicKey,
         remote_ip: Option<IpAddr>,
     ) -> Option<UserAccount> {
+        if let Some(ip) = remote_ip {
+            if self.ban_guard.is_banned(ip) {
+                tracing::debug!(%ip, username, "rejected pubkey auth from banned IP");
+                return None;
+            }
+        }
+
         let ip_str = remote_ip.map(|ip| ip.to_string()).unwrap_or_default();
         let user = match self.db.find_user_by_username(username).await {
             Ok(Some(u)) => u,
             Ok(None) => {
-                self.audit_login(Protocol::Sftp, username, "denied", "user not found", &ip_str)
+                self.record_auth_failure(Protocol::Sftp, username, "user not found", remote_ip)
                     .await;
                 return None;
             }
@@ -89,7 +116,7 @@ impl AuthService {
         };
 
         if let Err(reason) = check_common_policy(&user, Protocol::Sftp, remote_ip) {
-            self.audit_login(Protocol::Sftp, username, "denied", reason, &ip_str)
+            self.record_auth_failure(Protocol::Sftp, username, reason, remote_ip)
                 .await;
             return None;
         }
@@ -101,13 +128,68 @@ impl AuthService {
         });
 
         if matched {
+            if let Some(ip) = remote_ip {
+                self.ban_guard.record_success(ip);
+            }
             self.audit_login(Protocol::Sftp, username, "ok", "pubkey auth", &ip_str)
                 .await;
             Some(user)
         } else {
-            self.audit_login(Protocol::Sftp, username, "denied", "unknown public key", &ip_str)
+            self.record_auth_failure(Protocol::Sftp, username, "unknown public key", remote_ip)
                 .await;
             None
+        }
+    }
+
+    async fn record_auth_failure(
+        &self,
+        protocol: Protocol,
+        username: &str,
+        detail: &str,
+        remote_ip: Option<IpAddr>,
+    ) {
+        let ip_str = remote_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        self.audit_login(protocol, username, "denied", detail, &ip_str)
+            .await;
+
+        if let Some(ip) = remote_ip {
+            if let Some(trig) = self.ban_guard.record_failure(ip) {
+                let reason = format!("auto: {detail}");
+                tracing::warn!(
+                    %ip,
+                    strike_level = trig.strike_level,
+                    duration_secs = trig.duration_secs,
+                    "IP auto-banned after repeated auth failures"
+                );
+                if let Err(e) = self
+                    .db
+                    .upsert_ip_ban(
+                        &ip_str,
+                        trig.fail_count,
+                        trig.strike_level,
+                        trig.banned_until,
+                        &reason,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, %ip, "failed to persist IP ban to xsqld");
+                }
+                self.db
+                    .write_audit(AuditEvent {
+                        protocol: protocol.as_str().to_string(),
+                        username: username.to_string(),
+                        action: "ip_ban".to_string(),
+                        path: ip_str.clone(),
+                        size_bytes: 0,
+                        status: "denied".to_string(),
+                        detail: format!(
+                            "strike={}, duration={}s, reason={}",
+                            trig.strike_level, trig.duration_secs, detail
+                        ),
+                        remote_ip: ip_str,
+                    })
+                    .await;
+            }
         }
     }
 

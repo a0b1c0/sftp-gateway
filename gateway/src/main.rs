@@ -86,7 +86,36 @@ async fn main() -> Result<()> {
     let auth = AuthService::new(db.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone());
 
+    // Initial load of active IP bans from XSQLD into memory
+    match db.list_active_ip_bans().await {
+        Ok(bans) => {
+            let count = bans.len();
+            auth.ban_guard().sync_from_db(bans);
+            tracing::info!(count, "loaded active IP bans from XSQLD");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load initial IP bans from XSQLD");
+        }
+    }
+
     let mut handles = Vec::new();
+
+    // Sync IP bans from XSQLD every 15s so admin manual bans/unbans take effect without restart
+    {
+        let sync_db = db.clone();
+        let sync_guard = auth.ban_guard().clone();
+        handles.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            interval.tick().await; // skip immediate first tick
+            loop {
+                interval.tick().await;
+                match sync_db.list_active_ip_bans().await {
+                    Ok(bans) => sync_guard.sync_from_db(bans),
+                    Err(e) => tracing::warn!(error = %e, "failed to sync IP bans from XSQLD"),
+                }
+            }
+        }));
+    }
 
     if cfg.sftp.enabled {
         let sftp_cfg = cfg.sftp.clone();
