@@ -503,6 +503,20 @@ export function renderAppHtml(opts = {}) {
     td.nowrap { white-space: nowrap; }
     .filter-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .filter-bar input { width: 220px; padding: 6px 10px; font-size: 12px; }
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      background: #f8fafc;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .pager-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .pager select { width: auto; padding: 4px 8px; font-size: 12px; }
     .pass-row { display: flex; gap: 6px; align-items: center; }
     .pass-row input { flex: 1; min-width: 0; }
     .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
@@ -790,9 +804,9 @@ export function renderAppHtml(opts = {}) {
 
         <section id="sec-logs" class="card hidden">
           <div class="card-head">
-            <h3>系统审计日志（最近 100 条）</h3>
+            <h3>系统审计日志<span id="logsTotalHint" class="sub-hint"></span></h3>
             <div class="filter-bar">
-              <input id="logFilter" placeholder="筛选用户 / 协议 / 方式 / IP / 路径..." oninput="renderLogs()" />
+              <input id="logFilter" placeholder="搜索全量历史（用户 / 协议 / IP / 路径）..." oninput="onLogFilterInput()" />
             </div>
           </div>
           <div class="table-wrap">
@@ -800,6 +814,23 @@ export function renderAppHtml(opts = {}) {
               <thead><tr><th>时间</th><th>协议</th><th>用户</th><th>动作</th><th>来源 IP</th><th>路径</th><th>大小</th><th>结果</th><th>详情</th></tr></thead>
               <tbody id="tb-logs"></tbody>
             </table>
+          </div>
+          <div class="pager">
+            <div class="pager-controls">
+              <span>每页</span>
+              <select id="logPageSize" onchange="changeLogPageSize(this.value)">
+                <option value="20">20 条</option>
+                <option value="50" selected>50 条</option>
+                <option value="100">100 条</option>
+              </select>
+              <span id="logPageInfo">第 1 / 1 页 · 共 0 条</span>
+            </div>
+            <div class="pager-controls">
+              <button id="logFirstBtn" class="btn btn-ghost btn-sm" onclick="goLogPage(1)">首页</button>
+              <button id="logPrevBtn" class="btn btn-ghost btn-sm" onclick="goLogPage(LOG_PAGER.page - 1)">上一页</button>
+              <button id="logNextBtn" class="btn btn-ghost btn-sm" onclick="goLogPage(LOG_PAGER.page + 1)">下一页</button>
+              <button id="logLastBtn" class="btn btn-ghost btn-sm" onclick="goLogPage(LOG_PAGER.total_pages)">末页</button>
+            </div>
           </div>
         </section>
 
@@ -927,6 +958,7 @@ export function renderAppHtml(opts = {}) {
     let SELECTED_ROLE_PRESET = "none";
     const GATEWAY_HOST = "${gatewayHost}";
     let GATEWAY_PORTS = { sftp_enabled: ${Boolean(ports.sftp_enabled)}, sftp_port: ${sftpPort}, ftp_enabled: ${Boolean(ports.ftp_enabled)}, ftp_port: ${ftpPort}, pasv_start: ${Number(ports.pasv_start || 50000)}, pasv_end: ${Number(ports.pasv_end || 50009)}, reload_port: ${Number(ports.reload_port || 8443)} };
+    let LOG_PAGER = { page: 1, page_size: 50, total: 0, total_pages: 1, q: "" };
     let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], portsInfo: null, adminAuth: null, passkeys: [] };
 
     const TAB_META = {
@@ -1027,6 +1059,11 @@ export function renderAppHtml(opts = {}) {
 
     async function refreshAll(showToast = false) {
       try {
+        const logQs = new URLSearchParams({
+          page: String(LOG_PAGER.page),
+          page_size: String(LOG_PAGER.page_size),
+          ...(LOG_PAGER.q ? { q: LOG_PAGER.q } : {}),
+        }).toString();
         const [u, r, t, rt, p, j, l, b, gp, aa, pk] = await Promise.all([
           api("/api/users"),
           api("/api/path-rules"),
@@ -1034,13 +1071,16 @@ export function renderAppHtml(opts = {}) {
           api("/api/routes"),
           api("/api/pulls"),
           api("/api/jobs"),
-          api("/api/audit-logs"),
+          api("/api/audit-logs?" + logQs),
           api("/api/ip-bans"),
           api("/api/gateway-ports"),
           api("/api/admin-auth"),
           api("/api/passkeys"),
         ]);
         if (gp?.ports) GATEWAY_PORTS = gp.ports;
+        LOG_PAGER.total = Number(l.total ?? (l.logs || []).length);
+        LOG_PAGER.page = Number(l.page || 1);
+        LOG_PAGER.total_pages = Number(l.total_pages || 1);
         STATE = {
           users: u.users || [],
           rules: r.path_rules || [],
@@ -1075,7 +1115,7 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("cnt-routes").textContent = STATE.routes.length;
       document.getElementById("cnt-pulls").textContent = STATE.pulls.length;
       document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
-      document.getElementById("cnt-logs").textContent = STATE.logs.length;
+      document.getElementById("cnt-logs").textContent = LOG_PAGER.total;
       document.getElementById("cnt-bans").textContent = STATE.bans.length;
       document.getElementById("cnt-ports").textContent = STATE.portsInfo?.managed_rules ? STATE.portsInfo.managed_rules.length : "·";
       document.getElementById("cnt-passkeys").textContent = STATE.passkeys.length;
@@ -1393,14 +1433,58 @@ export function renderAppHtml(opts = {}) {
       return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
     }
 
+    function onLogFilterInput() {
+      clearTimeout(window._logFilterTimer);
+      window._logFilterTimer = setTimeout(() => {
+        LOG_PAGER.q = (document.getElementById("logFilter")?.value || "").trim();
+        LOG_PAGER.page = 1;
+        fetchLogsPage();
+      }, 300);
+    }
+
+    function changeLogPageSize(val) {
+      LOG_PAGER.page_size = Number(val) || 50;
+      LOG_PAGER.page = 1;
+      fetchLogsPage();
+    }
+
+    function goLogPage(nextPage) {
+      const target = Math.max(1, Math.min(LOG_PAGER.total_pages, Number(nextPage) || 1));
+      if (target === LOG_PAGER.page) return;
+      LOG_PAGER.page = target;
+      fetchLogsPage();
+    }
+
+    async function fetchLogsPage() {
+      try {
+        const qs = new URLSearchParams({
+          page: String(LOG_PAGER.page),
+          page_size: String(LOG_PAGER.page_size),
+          ...(LOG_PAGER.q ? { q: LOG_PAGER.q } : {}),
+        }).toString();
+        const l = await api("/api/audit-logs?" + qs);
+        STATE.logs = l.logs || [];
+        LOG_PAGER.total = Number(l.total || 0);
+        LOG_PAGER.page = Number(l.page || 1);
+        LOG_PAGER.total_pages = Number(l.total_pages || 1);
+        document.getElementById("cnt-logs").textContent = LOG_PAGER.total;
+        renderLogs();
+      } catch (e) {
+        toast("加载审计日志失败：" + e.message, "err");
+      }
+    }
+
     function renderLogs() {
-      const q = (document.getElementById("logFilter")?.value || "").trim().toLowerCase();
-      const list = q
-        ? STATE.logs.filter((x) =>
-            [x.protocol, x.username, x.action, x.remote_ip, x.path, x.status, x.detail]
-              .some((v) => String(v || "").toLowerCase().includes(q))
-          )
-        : STATE.logs;
+      const list = STATE.logs;
+      const hint = document.getElementById("logsTotalHint");
+      if (hint) hint.textContent = "（共 " + LOG_PAGER.total + " 条，保留 90 天）";
+      const info = document.getElementById("logPageInfo");
+      if (info) info.textContent = "第 " + LOG_PAGER.page + " / " + LOG_PAGER.total_pages + " 页 · 共 " + LOG_PAGER.total + " 条";
+      const setDis = (id, dis) => { const el = document.getElementById(id); if (el) el.disabled = dis; };
+      setDis("logFirstBtn", LOG_PAGER.page <= 1);
+      setDis("logPrevBtn", LOG_PAGER.page <= 1);
+      setDis("logNextBtn", LOG_PAGER.page >= LOG_PAGER.total_pages);
+      setDis("logLastBtn", LOG_PAGER.page >= LOG_PAGER.total_pages);
 
       document.getElementById("tb-logs").innerHTML = list.length
         ? list.map((x) => \`<tr>

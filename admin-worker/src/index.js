@@ -1155,14 +1155,41 @@ export default {
         });
       }
 
-      // ---------------- Audit Logs ----------------
+      // ---------------- Audit Logs (Server-Side Pagination & Search) ----------------
       if (pathname === "/api/audit-logs" && method === "GET") {
-        const { rows } = await xsqldQuery(
-          env,
-          `SELECT id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at
-           FROM audit_logs ORDER BY created_at DESC LIMIT 100`
-        );
-        return json({ logs: rows });
+        const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
+        const rawSize = parseInt(url.searchParams.get("page_size") || "50", 10) || 50;
+        const page_size = Math.min(100, Math.max(10, rawSize));
+        const q = (url.searchParams.get("q") || "").trim();
+
+        let whereSql = "";
+        let whereArgs = [];
+        if (q) {
+          const like = `%${q}%`;
+          whereSql = `WHERE protocol LIKE ? OR username LIKE ? OR action LIKE ? OR remote_ip LIKE ? OR path LIKE ? OR status LIKE ? OR detail LIKE ?`;
+          whereArgs = [like, like, like, like, like, like, like];
+        }
+
+        const offset = (page - 1) * page_size;
+        const [cntRes, listRes] = await Promise.all([
+          xsqldQuery(env, `SELECT COUNT(*) AS total FROM audit_logs ${whereSql}`, whereArgs),
+          xsqldQuery(
+            env,
+            `SELECT id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at
+             FROM audit_logs ${whereSql}
+             ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+            [...whereArgs, page_size, offset]
+          ),
+        ]);
+        const total = Number(cntRes.rows?.[0]?.total || 0);
+        const total_pages = Math.max(1, Math.ceil(total / page_size));
+        return json({
+          logs: listRes.rows,
+          total,
+          page: Math.min(page, total_pages),
+          page_size,
+          total_pages,
+        });
       }
 
       return json({ error: "not found" }, 404);
