@@ -1,5 +1,6 @@
 export const MANAGED_PREFIX = "[sftp-gw-managed] ";
 export const MAX_PASV_PORTS = 10;
+export const LOCKED_RELOAD_PORT = 8443;
 const RESERVED_PORTS = new Set([22, 25, 53, 80, 443, 26379]);
 
 export const DEFAULT_PORTS = {
@@ -9,7 +10,7 @@ export const DEFAULT_PORTS = {
   ftp_port: 21,
   pasv_start: 50000,
   pasv_end: 50009,
-  reload_port: 8443,
+  reload_port: LOCKED_RELOAD_PORT,
 };
 
 function parsePort(v, name, min = 1) {
@@ -32,7 +33,15 @@ export function validatePortConfig(input) {
 
   const sftp_port = parsePort(input.sftp_port ?? DEFAULT_PORTS.sftp_port, "SFTP 端口", 1);
   const ftp_port = parsePort(input.ftp_port ?? DEFAULT_PORTS.ftp_port, "FTP 控制端口", 1);
-  const reload_port = parsePort(input.reload_port ?? DEFAULT_PORTS.reload_port, "内部回调端口", 1024);
+  if (
+    input.reload_port !== undefined &&
+    input.reload_port !== null &&
+    input.reload_port !== "" &&
+    Number(input.reload_port) !== LOCKED_RELOAD_PORT
+  ) {
+    throw new Error(`内部回调端口已锁定为 ${LOCKED_RELOAD_PORT}，不允许修改`);
+  }
+  const reload_port = LOCKED_RELOAD_PORT;
   const pasv_start = parsePort(input.pasv_start ?? DEFAULT_PORTS.pasv_start, "PASV 起始端口", 1024);
   const pasv_end = parsePort(input.pasv_end ?? DEFAULT_PORTS.pasv_end, "PASV 结束端口", 1024);
 
@@ -90,8 +99,8 @@ export function buildDesiredManagedRules(cfg) {
     });
   }
   rules.push({
-    start: String(cfg.reload_port),
-    end: String(cfg.reload_port),
+    start: String(LOCKED_RELOAD_PORT),
+    end: String(LOCKED_RELOAD_PORT),
     comment: `${MANAGED_PREFIX}reload-webhook`,
   });
   return rules;
@@ -172,6 +181,17 @@ export async function addMissingManagedRules(cred, desired) {
   }
 }
 
+export function isProtectedReloadPortRule(r) {
+  const start = Number(r.destination_port_start ?? r.start);
+  const end = Number(r.destination_port_end ?? r.end);
+  return (
+    Number.isInteger(start) &&
+    Number.isInteger(end) &&
+    start <= LOCKED_RELOAD_PORT &&
+    end >= LOCKED_RELOAD_PORT
+  );
+}
+
 export async function pruneObsoleteManagedRules(cred, desired) {
   const desiredKeys = new Set(desired.map(ruleKey));
   const all = await listFirewallRules(cred);
@@ -179,6 +199,8 @@ export async function pruneObsoleteManagedRules(cred, desired) {
     .filter((r) => {
       const comment = String(r.comment || "");
       if (!comment.startsWith(MANAGED_PREFIX)) return false;
+      // Hard safety guard (F2): never auto-prune any rule covering locked :8443
+      if (isProtectedReloadPortRule(r)) return false;
       const k = ruleKey({ start: r.destination_port_start, end: r.destination_port_end, comment });
       return !desiredKeys.has(k);
     })

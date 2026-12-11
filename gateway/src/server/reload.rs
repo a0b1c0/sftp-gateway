@@ -1,64 +1,33 @@
 use crate::auth::AuthService;
+use crate::server::xshipping_api::{build_xshipping_router, XshippingApiState};
 use anyhow::{anyhow, Context, Result};
+use axum::extract::State;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use hyper_util::service::TowerToHyperService;
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
 use rustls::ServerConfig;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs;
-use std::net::IpAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{watch, Notify};
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
 
-const MAX_CONCURRENT_WEBHOOK_CONNS: usize = 16;
-const MAX_WEBHOOK_CONNS_PER_IP: usize = 3;
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(3);
-const CONN_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
-
-struct PerIpConnGuard {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    ip: IpAddr,
-}
-
-impl PerIpConnGuard {
-    fn try_acquire(
-        counts: &Arc<Mutex<HashMap<IpAddr, usize>>>,
-        ip: IpAddr,
-        max_per_ip: usize,
-    ) -> Option<Self> {
-        let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
-        let current = map.get(&ip).copied().unwrap_or(0);
-        if current >= max_per_ip {
-            return None;
-        }
-        map.insert(ip, current + 1);
-        Some(Self {
-            counts: Arc::clone(counts),
-            ip,
-        })
-    }
-}
-
-impl Drop for PerIpConnGuard {
-    fn drop(&mut self) {
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.ip) {
-            if *count <= 1 {
-                map.remove(&self.ip);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_GRACEFUL_DRAIN_SECS: u64 = 40;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimePorts {
@@ -132,10 +101,11 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
         })
         .ok_or_else(|| anyhow!("no supported private key found in {key_path}"))?;
 
-    let tls_cfg = ServerConfig::builder()
+    let mut tls_cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .context("failed to build rustls ServerConfig for reload webhook")?;
+        .context("failed to build rustls ServerConfig for :8443 server")?;
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
 }
@@ -148,224 +118,304 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
+#[derive(Clone)]
+struct ReloadState {
+    expected_token: Arc<String>,
+    auth: AuthService,
+    shutdown_tx: watch::Sender<bool>,
+    ports: Arc<RuntimePorts>,
+    ready: Arc<AtomicBool>,
+}
+
+impl ReloadState {
+    fn verify_bearer(&self, headers: &HeaderMap) -> bool {
+        let token = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or("");
+        !token.is_empty() && constant_time_eq(token.as_bytes(), self.expected_token.as_bytes())
+    }
+}
+
+async fn handle_reload(State(state): State<ReloadState>, headers: HeaderMap) -> Response {
+    // Authenticate BEFORE exposing endpoint existence; NEVER touch ip_bans on :8443 (F2)
+    if !state.verify_bearer(&headers) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response();
+    }
+    if !state.ready.load(Ordering::Acquire) {
+        tracing::warn!("rejected /internal/reload because gateway is not ready or shutting down");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "service_not_ready" })),
+        )
+            .into_response();
+    }
+    match state.auth.reload_from_db().await {
+        Ok((users, bans)) => {
+            tracing::info!(users, bans, "reloaded auth cache via webhook");
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "users": users,
+                    "bans": bans,
+                    "ports": *state.ports,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "reload webhook failed to refresh from xsqld");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "reload_failed" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_restart(State(state): State<ReloadState>, headers: HeaderMap) -> Response {
+    if !state.verify_bearer(&headers) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response();
+    }
+    tracing::info!("accepted graceful restart request via /internal/restart (starting 40s drain)");
+    state.ready.store(false, Ordering::Release);
+    let tx = state.shutdown_tx.clone();
+    // Signal graceful drain immediately after response is queued (in-flight requests get up to 40s)
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "restarting": true })),
+    )
+        .into_response()
+}
+
+pub fn build_internal_https_router(
+    expected_token: String,
+    auth: AuthService,
+    shutdown_tx: watch::Sender<bool>,
+    runtime_ports: RuntimePorts,
+    ready: Arc<AtomicBool>,
+    xshipping_state: Arc<XshippingApiState>,
+) -> Router {
+    let reload_state = ReloadState {
+        expected_token: Arc::new(expected_token),
+        auth,
+        shutdown_tx,
+        ports: Arc::new(runtime_ports),
+        ready,
+    };
+
+    Router::new()
+        .route("/internal/reload", post(handle_reload))
+        .route("/internal/restart", post(handle_restart))
+        .with_state(reload_state)
+        .merge(build_xshipping_router(xshipping_state))
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "not_found" })),
+            )
+        })
+}
+
+struct ActiveConnGuard {
+    active: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl ActiveConnGuard {
+    fn new(active: Arc<AtomicUsize>, drained: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self { active, drained }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+/// Serves an Axum `Router` over `TcpListener` + `TlsAcceptor` with zero per-IP bans,
+/// zero 10s read timeout, and a bounded graceful shutdown drain window (default 40s).
+pub async fn serve_tls_with_graceful_drain(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    router: Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<()> {
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let drained_notify = Arc::new(Notify::new());
+
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+
+        let (tcp, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(error = %e, ":8443 accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+
+        let _ = tcp.set_nodelay(true);
+        let acceptor_c = acceptor.clone();
+        let router_c = router.clone();
+        let mut conn_shutdown = shutdown_rx.clone();
+        let guard = ActiveConnGuard::new(active_conns.clone(), drained_notify.clone());
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor_c.accept(tcp)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::debug!(%peer, error = %e, ":8443 TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, ":8443 TLS handshake timed out");
+                    return;
+                }
+            };
+
+            let io = TokioIo::new(tls_stream);
+            let service = TowerToHyperService::new(router_c);
+            let builder = AutoConnBuilder::new(TokioExecutor::new());
+            let conn = builder.serve_connection(io, service);
+            tokio::pin!(conn);
+
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(e) = res {
+                        tracing::debug!(%peer, error = %e, ":8443 HTTP connection ended");
+                    }
+                }
+                _ = async {
+                    while !*conn_shutdown.borrow() {
+                        if conn_shutdown.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {
+                    conn.as_mut().graceful_shutdown();
+                    if let Err(e) = conn.await {
+                        tracing::debug!(%peer, error = %e, ":8443 HTTP connection ended during drain");
+                    }
+                }
+            }
+        });
+    }
+
+    // Stop accepting new connections immediately
+    drop(listener);
+
+    let remaining = active_conns.load(Ordering::Acquire);
+    if remaining > 0 {
+        tracing::info!(
+            active_conns = remaining,
+            drain_secs = drain_timeout.as_secs(),
+            "draining active :8443 connections before shutdown"
+        );
+        let drain_wait = async {
+            loop {
+                if active_conns.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                drained_notify.notified().await;
+            }
+        };
+        if timeout(drain_timeout, drain_wait).await.is_err() {
+            tracing::warn!(
+                remaining = active_conns.load(Ordering::Acquire),
+                drain_secs = drain_timeout.as_secs(),
+                ":8443 graceful drain window elapsed; forcing exit"
+            );
+        } else {
+            tracing::info!(":8443 graceful drain completed cleanly");
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_reload_server(
     listen_addr: String,
     cert_path: String,
     key_path: String,
     expected_token: String,
     auth: AuthService,
-    shutdown: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     runtime_ports: RuntimePorts,
     ready: Arc<AtomicBool>,
+    xshipping_state: Arc<XshippingApiState>,
+    drain_timeout: Duration,
 ) -> Result<()> {
     let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
     let listener = TcpListener::bind(&listen_addr)
         .await
-        .with_context(|| format!("failed to bind reload webhook on {listen_addr}"))?;
-    let expected = Arc::new(expected_token);
-    let ports = Arc::new(runtime_ports);
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_CONNS));
-    let per_ip_conns: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        .with_context(|| format!("failed to bind :8443 HTTPS server on {listen_addr}"))?;
 
-    tracing::info!(addr = %listen_addr, "internal HTTPS reload webhook listening");
-
-    loop {
-        let (tcp, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "reload webhook accept failed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-
-        if auth.is_ip_banned(peer.ip()) {
-            tracing::debug!(%peer, "dropped reload webhook connection from banned IP");
-            continue;
-        }
-
-        let Some(ip_guard) =
-            PerIpConnGuard::try_acquire(&per_ip_conns, peer.ip(), MAX_WEBHOOK_CONNS_PER_IP)
-        else {
-            tracing::warn!(
-                %peer,
-                max_per_ip = MAX_WEBHOOK_CONNS_PER_IP,
-                "reload webhook per-IP concurrency limit reached, dropping connection"
-            );
-            continue;
-        };
-
-        let Ok(permit) = sem.clone().try_acquire_owned() else {
-            tracing::warn!(%peer, "reload webhook concurrency limit reached, dropping connection");
-            continue;
-        };
-
-        let acceptor = acceptor.clone();
-        let expected = expected.clone();
-        let auth = auth.clone();
-        let shutdown = shutdown.clone();
-        let ports = ports.clone();
-        let ready = ready.clone();
-
-        tokio::spawn(async move {
-            let _ip_guard = ip_guard;
-            let _permit = permit;
-            let fut = handle_conn(
-                tcp,
-                peer.ip(),
-                acceptor,
-                &expected,
-                auth,
-                shutdown,
-                &ports,
-                &ready,
-            );
-            if let Err(e) = timeout(CONN_OVERALL_TIMEOUT, fut).await {
-                tracing::debug!(%peer, error = %e, "reload webhook connection timed out");
-            }
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_conn(
-    tcp: tokio::net::TcpStream,
-    peer_ip: IpAddr,
-    acceptor: TlsAcceptor,
-    expected_token: &str,
-    auth: AuthService,
-    shutdown: Arc<Notify>,
-    ports: &RuntimePorts,
-    ready: &AtomicBool,
-) {
-    let mut stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => {
-            tracing::debug!(%peer_ip, error = %e, "reload webhook TLS handshake failed");
-            auth.record_webhook_unauthorized(peer_ip);
-            return;
-        }
-        Err(_) => {
-            tracing::debug!(%peer_ip, "reload webhook TLS handshake timed out");
-            auth.record_webhook_unauthorized(peer_ip);
-            return;
-        }
-    };
-
-    let mut buf = vec![0u8; 4096];
-    let mut read_total = 0usize;
-    let header_read_res = timeout(HEADER_READ_TIMEOUT, async {
-        while read_total < buf.len() {
-            let n = stream.read(&mut buf[read_total..]).await?;
-            if n == 0 {
-                break;
-            }
-            read_total += n;
-            if buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        Ok::<(), std::io::Error>(())
-    })
-    .await;
-
-    match header_read_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::debug!(%peer_ip, error = %e, "reload webhook header read failed");
-            auth.record_webhook_unauthorized(peer_ip);
-            return;
-        }
-        Err(_) => {
-            tracing::debug!(%peer_ip, "reload webhook header read timed out");
-            auth.record_webhook_unauthorized(peer_ip);
-            return;
-        }
-    }
-
-    if read_total == 0 {
-        tracing::debug!(%peer_ip, "reload webhook closed with empty request");
-        auth.record_webhook_unauthorized(peer_ip);
-        return;
-    }
-
-    let req = String::from_utf8_lossy(&buf[..read_total]);
-    let mut lines = req.split("\r\n");
-    let first_line = lines.next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let mut auth_header = "";
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("authorization") {
-                auth_header = v.trim();
-            }
-        }
-    }
-
-    let mut trigger_restart = false;
-    let token = auth_header.strip_prefix("Bearer ").unwrap_or("").trim();
-    // Authenticate BEFORE path routing to avoid leaking internal endpoint paths
-    let (status, body) = if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
-        auth.record_webhook_unauthorized(peer_ip);
-        ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
-    } else if method != "POST" || (path != "/internal/reload" && path != "/internal/restart") {
-        ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
-    } else if path == "/internal/restart" {
-        tracing::info!("accepted graceful restart request via webhook");
-        ready.store(false, Ordering::Release);
-        trigger_restart = true;
-        ("200 OK", r#"{"ok":true,"restarting":true}"#.to_string())
-    } else if !ready.load(Ordering::Acquire) {
-        tracing::warn!("rejected /internal/reload because gateway is not ready or shutting down");
-        (
-            "503 Service Unavailable",
-            r#"{"error":"service_not_ready"}"#.to_string(),
-        )
-    } else {
-        match auth.reload_from_db().await {
-            Ok((users, bans)) => {
-                tracing::info!(users, bans, "reloaded auth cache via webhook");
-                let ports_json = serde_json::to_string(ports).unwrap_or_else(|_| "{}".to_string());
-                (
-                    "200 OK",
-                    format!(r#"{{"ok":true,"users":{users},"bans":{bans},"ports":{ports_json}}}"#),
-                )
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "reload webhook failed to refresh from xsqld");
-                (
-                    "500 Internal Server Error",
-                    r#"{"error":"reload_failed"}"#.to_string(),
-                )
-            }
-        }
-    };
-
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    let router = build_internal_https_router(
+        expected_token,
+        auth,
+        shutdown_tx,
+        runtime_ports,
+        ready,
+        xshipping_state,
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.shutdown().await;
 
-    if trigger_restart {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        shutdown.notify_one();
-    }
+    tracing::info!(
+        addr = %listen_addr,
+        drain_secs = drain_timeout.as_secs(),
+        "internal Axum HTTPS server (:8443 reload + /internal/v1/xshipping/*) listening"
+    );
+
+    serve_tls_with_graceful_drain(listener, acceptor, router, shutdown_rx, drain_timeout).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::XshippingConfig;
+    use crate::db::XsqldClient;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::get;
+    use std::net::IpAddr;
+    use tower::ServiceExt;
 
     #[test]
     fn test_derive_reload_token_deterministic() {
@@ -386,57 +436,178 @@ mod tests {
         assert_eq!(blocks[0].1, vec![1, 2, 3]);
     }
 
-    #[test]
-    fn test_per_ip_conn_guard_acquire_and_release() {
-        let counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-        let ip1: IpAddr = "203.0.113.10".parse().unwrap();
-        let ip2: IpAddr = "203.0.113.20".parse().unwrap();
+    #[tokio::test]
+    async fn test_reload_restart_auth_and_no_ip_ban_coupling() {
+        let db = XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let xs = Arc::new(
+            XshippingApiState::from_config(&XshippingConfig::default(), db, auth.clone(), op)
+                .unwrap(),
+        );
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let ready = Arc::new(AtomicBool::new(true));
+        let ports = RuntimePorts {
+            sftp_enabled: true,
+            sftp_port: 2222,
+            ftp_enabled: true,
+            ftp_port: 21,
+            pasv_start: 50000,
+            pasv_end: 50009,
+            reload_port: 8443,
+        };
+        let app = build_internal_https_router(
+            "expected-secret-token".into(),
+            auth.clone(),
+            shutdown_tx,
+            ports,
+            ready.clone(),
+            xs,
+        );
 
-        // Zero limit rejects without inserting stale entries.
-        assert!(PerIpConnGuard::try_acquire(&counts, ip1, 0).is_none());
-        assert!(counts.lock().unwrap().is_empty());
-
-        // Single IP can acquire up to MAX_WEBHOOK_CONNS_PER_IP slots.
-        let mut guards_ip1 = Vec::new();
-        for expected_count in 1..=MAX_WEBHOOK_CONNS_PER_IP {
-            let g = PerIpConnGuard::try_acquire(&counts, ip1, MAX_WEBHOOK_CONNS_PER_IP)
-                .expect("should acquire slot within per-IP limit");
-            assert_eq!(counts.lock().unwrap().get(&ip1).copied(), Some(expected_count));
-            guards_ip1.push(g);
+        // 10 failed auth attempts must return 404 and NEVER trigger ip_bans
+        let ip: IpAddr = "203.0.113.99".parse().unwrap();
+        for _ in 0..10 {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/internal/reload")
+                        .header(AUTHORIZATION, "Bearer wrong-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
         }
+        assert!(!auth.is_ip_banned(ip));
 
-        // Next acquisition for the same IP is rejected.
-        assert!(PerIpConnGuard::try_acquire(&counts, ip1, MAX_WEBHOOK_CONNS_PER_IP).is_none());
-        assert_eq!(
-            counts.lock().unwrap().get(&ip1).copied(),
-            Some(MAX_WEBHOOK_CONNS_PER_IP)
+        // Valid /internal/restart returns 200 and flips ready=false + signals shutdown_rx
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/restart")
+                    .header(AUTHORIZATION, "Bearer expected-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!ready.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*shutdown_rx.borrow());
+
+        // Subsequent /internal/reload returns 503 service_not_ready
+        let res2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/reload")
+                    .header(AUTHORIZATION, "Bearer expected-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn test_graceful_drain_waits_for_inflight_request() {
+        // Test the plain-HTTP equivalent of our graceful drain coordinator:
+        // start an in-flight request taking 200ms, trigger shutdown at 40ms,
+        // verify the in-flight request finishes cleanly before server task exits.
+        let started = Arc::new(Notify::new());
+        let started_c = started.clone();
+        let router = Router::new().route(
+            "/slow",
+            get(move || {
+                let s = started_c.clone();
+                async move {
+                    s.notify_one();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    "completed-cleanly"
+                }
+            }),
         );
 
-        // Another IP remains unaffected and can acquire its own slot.
-        let guard_ip2 = PerIpConnGuard::try_acquire(&counts, ip2, MAX_WEBHOOK_CONNS_PER_IP)
-            .expect("other IP should not be blocked");
-        assert_eq!(counts.lock().unwrap().get(&ip2).copied(), Some(1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        // Dropping one guard for ip1 frees a slot for re-acquisition.
-        drop(guards_ip1.pop());
-        assert_eq!(
-            counts.lock().unwrap().get(&ip1).copied(),
-            Some(MAX_WEBHOOK_CONNS_PER_IP - 1)
-        );
-        let reacquired = PerIpConnGuard::try_acquire(&counts, ip1, MAX_WEBHOOK_CONNS_PER_IP)
-            .expect("should re-acquire slot after drop");
-        guards_ip1.push(reacquired);
-        assert_eq!(
-            counts.lock().unwrap().get(&ip1).copied(),
-            Some(MAX_WEBHOOK_CONNS_PER_IP)
-        );
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let drained_notify = Arc::new(Notify::new());
+        let active_c = active_conns.clone();
+        let drained_c = drained_notify.clone();
 
-        // Dropping all guards cleans up map entries completely.
-        drop(guards_ip1);
-        assert!(!counts.lock().unwrap().contains_key(&ip1));
-        assert_eq!(counts.lock().unwrap().get(&ip2).copied(), Some(1));
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() { break; }
+                        continue;
+                    }
+                    res = listener.accept() => res,
+                };
+                let (tcp, _) = accepted.unwrap();
+                let router_c = router.clone();
+                let mut conn_shutdown = shutdown_rx.clone();
+                let guard = ActiveConnGuard::new(active_c.clone(), drained_c.clone());
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let io = TokioIo::new(tcp);
+                    let service = TowerToHyperService::new(router_c);
+                    let builder = AutoConnBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(io, service);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = async {
+                            while !*conn_shutdown.borrow() {
+                                if conn_shutdown.changed().await.is_err() { break; }
+                            }
+                        } => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+            drop(listener);
+            while active_c.load(Ordering::Acquire) > 0 {
+                drained_c.notified().await;
+            }
+        });
 
-        drop(guard_ip2);
-        assert!(counts.lock().unwrap().is_empty());
+        let client = reqwest::Client::new();
+        let req_fut = tokio::spawn(async move {
+            client
+                .get(format!("http://{addr}/slow"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+
+        started.notified().await;
+        shutdown_tx.send(true).unwrap();
+
+        let body = req_fut.await.unwrap();
+        assert_eq!(body, "completed-cleanly");
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

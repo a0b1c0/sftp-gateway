@@ -2,7 +2,9 @@ use crate::auth::acl::{normalize_virtual_path, resolve_path, virtual_mount_child
 use crate::auth::{check_active_session_policy, AuthService};
 use crate::config::SftpConfig;
 use crate::db::models::{Permission, Protocol, UserAccount};
-use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs};
+use crate::storage::vfs::{
+    VfsError, VfsMetadata, VirtualFs, MAX_XSHIPPING_INBOUND_FILE_BYTES,
+};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey};
@@ -19,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 const MAX_SFTP_CONNS: usize = 256;
 const MAX_SFTP_CONNS_PER_IP: usize = 32;
@@ -100,6 +102,7 @@ pub async fn run_sftp_server(
     cfg: SftpConfig,
     auth: AuthService,
     vfs: VirtualFs,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let key = load_or_generate_host_key(Path::new(&cfg.host_key_path))?;
 
@@ -124,7 +127,18 @@ pub async fn run_sftp_server(
     );
 
     loop {
-        let (stream, peer_addr) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    tracing::info!("SFTP server stopping listener for graceful shutdown");
+                    return Ok(());
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, peer_addr) = match accepted {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(error = %e, "SFTP accept error");
@@ -810,6 +824,21 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         }
 
         let n = data.len() as u64;
+        if user.is_xshipping_managed()
+            && bytes_written.saturating_add(n) > MAX_XSHIPPING_INBOUND_FILE_BYTES
+        {
+            tracing::warn!(
+                username = %user.username,
+                path = %virtual_path,
+                limit = MAX_XSHIPPING_INBOUND_FILE_BYTES,
+                "xshipping managed SFTP upload exceeded 32 MiB cap; aborting multipart"
+            );
+            *failed = true;
+            if let Some(mut w) = writer.take() {
+                let _ = w.abort().await;
+            }
+            return Err(StatusCode::Failure);
+        }
         let write_res = match writer.as_mut() {
             Some(w) => w.write(data).await,
             None => {
@@ -1090,6 +1119,10 @@ mod tests {
                 s3_prefix: "partners/a/outbox".into(),
                 permissions: HashSet::from([Permission::List, Permission::Read, Permission::Write]),
             }],
+            managed_by: "manual".into(),
+            managed_env: None,
+            external_binding_id: None,
+            fencing_revision: 0,
         };
         auth.insert_test_user(user);
 
@@ -1141,5 +1174,73 @@ mod tests {
         assert_eq!(active_subsystems.load(Ordering::SeqCst), 0);
         // Yield briefly so the spawned abort task executes cleanly
         tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn test_xshipping_managed_sftp_write_enforces_32mib_cap() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let managed = UserAccount {
+            id: "u-xs-1".into(),
+            username: "xs_stg_yodel".into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Sftp]),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![PathRule {
+                virtual_path: "/".into(),
+                s3_prefix: "xshipping/staging/test/bind_1/inbox/".into(),
+                permissions: HashSet::from([Permission::List, Permission::Write, Permission::Rename]),
+            }],
+            managed_by: "xshipping".into(),
+            managed_env: Some("staging".into()),
+            external_binding_id: Some("bind_1".into()),
+            fencing_revision: 1,
+        };
+        auth.insert_test_user(managed);
+
+        let vfs = VirtualFs::new(op.clone(), db, Arc::new(Notify::new()));
+        let active_subsystems = Arc::new(AtomicUsize::new(0));
+        let permit = SubsystemPermit::try_acquire(&active_subsystems, MAX_CHANNELS_PER_SESSION).unwrap();
+        let mut handler = SftpSessionHandler::new(
+            auth,
+            "xs_stg_yodel".into(),
+            Some("198.51.100.10".parse().unwrap()),
+            vfs,
+            permit,
+        );
+
+        let h = handler
+            .open(
+                1,
+                "/huge.bin".into(),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                FileAttributes::default(),
+            )
+            .await
+            .unwrap();
+
+        let chunk = vec![b'X'; 4 * 1024 * 1024];
+        let mut offset = 0u64;
+        for i in 0..8 {
+            handler
+                .write(10 + i, h.handle.clone(), offset, chunk.clone())
+                .await
+                .unwrap();
+            offset += chunk.len() as u64;
+        }
+        // 32 MiB + 1 byte must be rejected and abort the writer
+        let err = handler
+            .write(20, h.handle.clone(), offset, vec![b'Y'])
+            .await
+            .unwrap_err();
+        assert_eq!(err, StatusCode::Failure);
+        handler.close(21, h.handle).await.unwrap();
+        assert!(op
+            .stat("xshipping/staging/test/bind_1/inbox/huge.bin")
+            .await
+            .is_err());
     }
 }

@@ -155,6 +155,43 @@ fn col_i64(row: &Row, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
+const SQLITE_BUSY_BACKOFF_MS: [u64; 4] = [25, 60, 150, 350];
+
+fn is_sqlite_busy_or_locked(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+        || lower.contains("database is locked")
+        || lower.contains("database table is locked")
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedUserUpsertInput {
+    pub managed_env: String,
+    pub api_env: String,
+    pub external_binding_id: String,
+    pub username: String,
+    pub fencing_revision: i64,
+    pub enabled: bool,
+    pub password_hash: Option<String>,
+    pub ssh_public_keys: String,
+    pub allowed_ips: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpsertManagedUserOutcome {
+    Upserted {
+        user_id: String,
+        username: String,
+        fencing_revision: i64,
+    },
+    StaleRevision {
+        current_fencing_revision: i64,
+    },
+    UsernameConflict,
+}
+
 impl XsqldClient {
     pub fn new(db_url: &str, api_key: &str, master_key: Option<String>) -> Result<Self> {
         let base = db_url.trim_end_matches('/');
@@ -186,85 +223,136 @@ impl XsqldClient {
         }
     }
 
+    pub async fn pipeline_exec(
+        &self,
+        stmts: Vec<(String, Vec<HranaArg>)>,
+        primary: bool,
+    ) -> Result<Vec<(Vec<Row>, u64)>> {
+        for attempt in 0..=SQLITE_BUSY_BACKOFF_MS.len() {
+            if attempt > 0 {
+                let delay = SQLITE_BUSY_BACKOFF_MS[attempt - 1];
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+
+            let mut requests: Vec<HranaReq> = stmts
+                .iter()
+                .map(|(sql, args)| HranaReq::Execute {
+                    stmt: HranaStmt {
+                        sql: sql.clone(),
+                        args: args.clone(),
+                    },
+                })
+                .collect();
+            requests.push(HranaReq::Close);
+
+            let body = PipelineRequest { requests };
+            let mut req = self
+                .http
+                .post(&self.pipeline_url)
+                .bearer_auth(&self.api_key)
+                .json(&body);
+            if primary {
+                req = req.header("x-xsqld-read", "primary");
+            }
+
+            let resp = req.send().await.context("xsqld HTTP request failed")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                let err_msg = format!("xsqld HTTP {}: {}", status, txt);
+                if (status.as_u16() == 503 || status.as_u16() == 429)
+                    && is_sqlite_busy_or_locked(&txt)
+                    && attempt < SQLITE_BUSY_BACKOFF_MS.len()
+                {
+                    tracing::warn!(attempt = attempt + 1, status = %status, "xsqld busy/locked HTTP response, backing off");
+                    continue;
+                }
+                return Err(anyhow!(err_msg));
+            }
+
+            let parsed: PipelineResponse = resp
+                .json()
+                .await
+                .context("failed to decode xsqld pipeline response")?;
+
+            let mut outputs = Vec::with_capacity(stmts.len());
+            let mut retry_busy = false;
+            for (idx, item) in parsed.results.into_iter().take(stmts.len()).enumerate() {
+                if item.kind == "error" {
+                    let err_txt = format!("{:?}", item.error);
+                    if is_sqlite_busy_or_locked(&err_txt) && attempt < SQLITE_BUSY_BACKOFF_MS.len()
+                    {
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            stmt_idx = idx,
+                            "xsqld SQLITE_BUSY/SQLITE_LOCKED error, retrying after backoff"
+                        );
+                        retry_busy = true;
+                        break;
+                    }
+                    return Err(anyhow!("xsqld SQL error: {err_txt}"));
+                }
+
+                let exec = item
+                    .response
+                    .and_then(|r| r.result)
+                    .ok_or_else(|| anyhow!("missing xsqld execute result at index {idx}"))?;
+
+                let col_names: Vec<String> = exec
+                    .cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("col_{i}")))
+                    .collect();
+
+                let mut rows = Vec::with_capacity(exec.rows.len());
+                for raw_row in exec.rows {
+                    let mut map = HashMap::with_capacity(col_names.len());
+                    for (cidx, cell) in raw_row.iter().enumerate() {
+                        if let Some(name) = col_names.get(cidx) {
+                            map.insert(name.clone(), cell_to_opt_string(cell));
+                        }
+                    }
+                    rows.push(map);
+                }
+                outputs.push((rows, exec.affected_row_count));
+            }
+
+            if retry_busy {
+                continue;
+            }
+            if outputs.len() != stmts.len() {
+                return Err(anyhow!(
+                    "incomplete xsqld pipeline response: expected {}, got {}",
+                    stmts.len(),
+                    outputs.len()
+                ));
+            }
+            return Ok(outputs);
+        }
+        Err(anyhow!("xsqld SQLITE_BUSY/SQLITE_LOCKED retries exhausted"))
+    }
+
     pub async fn query(
         &self,
         sql: &str,
         args: Vec<HranaArg>,
         primary: bool,
     ) -> Result<(Vec<Row>, u64)> {
-        let body = PipelineRequest {
-            requests: vec![
-                HranaReq::Execute {
-                    stmt: HranaStmt {
-                        sql: sql.to_string(),
-                        args,
-                    },
-                },
-                HranaReq::Close,
-            ],
-        };
-
-        let mut req = self
-            .http
-            .post(&self.pipeline_url)
-            .bearer_auth(&self.api_key)
-            .json(&body);
-
-        if primary {
-            req = req.header("x-xsqld-read", "primary");
-        }
-
-        let resp = req.send().await.context("xsqld HTTP request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("xsqld HTTP {}: {}", status, txt));
-        }
-
-        let parsed: PipelineResponse = resp
-            .json()
-            .await
-            .context("failed to decode xsqld pipeline response")?;
-        let first = parsed
-            .results
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("empty xsqld pipeline response"))?;
-
-        if first.kind == "error" {
-            return Err(anyhow!("xsqld SQL error: {:?}", first.error));
-        }
-
-        let exec = first
-            .response
-            .and_then(|r| r.result)
-            .ok_or_else(|| anyhow!("missing xsqld execute result"))?;
-
-        let col_names: Vec<String> = exec
-            .cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("col_{i}")))
-            .collect();
-
-        let mut rows = Vec::with_capacity(exec.rows.len());
-        for raw_row in exec.rows {
-            let mut map = HashMap::with_capacity(col_names.len());
-            for (idx, cell) in raw_row.iter().enumerate() {
-                if let Some(name) = col_names.get(idx) {
-                    map.insert(name.clone(), cell_to_opt_string(cell));
-                }
-            }
-            rows.push(map);
-        }
-
-        Ok((rows, exec.affected_row_count))
+        let mut results = self
+            .pipeline_exec(vec![(sql.to_string(), args)], primary)
+            .await?;
+        results
+            .pop()
+            .ok_or_else(|| anyhow!("empty xsqld pipeline response"))
     }
 
     pub async fn list_all_users_with_rules(&self) -> Result<Vec<UserAccount>> {
         let (user_rows, _) = self
             .query(
-                "SELECT id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips
+                "SELECT id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips,
+                        COALESCE(managed_by, 'manual') AS managed_by, managed_env, external_binding_id,
+                        COALESCE(fencing_revision, 0) AS fencing_revision
                  FROM users",
                 vec![],
                 true,
@@ -314,6 +402,9 @@ impl XsqldClient {
                 .map(ToString::to_string)
                 .collect();
             let path_rules = rules_by_user.remove(&user_id).unwrap_or_default();
+            let managed_by = col_opt_str(row, "managed_by")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "manual".to_string());
 
             users.push(UserAccount {
                 id: user_id,
@@ -324,10 +415,203 @@ impl XsqldClient {
                 ssh_public_keys,
                 allowed_ips,
                 path_rules,
+                managed_by,
+                managed_env: col_opt_str(row, "managed_env").filter(|s| !s.is_empty()),
+                external_binding_id: col_opt_str(row, "external_binding_id")
+                    .filter(|s| !s.is_empty()),
+                fencing_revision: col_i64(row, "fencing_revision"),
             });
         }
 
         Ok(users)
+    }
+
+    pub async fn upsert_xshipping_managed_user(
+        &self,
+        input: &ManagedUserUpsertInput,
+    ) -> Result<UpsertManagedUserOutcome> {
+        let s3_prefix = format!(
+            "xshipping/{}/{}/{}/inbox/",
+            input.managed_env, input.api_env, input.external_binding_id
+        );
+        let now = Utc::now().timestamp_millis();
+
+        let (existing_rows, _) = self
+            .query(
+                "SELECT id, username, fencing_revision, password_hash
+                 FROM users
+                 WHERE managed_by = 'xshipping' AND managed_env = ? AND external_binding_id = ?
+                 LIMIT 1",
+                vec![
+                    HranaArg::text(&input.managed_env),
+                    HranaArg::text(&input.external_binding_id),
+                ],
+                true,
+            )
+            .await?;
+
+        let (by_name_rows, _) = self
+            .query(
+                "SELECT id FROM users WHERE username = ? LIMIT 1",
+                vec![HranaArg::text(&input.username)],
+                true,
+            )
+            .await?;
+
+        if let Some(existing) = existing_rows.first() {
+            let user_id = col_str(existing, "id");
+            let current_rev = col_i64(existing, "fencing_revision");
+            if input.fencing_revision < current_rev {
+                return Ok(UpsertManagedUserOutcome::StaleRevision {
+                    current_fencing_revision: current_rev,
+                });
+            }
+            if let Some(other) = by_name_rows.first() {
+                if col_str(other, "id") != user_id {
+                    return Ok(UpsertManagedUserOutcome::UsernameConflict);
+                }
+            }
+
+            let effective_pw_hash = input
+                .password_hash
+                .clone()
+                .or_else(|| col_opt_str(existing, "password_hash").filter(|s| !s.is_empty()));
+            let pw_arg = match effective_pw_hash {
+                Some(h) => HranaArg::text(h),
+                None => HranaArg::Null,
+            };
+
+            let (_, affected) = self
+                .query(
+                    "UPDATE users
+                     SET username = ?, enabled = ?, allowed_protocols = 'sftp,ftps',
+                         password_hash = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?,
+                         fencing_revision = ?, updated_at = ?
+                     WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision <= ?",
+                    vec![
+                        HranaArg::text(&input.username),
+                        HranaArg::int(if input.enabled { 1 } else { 0 }),
+                        pw_arg,
+                        HranaArg::text(&input.ssh_public_keys),
+                        HranaArg::text(&input.allowed_ips),
+                        HranaArg::text(&input.note),
+                        HranaArg::int(input.fencing_revision),
+                        HranaArg::int(now),
+                        HranaArg::uuid_blob(&user_id)?,
+                        HranaArg::int(input.fencing_revision),
+                    ],
+                    true,
+                )
+                .await?;
+
+            if affected == 0 {
+                let (recheck, _) = self
+                    .query(
+                        "SELECT fencing_revision FROM users WHERE id = ? LIMIT 1",
+                        vec![HranaArg::uuid_blob(&user_id)?],
+                        true,
+                    )
+                    .await?;
+                let rev = recheck
+                    .first()
+                    .map(|r| col_i64(r, "fencing_revision"))
+                    .unwrap_or(current_rev);
+                return Ok(UpsertManagedUserOutcome::StaleRevision {
+                    current_fencing_revision: rev,
+                });
+            }
+
+            let rule_id = Uuid::now_v7().to_string();
+            self.pipeline_exec(
+                vec![
+                    ("BEGIN IMMEDIATE".to_string(), vec![]),
+                    (
+                        "DELETE FROM path_rules WHERE user_id = ?".to_string(),
+                        vec![HranaArg::uuid_blob(&user_id)?],
+                    ),
+                    (
+                        "INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
+                         VALUES (?, ?, '/', ?, 'list,write,rename', ?, ?)"
+                            .to_string(),
+                        vec![
+                            HranaArg::uuid_blob(&rule_id)?,
+                            HranaArg::uuid_blob(&user_id)?,
+                            HranaArg::text(&s3_prefix),
+                            HranaArg::int(now),
+                            HranaArg::int(now),
+                        ],
+                    ),
+                    ("COMMIT".to_string(), vec![]),
+                ],
+                true,
+            )
+            .await?;
+
+            Ok(UpsertManagedUserOutcome::Upserted {
+                user_id,
+                username: input.username.clone(),
+                fencing_revision: input.fencing_revision,
+            })
+        } else {
+            if !by_name_rows.is_empty() {
+                return Ok(UpsertManagedUserOutcome::UsernameConflict);
+            }
+
+            let user_id = Uuid::now_v7().to_string();
+            let rule_id = Uuid::now_v7().to_string();
+            let pw_arg = match &input.password_hash {
+                Some(h) => HranaArg::text(h.clone()),
+                None => HranaArg::Null,
+            };
+
+            self.pipeline_exec(
+                vec![
+                    ("BEGIN IMMEDIATE".to_string(), vec![]),
+                    (
+                        "INSERT INTO users
+                         (id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note,
+                          managed_by, managed_env, external_binding_id, fencing_revision, created_at, updated_at)
+                         VALUES (?, ?, ?, 'sftp,ftps', ?, ?, ?, ?, 'xshipping', ?, ?, ?, ?, ?)"
+                            .to_string(),
+                        vec![
+                            HranaArg::uuid_blob(&user_id)?,
+                            HranaArg::text(&input.username),
+                            HranaArg::int(if input.enabled { 1 } else { 0 }),
+                            pw_arg,
+                            HranaArg::text(&input.ssh_public_keys),
+                            HranaArg::text(&input.allowed_ips),
+                            HranaArg::text(&input.note),
+                            HranaArg::text(&input.managed_env),
+                            HranaArg::text(&input.external_binding_id),
+                            HranaArg::int(input.fencing_revision),
+                            HranaArg::int(now),
+                            HranaArg::int(now),
+                        ],
+                    ),
+                    (
+                        "INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
+                         VALUES (?, ?, '/', ?, 'list,write,rename', ?, ?)"
+                            .to_string(),
+                        vec![
+                            HranaArg::uuid_blob(&rule_id)?,
+                            HranaArg::uuid_blob(&user_id)?,
+                            HranaArg::text(&s3_prefix),
+                            HranaArg::int(now),
+                            HranaArg::int(now),
+                        ],
+                    ),
+                    ("COMMIT".to_string(), vec![]),
+                ],
+                true,
+            )
+            .await?;
+
+            Ok(UpsertManagedUserOutcome::Upserted {
+                user_id,
+                username: input.username.clone(),
+                fencing_revision: input.fencing_revision,
+            })
+        }
     }
 
     pub async fn list_enabled_routes_for_user(&self, user_id: &str) -> Result<Vec<DeliveryRoute>> {
@@ -1079,5 +1363,152 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pt, "legacy-secret-value");
+    }
+
+    #[tokio::test]
+    async fn test_xsqld_client_retries_sqlite_busy_and_locked() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = attempts.clone();
+        let app = Router::new().route(
+            "/v2/pipeline",
+            post(move || {
+                let c = attempts_c.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "error",
+                                "error": {"message": "SQLITE_BUSY: database is locked"}
+                            }]
+                        }))
+                    } else if n == 1 {
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "error",
+                                "error": {"message": "SQLITE_LOCKED: database table is locked"}
+                            }]
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "ok",
+                                "response": {
+                                    "result": {
+                                        "cols": [{"name": "ok"}],
+                                        "rows": [[{"type": "integer", "value": "1"}]],
+                                        "affected_row_count": 0
+                                    }
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = XsqldClient::new(&format!("http://{addr}"), "k", None).unwrap();
+        let (rows, _) = client.query("SELECT 1 AS ok", vec![], true).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_upsert_xshipping_managed_user_rejects_older_fencing_revision() {
+        use axum::{routing::post, Json, Router};
+
+        let existing_uid = Uuid::now_v7();
+        let uid_b64 = B64.encode(existing_uid.as_bytes());
+        let app = Router::new().route(
+            "/v2/pipeline",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let uid_b64 = uid_b64.clone();
+                async move {
+                    let sql = req["requests"][0]["stmt"]["sql"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if sql.contains("WHERE managed_by = 'xshipping'") {
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "ok",
+                                "response": {
+                                    "result": {
+                                        "cols": [
+                                            {"name": "id"},
+                                            {"name": "username"},
+                                            {"name": "fencing_revision"},
+                                            {"name": "password_hash"}
+                                        ],
+                                        "rows": [[
+                                            {"type": "blob", "base64": uid_b64},
+                                            {"type": "text", "value": "xs_stg_yodel"},
+                                            {"type": "integer", "value": "5"},
+                                            {"type": "null"}
+                                        ]],
+                                        "affected_row_count": 0
+                                    }
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "ok",
+                                "response": {
+                                    "result": {
+                                        "cols": [],
+                                        "rows": [],
+                                        "affected_row_count": 0
+                                    }
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = XsqldClient::new(&format!("http://{addr}"), "k", None).unwrap();
+        let out = client
+            .upsert_xshipping_managed_user(&ManagedUserUpsertInput {
+                managed_env: "staging".into(),
+                api_env: "test".into(),
+                external_binding_id: "bind_1".into(),
+                username: "xs_stg_yodel".into(),
+                fencing_revision: 4, // older than current 5
+                enabled: true,
+                password_hash: None,
+                ssh_public_keys: String::new(),
+                allowed_ips: String::new(),
+                note: "test".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            UpsertManagedUserOutcome::StaleRevision {
+                current_fencing_revision: 5
+            }
+        );
+
+        srv.abort();
     }
 }

@@ -11,6 +11,7 @@ EnvironmentFile=/opt/sftp-gateway/.env
 ExecStart=/opt/sftp-gateway/sftp-gateway /opt/sftp-gateway/config.toml
 Restart=always
 RestartSec=1
+TimeoutStopSec=45s
 LimitNOFILE=65536
 
 [Install]

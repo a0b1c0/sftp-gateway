@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub delivery: DeliveryConfig,
     #[serde(default)]
     pub reload: ReloadConfig,
+    #[serde(default)]
+    pub xshipping: XshippingConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,6 +109,8 @@ pub struct FtpConfig {
     pub ftps_key_path: String,
     #[serde(default = "default_true")]
     pub ftps_required: bool,
+    #[serde(default = "default_ftp_max_connections")]
+    pub max_connections: usize,
 }
 
 impl Default for FtpConfig {
@@ -120,8 +124,13 @@ impl Default for FtpConfig {
             ftps_cert_path: String::new(),
             ftps_key_path: String::new(),
             ftps_required: true,
+            max_connections: default_ftp_max_connections(),
         }
     }
+}
+
+fn default_ftp_max_connections() -> usize {
+    128
 }
 
 fn default_ftp_listen() -> String {
@@ -206,6 +215,78 @@ fn default_fallback_sync_secs() -> u64 {
     3600
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct XshippingConfig {
+    #[serde(default)]
+    pub staging_token: Option<String>,
+    #[serde(default)]
+    pub staging_token_next: Option<String>,
+    #[serde(default)]
+    pub prod_token: Option<String>,
+    #[serde(default)]
+    pub prod_token_next: Option<String>,
+    #[serde(default)]
+    pub sandbox_hosts: Vec<String>,
+    #[serde(default)]
+    pub plaintext_ftp_allowlist: Vec<String>,
+    #[serde(default = "default_prod_concurrency")]
+    pub prod_concurrency: usize,
+    #[serde(default = "default_staging_concurrency")]
+    pub staging_concurrency: usize,
+    #[serde(default = "default_per_account_concurrency")]
+    pub per_account_concurrency: usize,
+    #[serde(default = "default_graceful_shutdown_secs")]
+    pub graceful_shutdown_secs: u64,
+    #[serde(default)]
+    pub xqueued_staging_url: Option<String>,
+    #[serde(default)]
+    pub xqueued_staging_token: Option<String>,
+    #[serde(default)]
+    pub xqueued_prod_url: Option<String>,
+    #[serde(default)]
+    pub xqueued_prod_token: Option<String>,
+    #[serde(default = "default_xqueued_inbound_queue")]
+    pub xqueued_inbound_queue: String,
+}
+
+impl Default for XshippingConfig {
+    fn default() -> Self {
+        Self {
+            staging_token: None,
+            staging_token_next: None,
+            prod_token: None,
+            prod_token_next: None,
+            sandbox_hosts: Vec::new(),
+            plaintext_ftp_allowlist: Vec::new(),
+            prod_concurrency: default_prod_concurrency(),
+            staging_concurrency: default_staging_concurrency(),
+            per_account_concurrency: default_per_account_concurrency(),
+            graceful_shutdown_secs: default_graceful_shutdown_secs(),
+            xqueued_staging_url: None,
+            xqueued_staging_token: None,
+            xqueued_prod_url: None,
+            xqueued_prod_token: None,
+            xqueued_inbound_queue: default_xqueued_inbound_queue(),
+        }
+    }
+}
+
+fn default_prod_concurrency() -> usize {
+    64
+}
+fn default_staging_concurrency() -> usize {
+    16
+}
+fn default_per_account_concurrency() -> usize {
+    2
+}
+fn default_graceful_shutdown_secs() -> u64 {
+    40
+}
+fn default_xqueued_inbound_queue() -> String {
+    "sftp-inbound".to_string()
+}
+
 impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let raw = fs::read_to_string(path.as_ref())
@@ -262,6 +343,13 @@ impl AppConfig {
                 cfg.ftp.ftps_required = parse_bool_env(&v);
             }
         }
+        if let Ok(v) = env::var("FTP_MAX_CONNECTIONS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    cfg.ftp.max_connections = n;
+                }
+            }
+        }
         if let Ok(v) = env::var("DELIVERY_ALLOW_PRIVATE_TARGETS") {
             if !v.trim().is_empty() {
                 cfg.delivery.allow_private_targets = parse_bool_env(&v);
@@ -289,6 +377,71 @@ impl AppConfig {
         if let Ok(v) = env::var("RELOAD_LISTEN_ADDR") {
             if !v.is_empty() {
                 cfg.reload.listen_addr = v;
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_STAGING_TOKEN") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.staging_token = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_STAGING_TOKEN_NEXT") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.staging_token_next = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_PROD_TOKEN") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.prod_token = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_PROD_TOKEN_NEXT") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.prod_token_next = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_SANDBOX_HOSTS")
+            .or_else(|_| env::var("SG_MANIFEST_RUNNER_SANDBOX_HOSTS"))
+        {
+            if !v.trim().is_empty() {
+                cfg.xshipping.sandbox_hosts = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_PLAINTEXT_FTP_ALLOWLIST") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.plaintext_ftp_allowlist = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = env::var("XQUEUED_STAGING_URL") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.xqueued_staging_url = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XQUEUED_STAGING_TOKEN") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.xqueued_staging_token = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XQUEUED_PROD_URL") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.xqueued_prod_url = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XQUEUED_PROD_TOKEN") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.xqueued_prod_token = Some(v);
+            }
+        }
+        if let Ok(v) = env::var("XQUEUED_INBOUND_QUEUE") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.xqueued_inbound_queue = v.trim().to_string();
             }
         }
 

@@ -212,6 +212,10 @@ mod tests {
                     permissions: [Permission::List, Permission::Read].into_iter().collect(),
                 },
             ],
+            managed_by: "manual".into(),
+            managed_env: None,
+            external_binding_id: None,
+            fencing_revision: 0,
         }
     }
 

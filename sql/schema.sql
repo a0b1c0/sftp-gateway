@@ -17,9 +17,16 @@ CREATE TABLE IF NOT EXISTS users (
     ssh_public_keys TEXT NOT NULL DEFAULT '',
     allowed_ips TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
+    managed_by TEXT NOT NULL DEFAULT 'manual' CHECK (managed_by IN ('manual', 'xshipping')),
+    managed_env TEXT NULL CHECK (managed_env IS NULL OR managed_env IN ('staging', 'prod')),
+    external_binding_id TEXT NULL,
+    fencing_revision INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_xshipping_binding
+    ON users (managed_by, managed_env, external_binding_id)
+    WHERE managed_by = 'xshipping';
 
 CREATE TABLE IF NOT EXISTS path_rules (
     id BLOB PRIMARY KEY NOT NULL,

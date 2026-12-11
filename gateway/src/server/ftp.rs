@@ -2,7 +2,9 @@ use crate::auth::acl::{normalize_virtual_path, resolve_path};
 use crate::auth::{check_active_session_policy, AuthService};
 use crate::config::FtpConfig;
 use crate::db::models::{Permission, Protocol, UserAccount};
-use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs};
+use crate::storage::vfs::{
+    VfsError, VfsMetadata, VirtualFs, MAX_XSHIPPING_INBOUND_FILE_BYTES,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use libunftp::options::{FailedLoginsBlock, FailedLoginsPolicy, FtpsRequired, PassiveHost};
@@ -15,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use unftp_core::auth::{
     AuthenticationError, Authenticator, ChannelEncryptionState, Credentials, Principal, UserDetail,
     UserDetailError, UserDetailProvider,
@@ -36,24 +39,49 @@ const MAX_PENDING_SESSIONS: usize = 4096;
 const POLICY_RECHECK_BYTES: u64 = 256 * 1024;
 const POLICY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
+pub struct FtpConnectionLimiter {
+    global: Arc<Semaphore>,
+}
+
+impl FtpConnectionLimiter {
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(max_connections.max(1))),
+        }
+    }
+
+    pub fn has_capacity(&self) -> bool {
+        self.global.available_permits() > 0
+    }
+
+    pub fn try_acquire(&self) -> Option<Arc<OwnedSemaphorePermit>> {
+        self.global.clone().try_acquire_owned().ok().map(Arc::new)
+    }
+}
+
 pub async fn run_ftp_server(
     cfg: FtpConfig,
     auth: AuthService,
     vfs: VirtualFs,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let ftps_enabled = !cfg.ftps_cert_path.is_empty() && !cfg.ftps_key_path.is_empty();
     let require_ftps = ftps_enabled && cfg.ftps_required;
 
     let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashMap::new()));
+    let conn_limiter = FtpConnectionLimiter::new(cfg.max_connections);
 
     let authenticator = Arc::new(FtpAuthenticator {
         auth: auth.clone(),
         require_ftps,
         pending_sessions: pending_sessions.clone(),
+        conn_limiter: conn_limiter.clone(),
     });
     let user_provider = Arc::new(FtpUserProvider {
         auth: auth.clone(),
         pending_sessions,
+        conn_limiter,
     });
 
     let vfs_clone = vfs.clone();
@@ -67,12 +95,21 @@ pub async fn run_ftp_server(
     )
     .authenticator(authenticator)
     .greeting("Welcome to sftp-gateway FTP/FTPS")
+    .idle_session_timeout(300)
     .failed_logins_policy(FailedLoginsPolicy::new(
         5,
         Duration::from_secs(300),
         FailedLoginsBlock::IP,
     ))
-    .passive_ports(cfg.passive_port_start..=cfg.passive_port_end);
+    .passive_ports(cfg.passive_port_start..=cfg.passive_port_end)
+    .shutdown_indicator(async move {
+        while !*shutdown_rx.borrow() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        libunftp::options::Shutdown::new().grace_period(Duration::from_secs(5))
+    });
 
     if let Ok(ip) = cfg.passive_host.parse::<Ipv4Addr>() {
         builder = builder.passive_host(PassiveHost::Ip(ip));
@@ -92,8 +129,9 @@ pub async fn run_ftp_server(
         addr = %cfg.listen_addr,
         ftps = ftps_enabled,
         ftps_required = require_ftps,
+        max_connections = cfg.max_connections,
         pasv = %format!("{}:{}-{}", cfg.passive_host, cfg.passive_port_start, cfg.passive_port_end),
-        "starting FTP/FTPS server (anti-bruteforce enabled)"
+        "starting FTP/FTPS server (anti-bruteforce + global conn cap enabled)"
     );
     server
         .listen(cfg.listen_addr)
@@ -108,6 +146,7 @@ struct FtpUser {
     peer_ip: Option<IpAddr>,
     remote_ip: String,
     protocol: Protocol,
+    _session_permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl Debug for FtpUser {
@@ -136,6 +175,7 @@ struct FtpAuthenticator {
     auth: AuthService,
     require_ftps: bool,
     pending_sessions: PendingSessions,
+    conn_limiter: FtpConnectionLimiter,
 }
 
 impl Debug for FtpAuthenticator {
@@ -151,6 +191,12 @@ impl Authenticator for FtpAuthenticator {
         username: &str,
         creds: &Credentials,
     ) -> Result<Principal, AuthenticationError> {
+        if !self.conn_limiter.has_capacity() {
+            tracing::warn!(ip = %creds.source_ip, "rejected FTP login: global connection cap reached");
+            return Err(AuthenticationError::new(
+                "FTP global connection limit reached",
+            ));
+        }
         let Some(ref password) = creds.password else {
             return Err(AuthenticationError::BadPassword);
         };
@@ -202,6 +248,7 @@ impl Authenticator for FtpAuthenticator {
 struct FtpUserProvider {
     auth: AuthService,
     pending_sessions: PendingSessions,
+    conn_limiter: FtpConnectionLimiter,
 }
 
 impl Debug for FtpUserProvider {
@@ -236,12 +283,19 @@ impl UserDetailProvider for FtpUserProvider {
             ));
         }
 
+        let Some(permit) = self.conn_limiter.try_acquire() else {
+            return Err(UserDetailError::Generic(
+                "FTP global connection limit reached".into(),
+            ));
+        };
+
         match self.auth.get_cached_user(&session.username) {
             Some(account) => Ok(FtpUser {
                 account,
                 peer_ip: Some(session.source_ip),
                 remote_ip: session.source_ip.to_string(),
                 protocol: session.protocol,
+                _session_permit: Some(permit),
             }),
             None => Err(UserDetailError::UserNotFound {
                 username: session.username,
@@ -553,6 +607,24 @@ impl StorageBackend<FtpUser> for FtpVfsBackend {
                     ),
                 ));
             }
+            if fresh.is_xshipping_managed()
+                && total.saturating_add(n as u64) > MAX_XSHIPPING_INBOUND_FILE_BYTES
+            {
+                tracing::warn!(
+                    username = %fresh.username,
+                    path = %virtual_path,
+                    limit = MAX_XSHIPPING_INBOUND_FILE_BYTES,
+                    "xshipping managed FTP upload exceeded 32 MiB cap; aborting multipart"
+                );
+                let _ = writer.abort().await;
+                return Err(Error::new(
+                    ErrorKind::PermanentFileNotAvailable,
+                    std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        "file exceeds 32 MiB inbound limit",
+                    ),
+                ));
+            }
             if let Err(e) = writer.write(buf[..n].to_vec()).await {
                 let _ = writer.abort().await;
                 return Err(Error::new(ErrorKind::LocalError, e));
@@ -702,6 +774,10 @@ mod tests {
                 s3_prefix: "partners/a/outbox".into(),
                 permissions: HashSet::from([Permission::List, Permission::Read]),
             }],
+            managed_by: "manual".into(),
+            managed_env: None,
+            external_binding_id: None,
+            fencing_revision: 0,
         }
     }
 
@@ -714,14 +790,17 @@ mod tests {
         auth.insert_test_user(make_test_user("alice", "pw123"));
 
         let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashMap::new()));
+        let conn_limiter = FtpConnectionLimiter::new(2);
         let authenticator = FtpAuthenticator {
             auth: auth.clone(),
             require_ftps: false,
             pending_sessions: pending_sessions.clone(),
+            conn_limiter: conn_limiter.clone(),
         };
         let provider = FtpUserProvider {
             auth: auth.clone(),
             pending_sessions: pending_sessions.clone(),
+            conn_limiter: conn_limiter.clone(),
         };
 
         let ip1: IpAddr = "198.51.100.1".parse().unwrap();
@@ -877,5 +956,98 @@ mod tests {
         auth.ban_test_ip(peer_ip);
         let err = reader.read(&mut chunk).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn test_ftp_global_connection_cap_and_managed_32mib_upload_abort() {
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let mut managed = make_test_user("xs_stg_yodel", "pw123");
+        managed.managed_by = "xshipping".into();
+        managed.managed_env = Some("staging".into());
+        managed.external_binding_id = Some("bind_1".into());
+        managed.path_rules = vec![PathRule {
+            virtual_path: "/".into(),
+            s3_prefix: "xshipping/staging/test/bind_1/inbox/".into(),
+            permissions: HashSet::from([Permission::List, Permission::Write, Permission::Rename]),
+        }];
+        auth.insert_test_user(managed);
+
+        // 1. Global FTP connection cap (limit = 1)
+        let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashMap::new()));
+        let conn_limiter = FtpConnectionLimiter::new(1);
+        let authenticator = FtpAuthenticator {
+            auth: auth.clone(),
+            require_ftps: false,
+            pending_sessions: pending_sessions.clone(),
+            conn_limiter: conn_limiter.clone(),
+        };
+        let provider = FtpUserProvider {
+            auth: auth.clone(),
+            pending_sessions,
+            conn_limiter,
+        };
+
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        let p1 = authenticator
+            .authenticate(
+                "xs_stg_yodel",
+                &Credentials {
+                    password: Some("pw123".into()),
+                    certificate_chain: None,
+                    source_ip: ip,
+                    command_channel_security: ChannelEncryptionState::Tls,
+                },
+            )
+            .await
+            .unwrap();
+        let u1 = provider.provide_user_detail(&p1).await.unwrap();
+
+        // Second concurrent login must be rejected while u1 is active
+        assert!(authenticator
+            .authenticate(
+                "xs_stg_yodel",
+                &Credentials {
+                    password: Some("pw123".into()),
+                    certificate_chain: None,
+                    source_ip: ip,
+                    command_channel_security: ChannelEncryptionState::Tls,
+                },
+            )
+            .await
+            .is_err());
+
+        // 2. Managed FTP upload > 32 MiB must fail and abort multipart
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let vfs = VirtualFs::new(op.clone(), db, Arc::new(tokio::sync::Notify::new()));
+        let backend = FtpVfsBackend {
+            vfs,
+            auth: auth.clone(),
+        };
+        let oversized = vec![b'B'; (MAX_XSHIPPING_INBOUND_FILE_BYTES as usize) + 1024];
+        let put_err = backend
+            .put(&u1, std::io::Cursor::new(oversized), "/oversized.xml", 0)
+            .await
+            .unwrap_err();
+        assert_eq!(put_err.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert!(op
+            .stat("xshipping/staging/test/bind_1/inbox/oversized.xml")
+            .await
+            .is_err());
+
+        // Dropping u1 frees the global FTP connection slot
+        drop(u1);
+        assert!(authenticator
+            .authenticate(
+                "xs_stg_yodel",
+                &Credentials {
+                    password: Some("pw123".into()),
+                    certificate_chain: None,
+                    source_ip: ip,
+                    command_channel_security: ChannelEncryptionState::Tls,
+                },
+            )
+            .await
+            .is_ok());
     }
 }

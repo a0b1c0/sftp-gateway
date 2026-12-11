@@ -1,17 +1,30 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::DeliveryTarget;
+use crate::delivery::archive::{maybe_decompress_by_filename, MAX_DECOMPRESSED_BYTES};
 use crate::delivery::net_guard::{
-    is_safe_remote_filename, resolve_and_validate_target, validate_remote_path_segment_list,
-    OutboundPolicy,
+    connect_via_socks5h, is_safe_remote_filename, resolve_and_validate_strict_ssrf,
+    resolve_and_validate_target, select_pinned_addr, validate_remote_path_segment_list,
+    OutboundPolicy, SsrfConnectError,
+};
+use crate::delivery::xshipping_types::{
+    build_seen_set, build_temp_rel_path, guess_content_type, is_ignorable_remote_ack_filename,
+    join_validated_remote, validate_manifest_remote_dir, validate_remote_file_path,
+    OutboundAckRemoteReply, OutboundConnCreds, OutboundPullAckReply, OutboundPushOptions,
+    OutboundPushReply, PulledAckFile, SeenRemoteFile,
 };
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chrono::Utc;
 use opendal::Operator;
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::OpenFlags;
+use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -104,10 +117,12 @@ impl russh::client::Handler for ClientHandler {
 async fn connect_sftp(target: &DeliveryTarget, policy: &OutboundPolicy) -> Result<SftpSession> {
     let validated_addrs = resolve_and_validate_target(&target.host, target.port, policy).await?;
 
-    let mut client_cfg = russh::client::Config::default();
-    client_cfg.inactivity_timeout = Some(Duration::from_secs(60));
-    client_cfg.keepalive_interval = Some(Duration::from_secs(15));
-    client_cfg.keepalive_max = 3;
+    let client_cfg = russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
+        ..Default::default()
+    };
     let config = Arc::new(client_cfg);
 
     let mut connected_session = None;
@@ -169,7 +184,7 @@ async fn connect_sftp(target: &DeliveryTarget, policy: &OutboundPolicy) -> Resul
 
     timeout(OP_TIMEOUT, async {
         let authed = if let Some(ref pem) = target.ssh_private_key {
-            let key = PrivateKey::from_openssh(pem).context("invalid target SSH private key")?;
+            let key = decode_secret_key(pem, None).context("invalid target SSH private key")?;
             let hash_alg = session
                 .best_supported_rsa_hash()
                 .await
@@ -285,11 +300,17 @@ pub async fn push_sftp<R: AsyncRead + Unpin>(
                 .with_context(|| format!("timed out closing remote temp file {tmp_path}"))?
                 .with_context(|| format!("failed closing remote temp file {tmp_path}"))?;
             drop(f);
-            let _ = timeout(OP_TIMEOUT, sftp.remove_file(&final_path)).await;
-            timeout(OP_TIMEOUT, sftp.rename(&tmp_path, &final_path))
+            let posix_ok = timeout(OP_TIMEOUT, sftp.posix_rename(&tmp_path, &final_path))
                 .await
-                .with_context(|| format!("timed out renaming {tmp_path} -> {final_path}"))?
-                .with_context(|| format!("failed to rename {tmp_path} -> {final_path}"))?;
+                .with_context(|| format!("timed out posix-renaming {tmp_path} -> {final_path}"))?
+                .with_context(|| format!("failed posix-renaming {tmp_path} -> {final_path}"))?;
+            if !posix_ok {
+                let _ = timeout(OP_TIMEOUT, sftp.remove_file(&final_path)).await;
+                timeout(OP_TIMEOUT, sftp.rename(&tmp_path, &final_path))
+                    .await
+                    .with_context(|| format!("timed out renaming {tmp_path} -> {final_path}"))?
+                    .with_context(|| format!("failed to rename {tmp_path} -> {final_path}"))?;
+            }
             Ok(())
         }
         .await;
@@ -316,6 +337,7 @@ pub async fn push_sftp<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn pull_sftp_files<F, Fut, G, GFut>(
     target: &DeliveryTarget,
     policy: &OutboundPolicy,
@@ -505,6 +527,581 @@ async fn ensure_remote_dir(sftp: &SftpSession, dir: &str) {
     }
 }
 
+// ---------------- Stateless Xshipping SFTP Operations (F7) ----------------
+
+async fn connect_xshipping_sftp_tcp(
+    creds: &OutboundConnCreds,
+) -> std::result::Result<TcpStream, SsrfConnectError> {
+    if let Some(ref proxy_url) = creds.egress_proxy_url {
+        if !proxy_url.trim().is_empty() {
+            let (stream, _) = connect_via_socks5h(
+                proxy_url,
+                creds.egress_proxy_username.as_deref(),
+                creds.egress_proxy_password.as_deref(),
+                &creds.host,
+                creds.port,
+            )
+            .await?;
+            return Ok(stream);
+        }
+    }
+    let addrs = resolve_and_validate_strict_ssrf(&creds.host, creds.port, "target").await?;
+    let addr = select_pinned_addr(&addrs, "target")?;
+    TcpStream::connect(addr).await.map_err(|e| SsrfConnectError {
+        retryable: true,
+        code: "TCP_CONNECT_FAILED",
+        message: format!("TCP connect failed: {e}"),
+    })
+}
+
+async fn open_xshipping_sftp_session(
+    creds: &OutboundConnCreds,
+) -> std::result::Result<(russh::client::Handle<ClientHandler>, SftpSession), (bool, &'static str, String)>
+{
+    if creds.host_key_sha256.trim().is_empty() {
+        return Err((
+            false,
+            "SSH_HOST_KEY_MISSING",
+            "host_key_sha256 is required for SFTP (zero TOFU)".to_string(),
+        ));
+    }
+
+    let stream = connect_xshipping_sftp_tcp(creds)
+        .await
+        .map_err(|e| (e.retryable, e.code, e.message))?;
+
+    let ssh_cfg = Arc::new(russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(30)),
+        ..russh::client::Config::default()
+    });
+    let handler = ClientHandler {
+        expected_fingerprint: creds.host_key_sha256.clone(),
+        allow_unverified_host_key: false,
+    };
+
+    let mut handle = russh::client::connect_stream(ssh_cfg, stream, handler)
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            let is_host_key = lower.contains("unknown key") || lower.contains("server key");
+            (
+                !is_host_key,
+                if is_host_key {
+                    "SSH_HOST_KEY_MISMATCH"
+                } else {
+                    "SSH_HANDSHAKE_FAILED"
+                },
+                msg,
+            )
+        })?;
+
+    let authed = if let Some(ref pem) = creds.ssh_private_key_pem {
+        let key = decode_secret_key(pem, None)
+            .map_err(|e| (false, "SSH_PRIVATE_KEY_INVALID", e.to_string()))?;
+        let hash_alg = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        let res = handle
+            .authenticate_publickey(
+                &creds.username,
+                PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+            )
+            .await
+            .map_err(|e| (false, "SSH_AUTH_FAILED", e.to_string()))?;
+        res.success()
+    } else if let Some(ref pw) = creds.password {
+        let res = handle
+            .authenticate_password(&creds.username, pw)
+            .await
+            .map_err(|e| (false, "SSH_AUTH_FAILED", e.to_string()))?;
+        res.success()
+    } else {
+        false
+    };
+
+    if !authed {
+        return Err((
+            false,
+            "SSH_AUTH_REJECTED",
+            "SFTP server rejected credentials".to_string(),
+        ));
+    }
+
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| (true, "SFTP_CHANNEL_OPEN_FAILED", e.to_string()))?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|e| (true, "SFTP_SUBSYSTEM_FAILED", e.to_string()))?;
+    let sftp = SftpSession::new(channel.into_stream())
+        .await
+        .map_err(|e| (true, "SFTP_INIT_FAILED", e.to_string()))?;
+
+    Ok((handle, sftp))
+}
+
+pub async fn xshipping_push_sftp(
+    creds: &OutboundConnCreds,
+    opts: &OutboundPushOptions,
+    plain_bytes: &[u8],
+    t0: Instant,
+) -> OutboundPushReply {
+    let (handle, sftp) = match open_xshipping_sftp_session(creds).await {
+        Ok(pair) => pair,
+        Err((retryable, code, msg)) => {
+            return OutboundPushReply::err("before_rename", retryable, None, code, msg, t0);
+        }
+    };
+
+    let final_path = join_validated_remote(&opts.remote_dir, &opts.filename);
+
+    // 1. Pre-upload stat check (never blind delete when allow_posix_overwrite=false)
+    if sftp.metadata(&final_path).await.is_ok() && !opts.allow_posix_overwrite {
+        let _ = sftp.close().await;
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+        return OutboundPushReply::err(
+            "before_rename",
+            false,
+            Some("remote_exists"),
+            "REMOTE_FILE_EXISTS",
+            format!(
+                "remote file '{final_path}' already exists and allow_posix_overwrite=false"
+            ),
+            t0,
+        );
+    }
+
+    let tmp_rel = build_temp_rel_path(
+        &opts.temp_naming_mode,
+        &opts.filename,
+        opts.attempt_no,
+        &opts.attempt_token,
+    );
+    if opts.atomic_rename && opts.temp_naming_mode == "staging_subdir" {
+        let staging_dir = join_validated_remote(&opts.remote_dir, ".staging");
+        if sftp.metadata(&staging_dir).await.is_err() {
+            let _ = sftp.create_dir(&staging_dir).await;
+        }
+    }
+    let tmp_path = if opts.atomic_rename {
+        join_validated_remote(&opts.remote_dir, &tmp_rel)
+    } else {
+        final_path.clone()
+    };
+
+    // 2. Upload bytes to temporary file (or directly to final_path if atomic_rename == false)
+    let mut file = match sftp
+        .open_with_flags(
+            &tmp_path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+        )
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return OutboundPushReply::err(
+                "before_rename",
+                true,
+                None,
+                "SFTP_OPEN_TMP_FAILED",
+                e.to_string(),
+                t0,
+            );
+        }
+    };
+
+    let write_fail_phase = if opts.atomic_rename {
+        "before_rename"
+    } else {
+        "during_or_after_rename"
+    };
+    let write_fail_retryable = opts.atomic_rename;
+    let write_fail_outcome = if opts.atomic_rename {
+        None
+    } else {
+        Some("direct_write_uncertain")
+    };
+
+    if let Err(e) = file.write_all(plain_bytes).await {
+        if opts.atomic_rename {
+            let _ = sftp.remove_file(&tmp_path).await;
+        }
+        return OutboundPushReply::err(
+            write_fail_phase,
+            write_fail_retryable,
+            write_fail_outcome,
+            "SFTP_WRITE_TMP_FAILED",
+            e.to_string(),
+            t0,
+        );
+    }
+    if let Err(e) = file.shutdown().await {
+        if opts.atomic_rename {
+            let _ = sftp.remove_file(&tmp_path).await;
+        }
+        return OutboundPushReply::err(
+            write_fail_phase,
+            write_fail_retryable,
+            write_fail_outcome,
+            "SFTP_FLUSH_TMP_FAILED",
+            e.to_string(),
+            t0,
+        );
+    }
+    drop(file);
+
+    match sftp.metadata(&tmp_path).await {
+        Ok(st) if st.size == Some(plain_bytes.len() as u64) => {}
+        Ok(st) => {
+            if opts.atomic_rename {
+                let _ = sftp.remove_file(&tmp_path).await;
+            }
+            return OutboundPushReply::err(
+                write_fail_phase,
+                write_fail_retryable,
+                write_fail_outcome,
+                "SFTP_SIZE_MISMATCH",
+                format!(
+                    "remote tmp size {:?} != expected {}",
+                    st.size,
+                    plain_bytes.len()
+                ),
+                t0,
+            );
+        }
+        Err(e) => {
+            if opts.atomic_rename {
+                let _ = sftp.remove_file(&tmp_path).await;
+            }
+            return OutboundPushReply::err(
+                write_fail_phase,
+                write_fail_retryable,
+                write_fail_outcome,
+                "SFTP_STAT_TMP_FAILED",
+                e.to_string(),
+                t0,
+            );
+        }
+    }
+
+    // 3. Atomic rename (CRITICAL BOUNDARY: any error from here onward is `during_or_after_rename`!)
+    if opts.atomic_rename {
+        let rename_res = if opts.allow_posix_overwrite {
+            match sftp.posix_rename(&tmp_path, &final_path).await {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    // Server does not advertise posix-rename@openssh.com extension
+                    let _ = sftp.remove_file(&final_path).await;
+                    sftp.rename(&tmp_path, &final_path).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            sftp.rename(&tmp_path, &final_path).await
+        };
+        if let Err(e) = rename_res {
+            return OutboundPushReply::err(
+                "during_or_after_rename",
+                false,
+                Some("rename_uncertain"),
+                "SFTP_RENAME_FAILED",
+                e.to_string(),
+                t0,
+            );
+        }
+    }
+
+    let _ = sftp.close().await;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+
+    OutboundPushReply::ok(plain_bytes.len() as u64, t0)
+}
+
+pub async fn xshipping_pull_ack_sftp(
+    creds: &OutboundConnCreds,
+    remote_dir: &str,
+    seen_files: &[SeenRemoteFile],
+    min_age_secs: u64,
+    max_files: usize,
+    max_file_bytes: usize,
+) -> OutboundPullAckReply {
+    let dir = match validate_manifest_remote_dir(remote_dir) {
+        Ok(d) => d,
+        Err(msg) => return OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg),
+    };
+
+    let (handle, sftp) = match open_xshipping_sftp_session(creds).await {
+        Ok(pair) => pair,
+        Err((_, code, msg)) => return OutboundPullAckReply::err(code, msg),
+    };
+
+    let entries = match sftp.read_dir(&dir).await {
+        Ok(e) => e,
+        Err(e) => {
+            return OutboundPullAckReply::err("SFTP_READ_DIR_FAILED", e.to_string());
+        }
+    };
+
+    let seen_set = build_seen_set(seen_files);
+    let now_ms = Utc::now().timestamp_millis();
+    let min_age_ms = (min_age_secs.max(30) as i64).saturating_mul(1000);
+
+    let mut files = Vec::new();
+    let mut skipped_seen = 0usize;
+    let mut skipped_fresh = 0usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+
+    for entry in entries {
+        if files.len() >= max_files {
+            break;
+        }
+        let name = entry.file_name();
+        if entry.file_type().is_dir()
+            || !is_safe_remote_filename(&name)
+            || is_ignorable_remote_ack_filename(&name)
+        {
+            continue;
+        }
+
+        let remote_path = join_validated_remote(&dir, &name);
+        let meta = entry.metadata();
+        let (size, mtime_secs) = match (meta.size, meta.mtime) {
+            (Some(sz), Some(mt)) => (sz, mt as i64),
+            _ => match sftp.metadata(&remote_path).await {
+                Ok(st) => (
+                    st.size.unwrap_or(0),
+                    st.mtime.map(|m| m as i64).unwrap_or(0),
+                ),
+                Err(_) => continue,
+            },
+        };
+
+        if size == 0 {
+            continue;
+        }
+        let mtime_ms = mtime_secs.saturating_mul(1000);
+        if mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < min_age_ms {
+            skipped_fresh += 1;
+            continue;
+        }
+        if seen_set.contains(&(remote_path.clone(), size, mtime_ms)) {
+            skipped_seen += 1;
+            continue;
+        }
+
+        if size as usize > MAX_DECOMPRESSED_BYTES {
+            files.push(PulledAckFile {
+                remote_path,
+                filename: name,
+                size_bytes: size,
+                mtime_ms,
+                content_type: None,
+                content_base64: None,
+                raw_size_bytes: size,
+                raw_sha256: String::new(),
+                too_large: true,
+            });
+            continue;
+        }
+
+        let mut f = match sftp.open(&remote_path).await {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let mut raw_bytes = Vec::with_capacity((size as usize).min(256 * 1024));
+        let mut exceeded_download_cap = false;
+        loop {
+            match f.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw_bytes.len().saturating_add(n) > MAX_DECOMPRESSED_BYTES {
+                        exceeded_download_cap = true;
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => {
+                    exceeded_download_cap = true;
+                    break;
+                }
+            }
+        }
+        drop(f);
+
+        if exceeded_download_cap {
+            files.push(PulledAckFile {
+                remote_path,
+                filename: name,
+                size_bytes: size,
+                mtime_ms,
+                content_type: None,
+                content_base64: None,
+                raw_size_bytes: size,
+                raw_sha256: String::new(),
+                too_large: true,
+            });
+            continue;
+        }
+
+        match maybe_decompress_by_filename(&name, &raw_bytes, true) {
+            Ok((effective_name, plain)) => {
+                let raw_size_bytes = plain.len() as u64;
+                let raw_sha256 = hex::encode(Sha256::digest(&plain));
+                let content_type = Some(guess_content_type(&effective_name).to_string());
+                if plain.len() > max_file_bytes {
+                    files.push(PulledAckFile {
+                        remote_path,
+                        filename: effective_name,
+                        size_bytes: size,
+                        mtime_ms,
+                        content_type,
+                        content_base64: None,
+                        raw_size_bytes,
+                        raw_sha256,
+                        too_large: true,
+                    });
+                } else {
+                    files.push(PulledAckFile {
+                        remote_path,
+                        filename: effective_name,
+                        size_bytes: size,
+                        mtime_ms,
+                        content_type,
+                        content_base64: Some(B64.encode(&plain)),
+                        raw_size_bytes,
+                        raw_sha256,
+                        too_large: false,
+                    });
+                }
+            }
+            Err(_) => {
+                // Bomb exceeded or invalid archive: mark too_large so caller alerts/skips without crashing batch
+                files.push(PulledAckFile {
+                    remote_path,
+                    filename: name,
+                    size_bytes: size,
+                    mtime_ms,
+                    content_type: None,
+                    content_base64: None,
+                    raw_size_bytes: size,
+                    raw_sha256: String::new(),
+                    too_large: true,
+                });
+            }
+        }
+    }
+
+    let _ = sftp.close().await;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+
+    OutboundPullAckReply {
+        ok: true,
+        files,
+        skipped_seen,
+        skipped_fresh,
+        error_code: None,
+        error_message: None,
+    }
+}
+
+pub async fn xshipping_ack_remote_sftp(
+    creds: &OutboundConnCreds,
+    remote_path: &str,
+    policy: &str,
+    archive_dir: Option<&str>,
+) -> OutboundAckRemoteReply {
+    if policy == "none" {
+        return OutboundAckRemoteReply {
+            ok: true,
+            action: Some("none".to_string()),
+            error_code: None,
+            error_message: None,
+        };
+    }
+
+    let (full_path, filename) = match validate_remote_file_path(remote_path) {
+        Ok(v) => v,
+        Err(msg) => return OutboundAckRemoteReply::err("INVALID_REMOTE_PATH", msg),
+    };
+
+    let (handle, sftp) = match open_xshipping_sftp_session(creds).await {
+        Ok(pair) => pair,
+        Err((_, code, msg)) => return OutboundAckRemoteReply::err(code, msg),
+    };
+
+    let reply = match policy {
+        "delete" => match sftp.remove_file(&full_path).await {
+            Ok(()) => OutboundAckRemoteReply {
+                ok: true,
+                action: Some("deleted".to_string()),
+                error_code: None,
+                error_message: None,
+            },
+            Err(e) => OutboundAckRemoteReply::err("SFTP_DELETE_FAILED", e.to_string()),
+        },
+        "move_archive" => {
+            let Some(raw_arch) = archive_dir.filter(|s| !s.trim().is_empty()) else {
+                let _ = sftp.close().await;
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+                return OutboundAckRemoteReply::err(
+                    "ARCHIVE_DIR_REQUIRED",
+                    "archive_dir is required when policy=move_archive",
+                );
+            };
+            let arch_dir = match validate_manifest_remote_dir(raw_arch) {
+                Ok(d) => d,
+                Err(msg) => {
+                    let _ = sftp.close().await;
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    return OutboundAckRemoteReply::err("INVALID_ARCHIVE_DIR", msg);
+                }
+            };
+            ensure_remote_dir(&sftp, &arch_dir).await;
+            let dest = join_validated_remote(&arch_dir, &filename);
+            let res = match sftp.posix_rename(&full_path, &dest).await {
+                Ok(true) => Ok(()),
+                Ok(false) => sftp.rename(&full_path, &dest).await,
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(()) => OutboundAckRemoteReply {
+                    ok: true,
+                    action: Some("moved_archive".to_string()),
+                    error_code: None,
+                    error_message: None,
+                },
+                Err(e) => OutboundAckRemoteReply::err("SFTP_MOVE_ARCHIVE_FAILED", e.to_string()),
+            }
+        }
+        other => OutboundAckRemoteReply::err(
+            "INVALID_ACK_POLICY",
+            format!("unsupported remote ack policy '{other}'"),
+        ),
+    };
+
+    let _ = sftp.close().await;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    reply
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +1153,21 @@ mod tests {
         assert!(!fingerprint_matches("SHA256:===", actual));
         assert!(!fingerprint_matches("SHA256:AbCd", actual));
         assert!(!fingerprint_matches("中文前缀", actual));
+    }
+
+    #[test]
+    fn test_decode_secret_key_supports_openssh_and_pkcs8_pem() {
+        use russh::keys::{Algorithm, PrivateKey};
+
+        // OpenSSH Ed25519 key
+        let ed_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let openssh_pem = ed_key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        assert!(decode_secret_key(&openssh_pem, None).is_ok());
+
+        // Traditional PKCS#8 PEM key (RFC 8410 Ed25519)
+        let pkcs8_pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n-----END PRIVATE KEY-----\n";
+        assert!(decode_secret_key(pkcs8_pem, None).is_ok());
     }
 }

@@ -41,6 +41,8 @@ ftps_key_path = ""
 # When ftps_cert_path & ftps_key_path are configured, require TLS on both control
 # and data channels by default (env override: FTPS_REQUIRED).
 ftps_required = true
+# Global concurrent FTP/FTPS session cap (env override: FTP_MAX_CONNECTIONS)
+max_connections = 128
 
 [delivery]
 enabled = true
@@ -69,3 +71,25 @@ tls_cert_path = ""
 tls_key_path = ""
 # Periodic fallback sync interval in seconds (default: 3600 = 1 hour)
 fallback_sync_secs = 3600
+
+[xshipping]
+# Disjoint KeyRings for single-instance dual-env hard isolation (F3).
+# Startup asserts StagingKeyRing ∩ ProdKeyRing == ∅.
+# Env overrides: XSHIPPING_STAGING_TOKEN, XSHIPPING_STAGING_TOKEN_NEXT,
+#                XSHIPPING_PROD_TOKEN, XSHIPPING_PROD_TOKEN_NEXT
+# Bidirectional sandbox host allowlist (staging ONLY allows these; prod FORBIDS these).
+# Env override: XSHIPPING_SANDBOX_HOSTS (comma-separated host:port list)
+sandbox_hosts = []
+# Emergency server-side plaintext FTP host:port allowlist (never exposed in UI).
+# Env override: XSHIPPING_PLAINTEXT_FTP_ALLOWLIST
+plaintext_ftp_allowlist = []
+# Independent :8443 concurrency pools per runtime_env
+prod_concurrency = 64
+staging_concurrency = 16
+per_account_concurrency = 2
+# Graceful shutdown drain window on /internal/restart or SIGTERM (seconds)
+graceful_shutdown_secs = 40
+# Optional xqueued inbound notification targets (per runtime_env)
+# Env overrides: XQUEUED_STAGING_URL, XQUEUED_STAGING_TOKEN,
+#                XQUEUED_PROD_URL, XQUEUED_PROD_TOKEN, XQUEUED_INBOUND_QUEUE
+xqueued_inbound_queue = "sftp-inbound"

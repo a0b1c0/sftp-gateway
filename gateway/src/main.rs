@@ -9,13 +9,18 @@ mod storage;
 use crate::auth::AuthService;
 use crate::config::AppConfig;
 use crate::db::XsqldClient;
+use crate::server::reload::DEFAULT_GRACEFUL_DRAIN_SECS;
+use crate::server::xshipping_api::XshippingApiState;
 use crate::storage::build_s3_operator;
-use crate::storage::vfs::VirtualFs;
+use crate::storage::vfs::{VirtualFs, XqueuedInboundNotifier};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Notify};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
+
+const LOCKED_RELOAD_PORT: u16 = 8443;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -113,10 +118,15 @@ async fn main() -> Result<()> {
                     }
                 }
                 if let Some(p) = v.get("reload_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
-                    if p >= 1024 {
-                        cfg.reload.listen_addr = replace_addr_port(&cfg.reload.listen_addr, p);
+                    if p != LOCKED_RELOAD_PORT {
+                        tracing::warn!(
+                            requested = p,
+                            locked = LOCKED_RELOAD_PORT,
+                            "ignoring non-8443 reload_port from XSQLD gateway_settings (port is locked to 8443)"
+                        );
                     }
                 }
+                cfg.reload.listen_addr = replace_addr_port(&cfg.reload.listen_addr, LOCKED_RELOAD_PORT);
                 tracing::info!(
                     sftp = %cfg.sftp.listen_addr,
                     sftp_enabled = cfg.sftp.enabled,
@@ -150,10 +160,21 @@ async fn main() -> Result<()> {
 
     let op = build_s3_operator(&cfg.s3)?;
     let delivery_notify = Arc::new(Notify::new());
-    let shutdown_notify = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let startup_ready = Arc::new(AtomicBool::new(false));
     let auth = AuthService::new(db.clone());
-    let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone());
+
+    // Fail-Closed startup validation of disjoint StagingKeyRing & ProdKeyRing (F3)
+    let xshipping_state = Arc::new(XshippingApiState::from_config(
+        &cfg.xshipping,
+        db.clone(),
+        auth.clone(),
+        op.clone(),
+    )?);
+
+    let xqueued_notifier = XqueuedInboundNotifier::spawn(&cfg.xshipping, op.clone());
+    let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone())
+        .with_xqueued_notifier(xqueued_notifier);
 
     // Preload all users, path rules, and active IP bans into memory on boot with bounded retry.
     // Fail fast to systemd Restart=always rather than serving with an empty user cache for 1 hour.
@@ -189,15 +210,20 @@ async fn main() -> Result<()> {
         let sftp_cfg = cfg.sftp.clone();
         let sftp_auth = auth.clone();
         let sftp_vfs = vfs.clone();
+        let sftp_shutdown = shutdown_rx.clone();
+        let sftp_shutdown_check = shutdown_rx.clone();
         let tx = fatal_tx.clone();
         critical_tasks.spawn(async move {
-            let res = server::sftp::run_sftp_server(sftp_cfg, sftp_auth, sftp_vfs).await;
+            let res =
+                server::sftp::run_sftp_server(sftp_cfg, sftp_auth, sftp_vfs, sftp_shutdown).await;
             let reason = match &res {
                 Err(e) => format!("SFTP server failed: {e:#}"),
                 Ok(()) => "SFTP server exited unexpectedly".to_string(),
             };
-            tracing::error!("{reason}");
-            let _ = tx.send(reason).await;
+            if !*sftp_shutdown_check.borrow() {
+                tracing::error!("{reason}");
+                let _ = tx.send(reason).await;
+            }
             ("sftp", res)
         });
     }
@@ -206,15 +232,19 @@ async fn main() -> Result<()> {
         let ftp_cfg = cfg.ftp.clone();
         let ftp_auth = auth.clone();
         let ftp_vfs = vfs.clone();
+        let ftp_shutdown = shutdown_rx.clone();
+        let ftp_shutdown_check = shutdown_rx.clone();
         let tx = fatal_tx.clone();
         critical_tasks.spawn(async move {
-            let res = server::ftp::run_ftp_server(ftp_cfg, ftp_auth, ftp_vfs).await;
+            let res = server::ftp::run_ftp_server(ftp_cfg, ftp_auth, ftp_vfs, ftp_shutdown).await;
             let reason = match &res {
                 Err(e) => format!("FTP server failed: {e:#}"),
                 Ok(()) => "FTP server exited unexpectedly".to_string(),
             };
-            tracing::error!("{reason}");
-            let _ = tx.send(reason).await;
+            if !*ftp_shutdown_check.borrow() {
+                tracing::error!("{reason}");
+                let _ = tx.send(reason).await;
+            }
             ("ftp", res)
         });
     }
@@ -240,7 +270,15 @@ async fn main() -> Result<()> {
 
     startup_ready.store(true, Ordering::Release);
 
-    // Optional internal HTTPS reload webhook for instant cache invalidation from admin-worker
+    let drain_secs = cfg
+        .xshipping
+        .graceful_shutdown_secs
+        .clamp(5, DEFAULT_GRACEFUL_DRAIN_SECS);
+    let drain_timeout = Duration::from_secs(drain_secs);
+
+    // Optional internal HTTPS server (:8443 locked) hosting /internal/reload, /internal/restart,
+    // and /internal/v1/xshipping/* with 40s graceful drain.
+    let mut reload_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
     if cfg.reload.enabled {
         let cert_path = if !cfg.reload.tls_cert_path.is_empty() {
             cfg.reload.tls_cert_path.clone()
@@ -255,10 +293,13 @@ async fn main() -> Result<()> {
         if let Some(mk) = master_key.as_deref() {
             if !cert_path.is_empty() && !key_path.is_empty() {
                 let token = server::reload::derive_reload_token(mk);
-                let listen_addr = cfg.reload.listen_addr.clone();
+                let listen_addr = replace_addr_port(&cfg.reload.listen_addr, LOCKED_RELOAD_PORT);
                 let r_auth = auth.clone();
-                let r_shutdown = shutdown_notify.clone();
+                let r_shutdown_tx = shutdown_tx.clone();
+                let r_shutdown_rx = shutdown_rx.clone();
+                let r_shutdown_check = shutdown_rx.clone();
                 let r_ready = startup_ready.clone();
+                let r_xs = xshipping_state.clone();
                 let tx = fatal_tx.clone();
                 let runtime_ports = server::reload::RuntimePorts {
                     sftp_enabled: cfg.sftp.enabled,
@@ -267,28 +308,33 @@ async fn main() -> Result<()> {
                     ftp_port: parse_addr_port(&cfg.ftp.listen_addr, 21),
                     pasv_start: cfg.ftp.passive_port_start,
                     pasv_end: cfg.ftp.passive_port_end,
-                    reload_port: parse_addr_port(&cfg.reload.listen_addr, 8443),
+                    reload_port: LOCKED_RELOAD_PORT,
                 };
-                critical_tasks.spawn(async move {
+                reload_handle = Some(tokio::spawn(async move {
                     let res = server::reload::run_reload_server(
                         listen_addr,
                         cert_path,
                         key_path,
                         token,
                         r_auth,
-                        r_shutdown,
+                        r_shutdown_tx,
+                        r_shutdown_rx,
                         runtime_ports,
                         r_ready,
+                        r_xs,
+                        drain_timeout,
                     )
                     .await;
-                    let reason = match &res {
-                        Err(e) => format!("internal reload webhook failed: {e:#}"),
-                        Ok(()) => "internal reload webhook exited unexpectedly".to_string(),
-                    };
-                    tracing::error!("{reason}");
-                    let _ = tx.send(reason).await;
-                    ("reload", res)
-                });
+                    if !*r_shutdown_check.borrow() {
+                        let reason = match &res {
+                            Err(e) => format!("internal :8443 server failed: {e:#}"),
+                            Ok(()) => "internal :8443 server exited unexpectedly".to_string(),
+                        };
+                        tracing::error!("{reason}");
+                        let _ = tx.send(reason).await;
+                    }
+                    res
+                }));
             } else {
                 tracing::warn!("reload webhook enabled but TLS cert/key paths are empty; skipping");
             }
@@ -335,13 +381,20 @@ async fn main() -> Result<()> {
         }));
     }
 
+    let mut main_shutdown_rx = shutdown_rx.clone();
     let exit_res = tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("received ctrl-c, shutting down sftp-gateway");
+        _ = wait_for_os_shutdown_signal() => {
+            tracing::info!("received SIGINT/SIGTERM, starting graceful drain (<= {}s)", drain_timeout.as_secs());
             Ok(())
         }
-        _ = shutdown_notify.notified() => {
-            tracing::info!("received restart signal via webhook, exiting cleanly for systemd restart");
+        _ = async {
+            while !*main_shutdown_rx.borrow() {
+                if main_shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            tracing::info!("received /internal/restart signal, starting graceful drain (<= {}s)", drain_timeout.as_secs());
             Ok(())
         }
         Some(reason) = fatal_rx.recv() => {
@@ -352,12 +405,55 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Graceful shutdown: stop accepting new connections and allow in-flight :8443 requests up to 40s
     startup_ready.store(false, Ordering::Release);
+    let _ = shutdown_tx.send(true);
+
+    if let Some(rh) = reload_handle {
+        let wait_window = drain_timeout + Duration::from_secs(2);
+        match tokio::time::timeout(wait_window, rh).await {
+            Ok(Ok(Ok(()))) => {
+                tracing::info!(":8443 server drained cleanly");
+            }
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(error = %e, ":8443 server returned error during shutdown");
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, ":8443 server task join error during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!(":8443 server did not finish within drain timeout");
+            }
+        }
+    }
+
     critical_tasks.abort_all();
     for h in handles {
         h.abort();
     }
     exit_res
+}
+
+async fn wait_for_os_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 fn format_critical_exit(

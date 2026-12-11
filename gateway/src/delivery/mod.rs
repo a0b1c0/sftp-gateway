@@ -1,6 +1,8 @@
+pub mod archive;
 pub mod ftp_client;
 pub mod net_guard;
 pub mod sftp_client;
+pub mod xshipping_types;
 
 use crate::config::DeliveryConfig;
 use crate::db::models::{AuditEvent, DeliveryJob, Protocol};

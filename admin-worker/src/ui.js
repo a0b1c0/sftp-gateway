@@ -870,8 +870,8 @@ export function renderAppHtml(opts = {}) {
                 <input id="p_ftp" type="number" min="1" max="65535" placeholder="21" />
               </div>
               <div class="field">
-                <label>内部 HTTPS 重载回调端口（1024-65535）</label>
-                <input id="p_reload" type="number" min="1024" max="65535" placeholder="8443" />
+                <label>内部 HTTPS 管理 / Xshipping API 端口（已锁定 8443）</label>
+                <input id="p_reload" type="number" value="8443" readonly disabled style="background:var(--bg);color:var(--muted);cursor:not-allowed" />
               </div>
             </div>
             <div class="form-row">
@@ -1162,6 +1162,7 @@ export function renderAppHtml(opts = {}) {
 
     function renderAll() {
       const userMap = Object.fromEntries(STATE.users.map((x) => [x.id, x.username]));
+      const userObjMap = Object.fromEntries(STATE.users.map((x) => [x.id, x]));
       const targetMap = Object.fromEntries(STATE.targets.map((x) => [x.id, x.name]));
 
       document.getElementById("cnt-users").textContent = STATE.users.length;
@@ -1186,33 +1187,46 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("kpi-jobs").textContent = STATE.jobs.filter((x) => x.status === "pending" || x.status === "failed").length;
 
       document.getElementById("tb-users").innerHTML = STATE.users.length
-        ? STATE.users.map((x) => \`<tr>
-            <td><strong>\${esc(x.username)}</strong></td>
+        ? STATE.users.map((x) => {
+            const isManaged = x.managed_by === "xshipping";
+            const managedTag = isManaged
+              ? \` <span class="badge badge-warn" title="由 Xshipping 自动托管，请前往 Xshipping 管理台维护">Xshipping 托管\${x.managed_env ? ' · ' + esc(x.managed_env) : ''}</span>\`
+              : "";
+            const actionsHtml = isManaged
+              ? \`<button class="btn btn-ghost btn-sm" data-action="copy-conn" data-username="\${esc(x.username)}">连接</button>
+                 <span class="badge badge-gray">只读</span>\`
+              : \`<button class="btn btn-ghost btn-sm" data-action="copy-conn" data-username="\${esc(x.username)}">连接</button>
+                 <button class="btn btn-ghost btn-sm" data-action="edit-user" data-id="\${esc(x.id)}">编辑</button>
+                 <button class="btn btn-ghost btn-sm" data-action="toggle-user" data-id="\${esc(x.id)}" data-next="\${x.enabled ? '0' : '1'}">\${x.enabled ? '停用' : '启用'}</button>
+                 <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/users/\${esc(x.id)}" data-tab="users" data-confirm="删除账号及关联路径规则？">删除</button>\`;
+            return \`<tr>
+            <td><strong>\${esc(x.username)}</strong>\${managedTag}</td>
             <td><span class="badge \${x.enabled ? 'badge-ok' : 'badge-err'}">\${x.enabled ? '启用' : '停用'}</span></td>
             <td>\${x.allowed_protocols.split(',').filter(Boolean).map((p) => \`<span class="badge badge-blue">\${esc(p)}</span>\`).join('')}</td>
             <td>\${x.has_password ? '<span class="badge badge-gray">密码</span>' : ''}\${x.ssh_public_keys ? '<span class="badge badge-gray">SSH公钥</span>' : ''}</td>
             <td>\${x.allowed_ips ? \`<code>\${esc(x.allowed_ips)}</code>\` : '<span style="color:var(--muted)">不限</span>'}</td>
             <td>\${esc(x.note || '-')}</td>
-            <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" data-action="copy-conn" data-username="\${esc(x.username)}">连接</button>
-              <button class="btn btn-ghost btn-sm" data-action="edit-user" data-id="\${esc(x.id)}">编辑</button>
-              <button class="btn btn-ghost btn-sm" data-action="toggle-user" data-id="\${esc(x.id)}" data-next="\${x.enabled ? '0' : '1'}">\${x.enabled ? '停用' : '启用'}</button>
-              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/users/\${esc(x.id)}" data-tab="users" data-confirm="删除账号及关联路径规则？">删除</button>
-            </td>
-          </tr>\`).join("")
+            <td class="nowrap">\${actionsHtml}</td>
+          </tr>\`;
+          }).join("")
         : '<tr><td colspan="7" class="empty">暂无登录账号，点击右上角「+ 新建账号」创建第一个 SFTP/FTP 账号</td></tr>';
 
       document.getElementById("tb-rules").innerHTML = STATE.rules.length
-        ? STATE.rules.map((x) => \`<tr>
-            <td><strong>\${esc(userMap[x.user_id] || x.user_id)}</strong></td>
+        ? STATE.rules.map((x) => {
+            const owner = userObjMap[x.user_id];
+            const isManaged = owner && owner.managed_by === "xshipping";
+            const actionsHtml = isManaged
+              ? '<span class="badge badge-gray">Xshipping 只读</span>'
+              : \`<button class="btn btn-ghost btn-sm" data-action="edit-rule" data-id="\${esc(x.id)}">编辑</button>
+                 <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/path-rules/\${esc(x.id)}" data-tab="rules" data-confirm="确认删除该路径规则？">删除</button>\`;
+            return \`<tr>
+            <td><strong>\${esc(userMap[x.user_id] || x.user_id)}</strong>\${isManaged ? ' <span class="badge badge-warn">托管</span>' : ''}</td>
             <td><code>\${esc(x.virtual_path)}</code></td>
             <td><code>sftp/\${esc(x.s3_prefix.replace(/^\\/+/, ''))}</code></td>
             <td>\${x.permissions.split(',').filter(Boolean).map((p) => \`<span class="badge badge-gray">\${esc(p)}</span>\`).join('')}</td>
-            <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" data-action="edit-rule" data-id="\${esc(x.id)}">编辑</button>
-              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/path-rules/\${esc(x.id)}" data-tab="rules" data-confirm="确认删除该路径规则？">删除</button>
-            </td>
-          </tr>\`).join("")
+            <td class="nowrap">\${actionsHtml}</td>
+          </tr>\`;
+          }).join("")
         : '<tr><td colspan="5" class="empty">暂无路径映射规则，请先创建账号再配置虚拟路径与权限</td></tr>';
 
       document.getElementById("tb-targets").innerHTML = STATE.targets.length
@@ -1420,7 +1434,7 @@ export function renderAppHtml(opts = {}) {
       setVal("p_ftp", p.ftp_port);
       setVal("p_pasv_s", p.pasv_start);
       setVal("p_pasv_e", p.pasv_end);
-      setVal("p_reload", p.reload_port);
+      setVal("p_reload", 8443);
       updatePasvHint();
 
       const badge = document.getElementById("fwLinkBadge");
@@ -1462,7 +1476,7 @@ export function renderAppHtml(opts = {}) {
           ftp_port: Number(document.getElementById("p_ftp").value),
           pasv_start: Number(document.getElementById("p_pasv_s").value),
           pasv_end: Number(document.getElementById("p_pasv_e").value),
-          reload_port: Number(document.getElementById("p_reload").value),
+          reload_port: 8443,
         };
         const res = await api("/api/gateway-ports", {
           method: "PUT",
@@ -1633,6 +1647,10 @@ export function renderAppHtml(opts = {}) {
     function openEditUser(id) {
       const u = STATE.users.find((x) => x.id === id);
       if (!u) return;
+      if (u.managed_by === "xshipping") {
+        toast("该账号由 Xshipping 托管，在此后台为只读", "err");
+        return;
+      }
       EDIT_CONTEXT = { kind: "user", id };
       const protos = u.allowed_protocols.split(",").map((s) => s.trim());
       document.getElementById("modalTitle").textContent = "编辑账号 · " + u.username;
@@ -1662,6 +1680,11 @@ export function renderAppHtml(opts = {}) {
     function openEditRule(id) {
       const r = STATE.rules.find((x) => x.id === id);
       if (!r) return;
+      const owner = STATE.users.find((x) => x.id === r.user_id);
+      if (owner && owner.managed_by === "xshipping") {
+        toast("Xshipping 托管账号的路径规则为只读", "err");
+        return;
+      }
       EDIT_CONTEXT = { kind: "rule", id };
       const perms = r.permissions.split(",").map((s) => s.trim());
       document.getElementById("modalTitle").textContent = "编辑路径规则";
@@ -1761,6 +1784,8 @@ export function renderAppHtml(opts = {}) {
       SELECTED_ROLE_PRESET = "receiver";
       const title = document.getElementById("modalTitle");
       const body = document.getElementById("modalBody");
+      const manualUsers = STATE.users.filter((x) => x.managed_by !== "xshipping");
+      const manualUserOpts = manualUsers.map((x) => \`<option value="\${esc(x.id)}">\${esc(x.username)}</option>\`).join("");
       const userOpts = STATE.users.map((x) => \`<option value="\${esc(x.id)}">\${esc(x.username)}</option>\`).join("");
       const targetOpts = STATE.targets.map((x) => \`<option value="\${esc(x.id)}">\${esc(x.name)} (\${esc(x.protocol)})</option>\`).join("");
 
@@ -1804,10 +1829,10 @@ export function renderAppHtml(opts = {}) {
           </div>
           <div class="field"><label>SSH 公钥（可选，多行）</label><textarea id="f_keys" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea></div>\`;
       } else if (CURRENT_TAB === "rules") {
-        if (!STATE.users.length) return toast("请先创建至少一个登录账号", "err");
+        if (!manualUsers.length) return toast("请先创建至少一个手工登录账号（Xshipping 托管账号路径不可修改）", "err");
         title.textContent = "添加路径映射与权限";
         body.innerHTML = \`
-          <div class="field"><label>所属账号 *</label><select id="f_user">\${userOpts}</select></div>
+          <div class="field"><label>所属账号 *</label><select id="f_user">\${manualUserOpts}</select></div>
           <div class="form-row">
             <div class="field"><label>虚拟路径 *</label><input id="f_vpath" placeholder="/inbox 或 /outbox" /></div>
             <div class="field"><label>S3 子前缀（相对 sftp/）*</label><input id="f_s3" placeholder="partners/a/inbox/" /></div>

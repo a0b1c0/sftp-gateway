@@ -70,6 +70,17 @@ pub struct UserAccount {
     pub ssh_public_keys: Vec<String>,
     pub allowed_ips: Vec<String>,
     pub path_rules: Vec<PathRule>,
+    pub managed_by: String,
+    pub managed_env: Option<String>,
+    pub external_binding_id: Option<String>,
+    #[allow(dead_code)]
+    pub fencing_revision: i64,
+}
+
+impl UserAccount {
+    pub fn is_xshipping_managed(&self) -> bool {
+        self.managed_by == "xshipping"
+    }
 }
 
 #[derive(Debug, Clone)]

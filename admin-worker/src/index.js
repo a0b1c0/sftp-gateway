@@ -19,6 +19,7 @@ import { uuidBlob, xsqldQuery } from "./xsqld.js";
 import { renderAppHtml, renderLoginHtml } from "./ui.js";
 import {
   DEFAULT_PORTS,
+  LOCKED_RELOAD_PORT,
   addMissingManagedRules,
   buildDesiredManagedRules,
   listManagedFirewallRules,
@@ -460,12 +461,33 @@ async function loadGatewayPorts(env) {
       "SELECT value FROM gateway_settings WHERE key = 'ports' LIMIT 1"
     );
     if (rows?.[0]?.value) {
-      return { ...DEFAULT_PORTS, ...JSON.parse(rows[0].value) };
+      return { ...DEFAULT_PORTS, ...JSON.parse(rows[0].value), reload_port: LOCKED_RELOAD_PORT };
     }
   } catch {
     // Fall back to defaults if table/row missing
   }
-  return { ...DEFAULT_PORTS };
+  return { ...DEFAULT_PORTS, reload_port: LOCKED_RELOAD_PORT };
+}
+
+async function isXshippingManagedUser(env, userId) {
+  const { rows } = await xsqldQuery(
+    env,
+    "SELECT managed_by FROM users WHERE id = ? LIMIT 1",
+    [uuidBlob(userId)]
+  );
+  return rows?.[0]?.managed_by === "xshipping";
+}
+
+async function isXshippingManagedPathRule(env, ruleId) {
+  const { rows } = await xsqldQuery(
+    env,
+    `SELECT u.managed_by
+     FROM path_rules pr
+     JOIN users u ON u.id = pr.user_id
+     WHERE pr.id = ? LIMIT 1`,
+    [uuidBlob(ruleId)]
+  );
+  return rows?.[0]?.managed_by === "xshipping";
 }
 
 async function loadAdminAuth(env) {
@@ -902,7 +924,9 @@ export default {
           env,
           `SELECT id, username, enabled, allowed_protocols,
                   CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password,
-                  ssh_public_keys, allowed_ips, note, created_at, updated_at
+                  ssh_public_keys, allowed_ips, note,
+                  managed_by, managed_env, external_binding_id, fencing_revision,
+                  created_at, updated_at
            FROM users ORDER BY created_at DESC`
         );
         return json({ users: rows });
@@ -918,6 +942,12 @@ export default {
             400
           );
         }
+        if (username.startsWith("xs_stg_") || username.startsWith("xs_prd_")) {
+          return json(
+            { error: "xs_stg_ / xs_prd_ 前缀为 Xshipping 托管账号保留，不可手工创建" },
+            400
+          );
+        }
 
         const id = newId();
         const enabled = parseBoolFlag(body.enabled, 1);
@@ -929,8 +959,8 @@ export default {
 
         await xsqldQuery(
           env,
-          `INSERT INTO users (id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO users (id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, managed_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
           [uuidBlob(id), username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, now, now]
         );
         notifyGatewayReload(ctx, env);
@@ -940,6 +970,12 @@ export default {
       const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
       if (userMatch && method === "PUT") {
         const id = userMatch[1];
+        if (await isXshippingManagedUser(env, id)) {
+          return json(
+            { error: "该账号由 Xshipping 托管，在此后台为只读，请前往 Xshipping 管理台修改" },
+            403
+          );
+        }
         const body = await request.json();
         const enabled = parseBoolFlag(body.enabled, 1);
         const allowed_protocols = String(body.allowed_protocols || "sftp,ftps").trim();
@@ -951,13 +987,13 @@ export default {
           const password_hash = await hashPassword(String(body.password));
           await xsqldQuery(
             env,
-            `UPDATE users SET enabled = ?, allowed_protocols = ?, password_hash = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?, updated_at = ? WHERE id = ?`,
+            `UPDATE users SET enabled = ?, allowed_protocols = ?, password_hash = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?, updated_at = ? WHERE id = ? AND managed_by = 'manual'`,
             [enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note, now, uuidBlob(id)]
           );
         } else {
           await xsqldQuery(
             env,
-            `UPDATE users SET enabled = ?, allowed_protocols = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?, updated_at = ? WHERE id = ?`,
+            `UPDATE users SET enabled = ?, allowed_protocols = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?, updated_at = ? WHERE id = ? AND managed_by = 'manual'`,
             [enabled, allowed_protocols, ssh_public_keys, allowed_ips, note, now, uuidBlob(id)]
           );
         }
@@ -967,8 +1003,14 @@ export default {
 
       if (userMatch && method === "DELETE") {
         const id = userMatch[1];
+        if (await isXshippingManagedUser(env, id)) {
+          return json(
+            { error: "该账号由 Xshipping 托管，在此后台为只读，禁止手工删除" },
+            403
+          );
+        }
         await xsqldQuery(env, "DELETE FROM path_rules WHERE user_id = ?", [uuidBlob(id)]);
-        await xsqldQuery(env, "DELETE FROM users WHERE id = ?", [uuidBlob(id)]);
+        await xsqldQuery(env, "DELETE FROM users WHERE id = ? AND managed_by = 'manual'", [uuidBlob(id)]);
         notifyGatewayReload(ctx, env);
         return json({ ok: true });
       }
@@ -992,6 +1034,12 @@ export default {
         if (!user_id || !virtual_path) {
           return json({ error: "user_id and virtual_path are required" }, 400);
         }
+        if (await isXshippingManagedUser(env, user_id)) {
+          return json(
+            { error: "Xshipping 托管账号的路径与权限由系统锁定，禁止手工新增" },
+            403
+          );
+        }
         if (!s3Check.ok) {
           return json({ error: s3Check.error }, 400);
         }
@@ -1009,6 +1057,12 @@ export default {
 
       const ruleMatch = pathname.match(/^\/api\/path-rules\/([^/]+)$/);
       if (ruleMatch && method === "PUT") {
+        if (await isXshippingManagedPathRule(env, ruleMatch[1])) {
+          return json(
+            { error: "Xshipping 托管账号的路径规则为只读，禁止手工修改" },
+            403
+          );
+        }
         const body = await request.json();
         const virtual_path = String(body.virtual_path || "").trim();
         const s3Check = validateS3Prefix(body.s3_prefix);
@@ -1026,6 +1080,12 @@ export default {
       }
 
       if (ruleMatch && method === "DELETE") {
+        if (await isXshippingManagedPathRule(env, ruleMatch[1])) {
+          return json(
+            { error: "Xshipping 托管账号的路径规则为只读，禁止手工删除" },
+            403
+          );
+        }
         await xsqldQuery(env, "DELETE FROM path_rules WHERE id = ?", [uuidBlob(ruleMatch[1])]);
         notifyGatewayReload(ctx, env);
         return json({ ok: true });
