@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 const MAX_SFTP_CONNS: usize = 256;
 const MAX_SFTP_CONNS_PER_IP: usize = 32;
@@ -118,6 +118,8 @@ pub async fn run_sftp_server(
         .await
         .with_context(|| format!("failed to bind SFTP listener on {}", cfg.listen_addr))?;
     let limiter = ConnectionLimiter::new(MAX_SFTP_CONNS, MAX_SFTP_CONNS_PER_IP);
+    let active_sessions = Arc::new(AtomicUsize::new(0));
+    let drained_notify = Arc::new(Notify::new());
 
     tracing::info!(
         addr = %cfg.listen_addr,
@@ -132,7 +134,7 @@ pub async fn run_sftp_server(
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     tracing::info!("SFTP server stopping listener for graceful shutdown");
-                    return Ok(());
+                    break;
                 }
                 continue;
             }
@@ -162,8 +164,26 @@ pub async fn run_sftp_server(
 
         let russh_cfg = russh_cfg.clone();
         let handler = SshSessionHandler::new(auth.clone(), vfs.clone(), Some(peer_addr));
+        active_sessions.fetch_add(1, Ordering::AcqRel);
+        let active_c = active_sessions.clone();
+        let drained_c = drained_notify.clone();
 
         tokio::spawn(async move {
+            struct SessionDrainGuard {
+                active: Arc<AtomicUsize>,
+                drained: Arc<Notify>,
+            }
+            impl Drop for SessionDrainGuard {
+                fn drop(&mut self) {
+                    if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.drained.notify_waiters();
+                    }
+                }
+            }
+            let _session_guard = SessionDrainGuard {
+                active: active_c,
+                drained: drained_c,
+            };
             let _guard = conn_guard;
             if russh_cfg.nodelay {
                 let _ = stream.set_nodelay(true);
@@ -180,6 +200,26 @@ pub async fn run_sftp_server(
             }
         });
     }
+
+    drop(listener);
+    let remaining = active_sessions.load(Ordering::Acquire);
+    if remaining > 0 {
+        tracing::info!(
+            active_sessions = remaining,
+            "waiting for in-flight SFTP sessions to drain before exit"
+        );
+        loop {
+            let notified = drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if active_sessions.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+        tracing::info!("in-flight SFTP sessions drained cleanly");
+    }
+    Ok(())
 }
 
 fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {

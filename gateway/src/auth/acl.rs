@@ -41,6 +41,14 @@ pub fn normalize_s3_prefix(raw: &str) -> String {
     }
 }
 
+/// Returns `true` when `raw` (prefix or object key) falls inside the reserved
+/// `xshipping/` namespace (`xshipping`, `xshipping/`, `xshipping/...`, case-insensitive).
+pub fn is_reserved_xshipping_s3_prefix(raw: &str) -> bool {
+    let norm = normalize_s3_prefix(raw);
+    let lower = norm.to_ascii_lowercase();
+    lower == "xshipping/" || lower.starts_with("xshipping/")
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedPath {
     pub virtual_path: String,
@@ -113,11 +121,21 @@ pub fn resolve_path(
     }
 
     let prefix = normalize_s3_prefix(&rule.s3_prefix);
+    if !user.is_xshipping_managed() && is_reserved_xshipping_s3_prefix(&prefix) {
+        return Err(AclError::PermissionDenied(
+            "s3_prefix is in reserved xshipping/ namespace".to_string(),
+        ));
+    }
     let s3_key = if rel.is_empty() {
         prefix
     } else {
         format!("{prefix}{rel}")
     };
+    if !user.is_xshipping_managed() && is_reserved_xshipping_s3_prefix(&s3_key) {
+        return Err(AclError::PermissionDenied(
+            "s3_key is in reserved xshipping/ namespace".to_string(),
+        ));
+    }
 
     Ok(ResolvedPath {
         virtual_path: norm,
@@ -350,5 +368,65 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn test_non_managed_user_blocked_from_xshipping_reserved_prefix() {
+        for reserved in [
+            "xshipping",
+            "xshipping/",
+            "/xshipping/",
+            "xshipping/prod/live/bind_1/inbox",
+            "xshipping/staging/test/bind_1/archive/",
+            "XShipping/prod/live/bind_1/inbox",
+        ] {
+            let mut manual_user = sample_user();
+            manual_user.path_rules = vec![PathRule {
+                virtual_path: "/".into(),
+                s3_prefix: reserved.into(),
+                permissions: [
+                    Permission::List,
+                    Permission::Read,
+                    Permission::Write,
+                    Permission::Delete,
+                ]
+                .into_iter()
+                .collect(),
+            }];
+            let err = resolve_path(&manual_user, "/ack.xml", Permission::Read)
+                .expect_err(&format!("manual user must be blocked from {:?}", reserved));
+            assert!(
+                matches!(err, AclError::PermissionDenied(_)),
+                "expected PermissionDenied for {:?}, got {:?}",
+                reserved,
+                err
+            );
+        }
+
+        // Non-reserved prefixes containing "xshipping" as part of a different segment stay allowed
+        for allowed in ["xshipping2/inbox", "partners/xshipping/inbox"] {
+            let mut manual_user = sample_user();
+            manual_user.path_rules = vec![PathRule {
+                virtual_path: "/inbox".into(),
+                s3_prefix: allowed.into(),
+                permissions: [Permission::Read].into_iter().collect(),
+            }];
+            assert!(resolve_path(&manual_user, "/inbox/a.xml", Permission::Read).is_ok());
+        }
+
+        // Managed xshipping user IS allowed under xshipping/
+        let mut managed_user = sample_user();
+        managed_user.managed_by = "xshipping".into();
+        managed_user.managed_env = Some("staging".into());
+        managed_user.external_binding_id = Some("bind_1".into());
+        managed_user.path_rules = vec![PathRule {
+            virtual_path: "/".into(),
+            s3_prefix: "xshipping/staging/test/bind_1/inbox/".into(),
+            permissions: [Permission::List, Permission::Write, Permission::Rename]
+                .into_iter()
+                .collect(),
+        }];
+        let resolved = resolve_path(&managed_user, "/ack.xml", Permission::Write).unwrap();
+        assert_eq!(resolved.s3_key, "xshipping/staging/test/bind_1/inbox/ack.xml");
     }
 }

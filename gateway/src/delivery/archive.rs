@@ -2,6 +2,7 @@ use flate2::read::GzDecoder;
 use std::io::{Cursor, Read};
 
 pub const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024; // 16 MiB bomb ceiling
+pub const MAX_ZIP_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecompressError {
@@ -47,17 +48,39 @@ pub fn decompress_zip_first_file_bounded(
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| DecompressError::InvalidArchive(e.to_string()))?;
 
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(DecompressError::InvalidArchive(format!(
+            "zip archive contains too many entries ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
+
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| DecompressError::InvalidArchive(e.to_string()))?;
+        let name = entry.name().to_string();
+        if name.contains('\\')
+            || name.chars().any(|c| c.is_control())
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(DecompressError::InvalidArchive(
+                "zip entry name contains forbidden path traversal, backslash, or control characters"
+                    .to_string(),
+            ));
+        }
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
         let base = name.rsplit('/').next().unwrap_or(&name);
         if base.is_empty() || base.starts_with('.') || name.starts_with("__MACOSX/") {
             continue;
+        }
+        if base == "." || base == ".." || base.contains('\\') || base.chars().any(|c| c.is_control())
+        {
+            return Err(DecompressError::InvalidArchive(
+                "zip entry basename is unsafe".to_string(),
+            ));
         }
         if entry.size() > cap as u64 {
             return Err(DecompressError::BombExceeded);
@@ -105,6 +128,35 @@ pub fn maybe_decompress_by_filename(
     } else {
         Ok((filename.to_string(), raw.to_vec()))
     }
+}
+
+/// Async wrapper that offloads CPU-bound gzip/zip decompression to Tokio's blocking pool
+/// so slow or malicious archives never starve async worker threads.
+pub async fn maybe_decompress_by_filename_async(
+    filename: String,
+    raw: Vec<u8>,
+    decompress: bool,
+) -> std::result::Result<(String, Vec<u8>), DecompressError> {
+    if !decompress {
+        return Ok((filename, raw));
+    }
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".gz") && !lower.ends_with(".zip") {
+        return Ok((filename, raw));
+    }
+    tokio::task::spawn_blocking(move || maybe_decompress_by_filename(&filename, &raw, true))
+        .await
+        .map_err(|e| DecompressError::InvalidArchive(format!("decompression task failed: {e}")))?
+}
+
+/// Async wrapper that offloads gzip decompression to Tokio's blocking pool.
+pub async fn decompress_gzip_bounded_async(
+    raw: Vec<u8>,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, DecompressError> {
+    tokio::task::spawn_blocking(move || decompress_gzip_bounded(&raw, max_bytes))
+        .await
+        .map_err(|e| DecompressError::InvalidArchive(format!("gzip task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -157,5 +209,63 @@ mod tests {
             decompress_zip_first_file_bounded(buf.get_ref(), 4),
             Err(DecompressError::BombExceeded)
         );
+    }
+
+    #[tokio::test]
+    async fn test_zip_rejects_excessive_entries_and_unsafe_names_and_async_wrapper() {
+        // 1. > MAX_ZIP_ENTRIES rejected fail-closed
+        let mut many_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut many_buf);
+            for i in 0..=MAX_ZIP_ENTRIES {
+                zw.start_file(format!("f_{i}.txt"), SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"x").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        assert!(matches!(
+            decompress_zip_first_file_bounded(many_buf.get_ref(), MAX_DECOMPRESSED_BYTES),
+            Err(DecompressError::InvalidArchive(_))
+        ));
+
+        // 2. Unsafe entry names (.., backslash, control chars) rejected fail-closed
+        for bad_name in ["../evil.xml", "sub\\evil.xml", "bad\x01.xml"] {
+            let mut bad_buf = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut bad_buf);
+                zw.start_file(bad_name, SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"bad").unwrap();
+                zw.finish().unwrap();
+            }
+            assert!(
+                matches!(
+                    decompress_zip_first_file_bounded(bad_buf.get_ref(), MAX_DECOMPRESSED_BYTES),
+                    Err(DecompressError::InvalidArchive(_))
+                ),
+                "expected zip entry {:?} to be rejected",
+                bad_name
+            );
+        }
+
+        // 3. Async spawn_blocking wrapper works cleanly
+        let mut ok_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut ok_buf);
+            zw.start_file("sub/ack_002.xml", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"<ack>ASYNC</ack>").unwrap();
+            zw.finish().unwrap();
+        }
+        let (name, plain) = maybe_decompress_by_filename_async(
+            "bundle.zip".into(),
+            ok_buf.into_inner(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(name, "ack_002.xml");
+        assert_eq!(plain, b"<ack>ASYNC</ack>");
     }
 }

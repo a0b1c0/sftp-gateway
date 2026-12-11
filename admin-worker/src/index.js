@@ -43,6 +43,12 @@ const ADMIN_BAN_LADDER_MS = [
 const USERNAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
+export function isReservedXshippingS3Path(raw) {
+  const trimmed = String(raw ?? "").trim().replace(/^\/+|\/+$/g, "");
+  const firstSeg = trimmed.split("/")[0]?.toLowerCase() ?? "";
+  return firstSeg === "xshipping";
+}
+
 export function validateS3Prefix(raw) {
   const s = String(raw ?? "");
   if (CONTROL_CHAR_RE.test(s) || s.includes("\\")) {
@@ -57,6 +63,9 @@ export function validateS3Prefix(raw) {
     if (!seg || seg === "." || seg === "..") {
       return { ok: false, error: "s3_prefix 不能包含空段、'.' 或 '..' 路径遍历片段" };
     }
+  }
+  if (isReservedXshippingS3Path(trimmed)) {
+    return { ok: false, error: "s3_prefix 不能使用系统保留的 xshipping/ 命名空间" };
   }
   return { ok: true, value: s.trim() };
 }
@@ -1009,7 +1018,11 @@ export default {
             403
           );
         }
-        await xsqldQuery(env, "DELETE FROM path_rules WHERE user_id = ?", [uuidBlob(id)]);
+        await xsqldQuery(
+          env,
+          "DELETE FROM path_rules WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND managed_by = 'manual')",
+          [uuidBlob(id), uuidBlob(id)]
+        );
         await xsqldQuery(env, "DELETE FROM users WHERE id = ? AND managed_by = 'manual'", [uuidBlob(id)]);
         notifyGatewayReload(ctx, env);
         return json({ ok: true });
@@ -1457,6 +1470,9 @@ export default {
         const srcCheck = validateRelativePath(rawSourceKey, { allowEmpty: false });
         if (!srcCheck.ok) {
           return json({ error: `source_s3_key 无效：${srcCheck.error}` }, 400);
+        }
+        if (isReservedXshippingS3Path(srcCheck.value)) {
+          return json({ error: "source_s3_key 不能使用系统保留的 xshipping/ 命名空间" }, 400);
         }
         const source_s3_key = srcCheck.value;
         const derivedFilename = source_s3_key.split("/").pop() || "";

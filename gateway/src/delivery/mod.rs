@@ -317,6 +317,32 @@ async fn process_job(
     }
 }
 
+pub(crate) fn validate_manual_delivery_source_key(raw: &str) -> Result<()> {
+    if raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
+        return Err(anyhow!(
+            "invalid source_s3_key '{}': contains backslash or control characters",
+            raw
+        ));
+    }
+    if raw.trim().split('/').any(|seg| seg == "..") {
+        return Err(anyhow!(
+            "invalid source_s3_key '{}': path traversal is forbidden",
+            raw
+        ));
+    }
+    let norm = crate::auth::acl::normalize_s3_prefix(raw);
+    if norm.is_empty() {
+        return Err(anyhow!("invalid source_s3_key: empty"));
+    }
+    if crate::auth::acl::is_reserved_xshipping_s3_prefix(&norm) {
+        return Err(anyhow!(
+            "source_s3_key '{}' falls in reserved xshipping/ namespace and is forbidden for manual delivery",
+            raw
+        ));
+    }
+    Ok(())
+}
+
 async fn execute_job(
     db: &XsqldClient,
     op: &Operator,
@@ -324,6 +350,8 @@ async fn execute_job(
     job: &DeliveryJob,
 ) -> Result<(String, u64)> {
     use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+    validate_manual_delivery_source_key(&job.source_s3_key)?;
 
     let target = db
         .get_delivery_target(&job.target_id)
@@ -367,4 +395,31 @@ async fn execute_job(
     }
 
     Ok((target.name, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_manual_delivery_rejects_reserved_xshipping_s3_key() {
+        for bad in [
+            "xshipping",
+            "xshipping/",
+            "/xshipping/prod/live/bind_1/inbox/ack.xml",
+            "XShipping/staging/test/bind_1/archive/a.xml",
+            "partners/../xshipping/a.xml",
+            "partners\\a.xml",
+            "",
+            "/",
+        ] {
+            assert!(
+                validate_manual_delivery_source_key(bad).is_err(),
+                "expected source_s3_key {:?} to be rejected",
+                bad
+            );
+        }
+        assert!(validate_manual_delivery_source_key("partners/a/order.csv").is_ok());
+        assert!(validate_manual_delivery_source_key("xshipping_other/order.csv").is_ok());
+    }
 }

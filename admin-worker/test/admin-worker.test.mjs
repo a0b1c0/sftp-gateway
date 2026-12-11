@@ -8,7 +8,7 @@ import {
   pruneObsoleteManagedRules,
   validatePortConfig,
 } from "../src/upcloud.js";
-import worker from "../src/index.js";
+import worker, { validateS3Prefix, isReservedXshippingS3Path } from "../src/index.js";
 import { renderAppHtml } from "../src/ui.js";
 
 test("validatePortConfig locks reload_port to 8443 and rejects changes", () => {
@@ -238,6 +238,136 @@ test("admin-worker enforces read-only xshipping users, reserved prefixes, and lo
       {}
     );
     assert.equal(resRuleDel.status, 403);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("admin-worker blocks xshipping/ reserved prefix across path-rules, pulls, jobs and guards manual user delete SQL", async () => {
+  // Unit checks for validateS3Prefix & isReservedXshippingS3Path
+  for (const bad of ["xshipping", "xshipping/", "/xshipping/prod/live/bind/inbox", "XShipping/test"]) {
+    assert.equal(isReservedXshippingS3Path(bad), true, `expected reserved: ${bad}`);
+    assert.equal(validateS3Prefix(bad).ok, false, `expected validateS3Prefix reject: ${bad}`);
+  }
+  assert.equal(isReservedXshippingS3Path("partners/a/inbox"), false);
+  assert.equal(isReservedXshippingS3Path("xshipping2/inbox"), false);
+  assert.equal(validateS3Prefix("partners/a/inbox").ok, true);
+
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const executedSqls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    executedSqls.push(sql);
+    if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'") || sql.includes("FROM ip_bans")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("SELECT managed_by FROM users")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "managed_by" }],
+                  rows: [[{ type: "text", value: "manual" }]],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.startsWith("DELETE FROM path_rules") || sql.startsWith("DELETE FROM users")) {
+      return new Response(
+        JSON.stringify({
+          results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }],
+        }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+
+  try {
+    const headers = {
+      authorization: `Bearer ${env.ADMIN_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const uid = "01950000-0000-7000-8000-000000000099";
+
+    // 1. POST /api/path-rules rejects xshipping/ prefix for manual users
+    const resPathRule = await worker.fetch(
+      new Request("https://admin.example.com/api/path-rules", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ user_id: uid, virtual_path: "/inbox", s3_prefix: "xshipping/prod/live/" }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(resPathRule.status, 400);
+
+    // 2. POST /api/pulls and PUT /api/pulls/:id reject xshipping/ prefix
+    const resPullPost = await worker.fetch(
+      new Request("https://admin.example.com/api/pulls", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "p1", target_id: uid, s3_prefix: "xshipping/staging/test/" }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(resPullPost.status, 400);
+
+    const resPullPut = await worker.fetch(
+      new Request(`https://admin.example.com/api/pulls/${uid}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ name: "p1", target_id: uid, s3_prefix: "/XShipping/prod" }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(resPullPut.status, 400);
+
+    // 3. POST /api/jobs rejects source_s3_key under xshipping/
+    const resJobPost = await worker.fetch(
+      new Request("https://admin.example.com/api/jobs", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ target_id: uid, source_s3_key: "xshipping/prod/live/bind/inbox/ack.xml" }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(resJobPost.status, 400);
+
+    // 4. DELETE /api/users/:id guards DELETE FROM path_rules with managed_by = 'manual'
+    const resUserDel = await worker.fetch(
+      new Request(`https://admin.example.com/api/users/${uid}`, {
+        method: "DELETE",
+        headers,
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resUserDel.status, 200);
+    const delRuleSql = executedSqls.find((s) => s.startsWith("DELETE FROM path_rules"));
+    assert.ok(
+      delRuleSql && delRuleSql.includes("EXISTS (SELECT 1 FROM users WHERE id = ? AND managed_by = 'manual')"),
+      `DELETE FROM path_rules must guard managed_by='manual', got: ${delRuleSql}`
+    );
   } finally {
     globalThis.fetch = origFetch;
   }

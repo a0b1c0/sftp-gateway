@@ -174,6 +174,7 @@ pub struct ManagedUserUpsertInput {
     pub fencing_revision: i64,
     pub enabled: bool,
     pub password_hash: Option<String>,
+    pub clear_password: bool,
     pub ssh_public_keys: String,
     pub allowed_ips: String,
     pub note: String,
@@ -472,26 +473,17 @@ impl XsqldClient {
                 }
             }
 
-            let effective_pw_hash = input
-                .password_hash
-                .clone()
-                .or_else(|| col_opt_str(existing, "password_hash").filter(|s| !s.is_empty()));
-            let pw_arg = match effective_pw_hash {
-                Some(h) => HranaArg::text(h),
-                None => HranaArg::Null,
-            };
-
-            let (_, affected) = self
-                .query(
+            let (update_sql, update_args) = if input.clear_password {
+                (
                     "UPDATE users
                      SET username = ?, enabled = ?, allowed_protocols = 'sftp,ftps',
-                         password_hash = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?,
+                         password_hash = NULL, ssh_public_keys = ?, allowed_ips = ?, note = ?,
                          fencing_revision = ?, updated_at = ?
-                     WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision <= ?",
+                     WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision <= ?"
+                        .to_string(),
                     vec![
                         HranaArg::text(&input.username),
                         HranaArg::int(if input.enabled { 1 } else { 0 }),
-                        pw_arg,
                         HranaArg::text(&input.ssh_public_keys),
                         HranaArg::text(&input.allowed_ips),
                         HranaArg::text(&input.note),
@@ -500,19 +492,105 @@ impl XsqldClient {
                         HranaArg::uuid_blob(&user_id)?,
                         HranaArg::int(input.fencing_revision),
                     ],
+                )
+            } else if let Some(ref pw_hash) = input.password_hash {
+                (
+                    "UPDATE users
+                     SET username = ?, enabled = ?, allowed_protocols = 'sftp,ftps',
+                         password_hash = ?, ssh_public_keys = ?, allowed_ips = ?, note = ?,
+                         fencing_revision = ?, updated_at = ?
+                     WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision <= ?"
+                        .to_string(),
+                    vec![
+                        HranaArg::text(&input.username),
+                        HranaArg::int(if input.enabled { 1 } else { 0 }),
+                        HranaArg::text(pw_hash),
+                        HranaArg::text(&input.ssh_public_keys),
+                        HranaArg::text(&input.allowed_ips),
+                        HranaArg::text(&input.note),
+                        HranaArg::int(input.fencing_revision),
+                        HranaArg::int(now),
+                        HranaArg::uuid_blob(&user_id)?,
+                        HranaArg::int(input.fencing_revision),
+                    ],
+                )
+            } else {
+                (
+                    "UPDATE users
+                     SET username = ?, enabled = ?, allowed_protocols = 'sftp,ftps',
+                         ssh_public_keys = ?, allowed_ips = ?, note = ?,
+                         fencing_revision = ?, updated_at = ?
+                     WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision <= ?"
+                        .to_string(),
+                    vec![
+                        HranaArg::text(&input.username),
+                        HranaArg::int(if input.enabled { 1 } else { 0 }),
+                        HranaArg::text(&input.ssh_public_keys),
+                        HranaArg::text(&input.allowed_ips),
+                        HranaArg::text(&input.note),
+                        HranaArg::int(input.fencing_revision),
+                        HranaArg::int(now),
+                        HranaArg::uuid_blob(&user_id)?,
+                        HranaArg::int(input.fencing_revision),
+                    ],
+                )
+            };
+
+            let rule_id = Uuid::now_v7().to_string();
+            let uid_blob = HranaArg::uuid_blob(&user_id)?;
+            let tx_res = self
+                .pipeline_exec(
+                    vec![
+                        ("BEGIN IMMEDIATE".to_string(), vec![]),
+                        (update_sql, update_args),
+                        (
+                            "DELETE FROM path_rules
+                             WHERE user_id = ?
+                               AND EXISTS (SELECT 1 FROM users WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision = ?)"
+                                .to_string(),
+                            vec![
+                                uid_blob.clone(),
+                                uid_blob.clone(),
+                                HranaArg::int(input.fencing_revision),
+                            ],
+                        ),
+                        (
+                            "INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
+                             SELECT ?, ?, '/', ?, 'list,write,rename', ?, ?
+                             WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND managed_by = 'xshipping' AND fencing_revision = ?)"
+                                .to_string(),
+                            vec![
+                                HranaArg::uuid_blob(&rule_id)?,
+                                uid_blob.clone(),
+                                HranaArg::text(&s3_prefix),
+                                HranaArg::int(now),
+                                HranaArg::int(now),
+                                uid_blob.clone(),
+                                HranaArg::int(input.fencing_revision),
+                            ],
+                        ),
+                        (
+                            "SELECT fencing_revision FROM users WHERE id = ? LIMIT 1".to_string(),
+                            vec![uid_blob],
+                        ),
+                        ("COMMIT".to_string(), vec![]),
+                    ],
                     true,
                 )
-                .await?;
+                .await;
 
-            if affected == 0 {
-                let (recheck, _) = self
-                    .query(
-                        "SELECT fencing_revision FROM users WHERE id = ? LIMIT 1",
-                        vec![HranaArg::uuid_blob(&user_id)?],
-                        true,
-                    )
-                    .await?;
-                let rev = recheck
+            let results = match tx_res {
+                Ok(r) => r,
+                Err(e) if e.to_string().contains("UNIQUE constraint failed: users.username") => {
+                    return Ok(UpsertManagedUserOutcome::UsernameConflict);
+                }
+                Err(e) => return Err(e),
+            };
+
+            let update_affected = results[1].1;
+            if update_affected == 0 {
+                let rev = results[4]
+                    .0
                     .first()
                     .map(|r| col_i64(r, "fencing_revision"))
                     .unwrap_or(current_rev);
@@ -521,31 +599,11 @@ impl XsqldClient {
                 });
             }
 
-            let rule_id = Uuid::now_v7().to_string();
-            self.pipeline_exec(
-                vec![
-                    ("BEGIN IMMEDIATE".to_string(), vec![]),
-                    (
-                        "DELETE FROM path_rules WHERE user_id = ?".to_string(),
-                        vec![HranaArg::uuid_blob(&user_id)?],
-                    ),
-                    (
-                        "INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
-                         VALUES (?, ?, '/', ?, 'list,write,rename', ?, ?)"
-                            .to_string(),
-                        vec![
-                            HranaArg::uuid_blob(&rule_id)?,
-                            HranaArg::uuid_blob(&user_id)?,
-                            HranaArg::text(&s3_prefix),
-                            HranaArg::int(now),
-                            HranaArg::int(now),
-                        ],
-                    ),
-                    ("COMMIT".to_string(), vec![]),
-                ],
-                true,
-            )
-            .await?;
+            if results[3].1 == 0 {
+                return Err(anyhow!(
+                    "atomic managed user upsert updated users row but inserted 0 path_rules"
+                ));
+            }
 
             Ok(UpsertManagedUserOutcome::Upserted {
                 user_id,
@@ -559,52 +617,65 @@ impl XsqldClient {
 
             let user_id = Uuid::now_v7().to_string();
             let rule_id = Uuid::now_v7().to_string();
-            let pw_arg = match &input.password_hash {
-                Some(h) => HranaArg::text(h.clone()),
-                None => HranaArg::Null,
+            let pw_arg = if input.clear_password {
+                HranaArg::Null
+            } else {
+                match &input.password_hash {
+                    Some(h) => HranaArg::text(h.clone()),
+                    None => HranaArg::Null,
+                }
             };
 
-            self.pipeline_exec(
-                vec![
-                    ("BEGIN IMMEDIATE".to_string(), vec![]),
-                    (
-                        "INSERT INTO users
-                         (id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note,
-                          managed_by, managed_env, external_binding_id, fencing_revision, created_at, updated_at)
-                         VALUES (?, ?, ?, 'sftp,ftps', ?, ?, ?, ?, 'xshipping', ?, ?, ?, ?, ?)"
-                            .to_string(),
-                        vec![
-                            HranaArg::uuid_blob(&user_id)?,
-                            HranaArg::text(&input.username),
-                            HranaArg::int(if input.enabled { 1 } else { 0 }),
-                            pw_arg,
-                            HranaArg::text(&input.ssh_public_keys),
-                            HranaArg::text(&input.allowed_ips),
-                            HranaArg::text(&input.note),
-                            HranaArg::text(&input.managed_env),
-                            HranaArg::text(&input.external_binding_id),
-                            HranaArg::int(input.fencing_revision),
-                            HranaArg::int(now),
-                            HranaArg::int(now),
-                        ],
-                    ),
-                    (
-                        "INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
-                         VALUES (?, ?, '/', ?, 'list,write,rename', ?, ?)"
-                            .to_string(),
-                        vec![
-                            HranaArg::uuid_blob(&rule_id)?,
-                            HranaArg::uuid_blob(&user_id)?,
-                            HranaArg::text(&s3_prefix),
-                            HranaArg::int(now),
-                            HranaArg::int(now),
-                        ],
-                    ),
-                    ("COMMIT".to_string(), vec![]),
-                ],
-                true,
-            )
-            .await?;
+            let tx_res = self
+                .pipeline_exec(
+                    vec![
+                        ("BEGIN IMMEDIATE".to_string(), vec![]),
+                        (
+                            "INSERT INTO users
+                             (id, username, enabled, allowed_protocols, password_hash, ssh_public_keys, allowed_ips, note,
+                              managed_by, managed_env, external_binding_id, fencing_revision, created_at, updated_at)
+                             VALUES (?, ?, ?, 'sftp,ftps', ?, ?, ?, ?, 'xshipping', ?, ?, ?, ?, ?)"
+                                .to_string(),
+                            vec![
+                                HranaArg::uuid_blob(&user_id)?,
+                                HranaArg::text(&input.username),
+                                HranaArg::int(if input.enabled { 1 } else { 0 }),
+                                pw_arg,
+                                HranaArg::text(&input.ssh_public_keys),
+                                HranaArg::text(&input.allowed_ips),
+                                HranaArg::text(&input.note),
+                                HranaArg::text(&input.managed_env),
+                                HranaArg::text(&input.external_binding_id),
+                                HranaArg::int(input.fencing_revision),
+                                HranaArg::int(now),
+                                HranaArg::int(now),
+                            ],
+                        ),
+                        (
+                            "INSERT INTO path_rules (id, user_id, virtual_path, s3_prefix, permissions, created_at, updated_at)
+                             VALUES (?, ?, '/', ?, 'list,write,rename', ?, ?)"
+                                .to_string(),
+                            vec![
+                                HranaArg::uuid_blob(&rule_id)?,
+                                HranaArg::uuid_blob(&user_id)?,
+                                HranaArg::text(&s3_prefix),
+                                HranaArg::int(now),
+                                HranaArg::int(now),
+                            ],
+                        ),
+                        ("COMMIT".to_string(), vec![]),
+                    ],
+                    true,
+                )
+                .await;
+
+            match tx_res {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("UNIQUE constraint failed: users.username") => {
+                    return Ok(UpsertManagedUserOutcome::UsernameConflict);
+                }
+                Err(e) => return Err(e),
+            }
 
             Ok(UpsertManagedUserOutcome::Upserted {
                 user_id,
@@ -1496,6 +1567,7 @@ mod tests {
                 fencing_revision: 4, // older than current 5
                 enabled: true,
                 password_hash: None,
+                clear_password: false,
                 ssh_public_keys: String::new(),
                 allowed_ips: String::new(),
                 note: "test".into(),
@@ -1506,6 +1578,180 @@ mod tests {
             out,
             UpsertManagedUserOutcome::StaleRevision {
                 current_fencing_revision: 5
+            }
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_upsert_xshipping_managed_user_atomic_tx_clear_password_and_concurrent_stale() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let existing_uid = Uuid::now_v7();
+        let uid_b64 = B64.encode(existing_uid.as_bytes());
+        let recorded_pipelines: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_c = recorded_pipelines.clone();
+        let stale_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_c = stale_mode.clone();
+
+        let app = Router::new().route(
+            "/v2/pipeline",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let uid_b64 = uid_b64.clone();
+                let rec = rec_c.clone();
+                let stale = stale_c.clone();
+                async move {
+                    let reqs = req["requests"].as_array().cloned().unwrap_or_default();
+                    let sqls: Vec<String> = reqs
+                        .iter()
+                        .filter_map(|r| r.get("stmt")?.get("sql")?.as_str().map(String::from))
+                        .collect();
+                    rec.lock().unwrap().push(sqls.clone());
+
+                    let first = sqls.first().map(String::as_str).unwrap_or("");
+                    if first.contains("WHERE managed_by = 'xshipping'") {
+                        return Json(serde_json::json!({
+                            "results": [{
+                                "type": "ok",
+                                "response": {
+                                    "result": {
+                                        "cols": [
+                                            {"name": "id"},
+                                            {"name": "username"},
+                                            {"name": "fencing_revision"},
+                                            {"name": "password_hash"}
+                                        ],
+                                        "rows": [[
+                                            {"type": "blob", "base64": uid_b64},
+                                            {"type": "text", "value": "xs_stg_yodel"},
+                                            {"type": "integer", "value": "5"},
+                                            {"type": "text", "value": "pbkdf2_sha256$100000$old$hash"}
+                                        ]],
+                                        "affected_row_count": 0
+                                    }
+                                }
+                            }]
+                        }));
+                    }
+                    if first == "BEGIN IMMEDIATE" {
+                        let is_stale = stale.load(std::sync::atomic::Ordering::Acquire);
+                        let (upd_aff, ins_aff, cur_rev) = if is_stale {
+                            (0, 0, "9")
+                        } else {
+                            (1, 1, "6")
+                        };
+                        return Json(serde_json::json!({
+                            "results": [
+                                {"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 0}}},
+                                {"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": upd_aff}}},
+                                {"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": upd_aff}}},
+                                {"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": ins_aff}}},
+                                {"type": "ok", "response": {"result": {
+                                    "cols": [{"name": "fencing_revision"}],
+                                    "rows": [[{"type": "integer", "value": cur_rev}]],
+                                    "affected_row_count": 0
+                                }}},
+                                {"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 0}}}
+                            ]
+                        }));
+                    }
+                    Json(serde_json::json!({
+                        "results": [{
+                            "type": "ok",
+                            "response": {
+                                "result": {"cols": [], "rows": [], "affected_row_count": 0}
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = XsqldClient::new(&format!("http://{addr}"), "k", None).unwrap();
+
+        // 1. clear_password=true executes ONE atomic BEGIN IMMEDIATE pipeline setting password_hash = NULL
+        let out = client
+            .upsert_xshipping_managed_user(&ManagedUserUpsertInput {
+                managed_env: "staging".into(),
+                api_env: "test".into(),
+                external_binding_id: "bind_1".into(),
+                username: "xs_stg_yodel".into(),
+                fencing_revision: 6,
+                enabled: true,
+                password_hash: None,
+                clear_password: true,
+                ssh_public_keys: "ssh-ed25519 AAAA".into(),
+                allowed_ips: String::new(),
+                note: "clear pw".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out, UpsertManagedUserOutcome::Upserted { fencing_revision: 6, .. }));
+        {
+            let pipes = recorded_pipelines.lock().unwrap();
+            let tx = pipes.last().unwrap();
+            assert_eq!(tx.len(), 6);
+            assert_eq!(tx[0], "BEGIN IMMEDIATE");
+            assert!(tx[1].contains("password_hash = NULL"));
+            assert!(tx[2].contains("DELETE FROM path_rules") && tx[2].contains("fencing_revision = ?"));
+            assert!(tx[3].contains("INSERT INTO path_rules") && tx[3].contains("fencing_revision = ?"));
+            assert_eq!(tx[5], "COMMIT");
+        }
+
+        // 2. password_hash=None & clear_password=false preserves existing password_hash (omits password_hash from SET)
+        let out2 = client
+            .upsert_xshipping_managed_user(&ManagedUserUpsertInput {
+                managed_env: "staging".into(),
+                api_env: "test".into(),
+                external_binding_id: "bind_1".into(),
+                username: "xs_stg_yodel".into(),
+                fencing_revision: 6,
+                enabled: true,
+                password_hash: None,
+                clear_password: false,
+                ssh_public_keys: String::new(),
+                allowed_ips: String::new(),
+                note: "keep pw".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out2, UpsertManagedUserOutcome::Upserted { .. }));
+        {
+            let pipes = recorded_pipelines.lock().unwrap();
+            let tx = pipes.last().unwrap();
+            assert!(!tx[1].contains("password_hash"));
+        }
+
+        // 3. Concurrent stale revision (UPDATE affects 0 rows) returns StaleRevision cleanly
+        stale_mode.store(true, std::sync::atomic::Ordering::Release);
+        let out3 = client
+            .upsert_xshipping_managed_user(&ManagedUserUpsertInput {
+                managed_env: "staging".into(),
+                api_env: "test".into(),
+                external_binding_id: "bind_1".into(),
+                username: "xs_stg_yodel".into(),
+                fencing_revision: 6,
+                enabled: true,
+                password_hash: Some("pbkdf2_sha256$100000$new$hash".into()),
+                clear_password: false,
+                ssh_public_keys: String::new(),
+                allowed_ips: String::new(),
+                note: "stale race".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out3,
+            UpsertManagedUserOutcome::StaleRevision {
+                current_fencing_revision: 9
             }
         );
 

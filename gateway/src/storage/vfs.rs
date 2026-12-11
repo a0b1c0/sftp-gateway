@@ -1,5 +1,6 @@
 use crate::auth::acl::{
-    glob_match, normalize_virtual_path, resolve_path, virtual_mount_children, AclError,
+    glob_match, is_reserved_xshipping_s3_prefix, normalize_virtual_path, resolve_path,
+    virtual_mount_children, AclError,
 };
 use crate::config::XshippingConfig;
 use crate::db::models::{AuditEvent, Permission, Protocol, UserAccount};
@@ -124,30 +125,12 @@ async fn dispatch_xqueued_inbound_notification(
     op: &Operator,
     job: &InboundNotifyJob,
 ) -> anyhow::Result<()> {
-    let etag = match tokio::time::timeout(Duration::from_millis(800), op.stat(&job.s3_key)).await {
-        Ok(Ok(meta)) => meta
-            .etag()
-            .map(normalize_etag)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "sz{}-{}",
-                    job.size_bytes,
-                    hex::encode(&Sha256::digest(job.s3_key.as_bytes())[..8])
-                )
-            }),
-        _ => format!(
-            "sz{}-{}",
-            job.size_bytes,
-            hex::encode(&Sha256::digest(job.s3_key.as_bytes())[..8])
-        ),
-    };
-    let etag_short: String = etag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    let payload = build_xqueued_inbound_envelope(job, &etag, &etag_short);
+    let real_etag: Option<String> =
+        match tokio::time::timeout(Duration::from_millis(800), op.stat(&job.s3_key)).await {
+            Ok(Ok(meta)) => meta.etag().map(normalize_etag).filter(|s| !s.is_empty()),
+            _ => None,
+        };
+    let payload = build_xqueued_inbound_envelope(job, real_etag.as_deref());
     let url = format!("{}/v1/queues/{}/messages", target.url, queue);
 
     let resp = tokio::time::timeout(
@@ -171,9 +154,20 @@ async fn dispatch_xqueued_inbound_notification(
 
 pub fn build_xqueued_inbound_envelope(
     job: &InboundNotifyJob,
-    etag: &str,
-    etag_short: &str,
+    etag: Option<&str>,
 ) -> serde_json::Value {
+    let clean_etag = etag.map(normalize_etag).filter(|s| !s.is_empty());
+    let key_hash = hex::encode(&Sha256::digest(job.key.as_bytes())[..8]);
+    let etag_short_or_sz = clean_etag
+        .as_deref()
+        .map(|et| {
+            et.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(16)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("sz{}", job.size_bytes));
     serde_json::json!({
         "messages": [{
             "body": {
@@ -182,13 +176,13 @@ pub fn build_xqueued_inbound_envelope(
                 "env": job.api_env,
                 "key": job.key,
                 "filename": job.filename,
-                "etag": etag,
+                "etag": clean_etag,
                 "size_bytes": job.size_bytes,
             },
             "headers": {
                 "content-type": "application/json",
             },
-            "dedup_id": format!("sftp_in:{}:{}", job.binding_id, etag_short),
+            "dedup_id": format!("sftp_in:{}:{}:{}", job.binding_id, key_hash, etag_short_or_sz),
             "rate_key": format!("{}:{}", job.api_env, job.binding_id),
         }]
     })
@@ -734,7 +728,7 @@ impl VirtualFs {
     }
 
     async fn trigger_delivery_routes(&self, user: &UserAccount, virtual_path: &str, s3_key: &str) {
-        if user.is_xshipping_managed() {
+        if user.is_xshipping_managed() || is_reserved_xshipping_s3_prefix(s3_key) {
             return;
         }
         let filename = virtual_path
@@ -1011,7 +1005,55 @@ mod tests {
         assert_eq!(msg_body["key"], "ack_final.xml");
         assert_eq!(msg_body["filename"], "ack_final.xml");
         assert_eq!(msg_body["size_bytes"], 13);
+        // Memory backend returns no S3 ETag -> must emit null (never synthetic sz...)
+        assert!(msg_body["etag"].is_null());
+        let dedup = msgs[0]["messages"][0]["dedup_id"].as_str().unwrap();
+        let expected_kh = hex::encode(&Sha256::digest(b"ack_final.xml")[..8]);
+        assert_eq!(dedup, format!("sftp_in:bind_yodel:{expected_kh}:sz13"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_build_xqueued_inbound_envelope_etag_null_and_key_hash_dedup_collision_free() {
+        let job_a = InboundNotifyJob {
+            runtime_env: "staging".into(),
+            api_env: "test".into(),
+            binding_id: "bind_yodel".into(),
+            key: "ack_a.xml".into(),
+            filename: "ack_a.xml".into(),
+            s3_key: "xshipping/staging/test/bind_yodel/inbox/ack_a.xml".into(),
+            size_bytes: 128,
+        };
+        let job_b = InboundNotifyJob {
+            key: "ack_b.xml".into(),
+            filename: "ack_b.xml".into(),
+            s3_key: "xshipping/staging/test/bind_yodel/inbox/ack_b.xml".into(),
+            ..job_a.clone()
+        };
+
+        // Identical real ETag on two different filenames must yield distinct dedup_ids
+        let env_a = build_xqueued_inbound_envelope(&job_a, Some("\"deadbeef1234567890\""));
+        let env_b = build_xqueued_inbound_envelope(&job_b, Some("\"deadbeef1234567890\""));
+        assert_eq!(env_a["messages"][0]["body"]["etag"], "deadbeef1234567890");
+        assert_ne!(
+            env_a["messages"][0]["dedup_id"],
+            env_b["messages"][0]["dedup_id"]
+        );
+        let kh_a = hex::encode(&Sha256::digest(b"ack_a.xml")[..8]);
+        assert_eq!(
+            env_a["messages"][0]["dedup_id"],
+            format!("sftp_in:bind_yodel:{kh_a}:deadbeef12345678")
+        );
+
+        // Missing ETag must emit JSON null (not synthetic sz...) and still distinct dedup_ids
+        let env_null_a = build_xqueued_inbound_envelope(&job_a, None);
+        let env_null_b = build_xqueued_inbound_envelope(&job_b, None);
+        assert!(env_null_a["messages"][0]["body"]["etag"].is_null());
+        assert!(env_null_b["messages"][0]["body"]["etag"].is_null());
+        assert_ne!(
+            env_null_a["messages"][0]["dedup_id"],
+            env_null_b["messages"][0]["dedup_id"]
+        );
     }
 }

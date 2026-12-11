@@ -1,16 +1,18 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::DeliveryTarget;
-use crate::delivery::archive::{maybe_decompress_by_filename, MAX_DECOMPRESSED_BYTES};
+use crate::delivery::archive::{maybe_decompress_by_filename_async, MAX_DECOMPRESSED_BYTES};
 use crate::delivery::net_guard::{
-    connect_via_socks5h, is_safe_remote_filename, resolve_and_validate_strict_ssrf,
-    resolve_and_validate_target, select_pinned_addr, validate_remote_path_segment_list,
-    OutboundPolicy, SsrfConnectError,
+    connect_via_socks5h, connect_via_socks5h_pinned, is_safe_remote_filename,
+    resolve_and_validate_strict_ssrf, resolve_and_validate_target, select_pinned_addr,
+    validate_remote_path_segment_list, OutboundPolicy, SsrfConnectError,
 };
 use crate::delivery::xshipping_types::{
-    build_seen_set, build_temp_rel_path, guess_content_type, is_ignorable_remote_ack_filename,
+    build_seen_set, build_temp_rel_path, estimate_pulled_ack_entry_json_bytes,
+    filter_and_sort_remote_ack_candidates, guess_content_type, is_ignorable_remote_ack_filename,
     join_validated_remote, validate_manifest_remote_dir, validate_remote_file_path,
     OutboundAckRemoteReply, OutboundConnCreds, OutboundPullAckReply, OutboundPushOptions,
-    OutboundPushReply, PulledAckFile, SeenRemoteFile,
+    OutboundPushReply, PulledAckFile, RemoteAckCandidate, SeenRemoteFile,
+    MAX_PULL_ACK_RESPONSE_BYTES, XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -21,6 +23,7 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use sha2::{Digest, Sha256};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -534,24 +537,73 @@ async fn connect_xshipping_sftp_tcp(
 ) -> std::result::Result<TcpStream, SsrfConnectError> {
     if let Some(ref proxy_url) = creds.egress_proxy_url {
         if !proxy_url.trim().is_empty() {
-            let (stream, _) = connect_via_socks5h(
-                proxy_url,
-                creds.egress_proxy_username.as_deref(),
-                creds.egress_proxy_password.as_deref(),
-                &creds.host,
-                creds.port,
-            )
-            .await?;
+            let fut = async {
+                if let Some(ref pre_addrs) = creds.resolved_target_addrs {
+                    let pinned = select_pinned_addr(pre_addrs, "target")?;
+                    connect_via_socks5h_pinned(
+                        proxy_url,
+                        creds.egress_proxy_username.as_deref(),
+                        creds.egress_proxy_password.as_deref(),
+                        pinned,
+                    )
+                    .await
+                } else {
+                    connect_via_socks5h(
+                        proxy_url,
+                        creds.egress_proxy_username.as_deref(),
+                        creds.egress_proxy_password.as_deref(),
+                        &creds.host,
+                        creds.port,
+                    )
+                    .await
+                }
+            };
+            let (stream, _) = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, fut)
+                .await
+                .map_err(|_| SsrfConnectError {
+                    retryable: true,
+                    code: "SOCKS5_CONNECT_TIMEOUT",
+                    message: format!(
+                        "SOCKS5h connect exceeded {}s timeout",
+                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                    ),
+                })??;
             return Ok(stream);
         }
     }
-    let addrs = resolve_and_validate_strict_ssrf(&creds.host, creds.port, "target").await?;
-    let addr = select_pinned_addr(&addrs, "target")?;
-    TcpStream::connect(addr).await.map_err(|e| SsrfConnectError {
-        retryable: true,
-        code: "TCP_CONNECT_FAILED",
-        message: format!("TCP connect failed: {e}"),
-    })
+    let addr = if let Some(ref pre_addrs) = creds.resolved_target_addrs {
+        select_pinned_addr(pre_addrs, "target")?
+    } else {
+        let addrs = timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            resolve_and_validate_strict_ssrf(&creds.host, creds.port, "target"),
+        )
+        .await
+        .map_err(|_| SsrfConnectError {
+            retryable: true,
+            code: "DNS_RESOLVE_TIMEOUT",
+            message: format!(
+                "DNS resolve exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        })??;
+        select_pinned_addr(&addrs, "target")?
+    };
+    timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| SsrfConnectError {
+            retryable: true,
+            code: "TCP_CONNECT_TIMEOUT",
+            message: format!(
+                "TCP connect exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        })?
+        .map_err(|e| SsrfConnectError {
+            retryable: true,
+            code: "TCP_CONNECT_FAILED",
+            message: format!("TCP connect failed: {e}"),
+        })
 }
 
 async fn open_xshipping_sftp_session(
@@ -579,45 +631,85 @@ async fn open_xshipping_sftp_session(
         allow_unverified_host_key: false,
     };
 
-    let mut handle = russh::client::connect_stream(ssh_cfg, stream, handler)
-        .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            let lower = msg.to_ascii_lowercase();
-            let is_host_key = lower.contains("unknown key") || lower.contains("server key");
-            (
-                !is_host_key,
-                if is_host_key {
-                    "SSH_HOST_KEY_MISMATCH"
-                } else {
-                    "SSH_HANDSHAKE_FAILED"
-                },
-                msg,
-            )
-        })?;
+    let mut handle = timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        russh::client::connect_stream(ssh_cfg, stream, handler),
+    )
+    .await
+    .map_err(|_| {
+        (
+            true,
+            "SSH_HANDSHAKE_TIMEOUT",
+            format!(
+                "SSH handshake exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| {
+        let msg = e.to_string();
+        let lower = msg.to_ascii_lowercase();
+        let is_host_key = lower.contains("unknown key") || lower.contains("server key");
+        (
+            !is_host_key,
+            if is_host_key {
+                "SSH_HOST_KEY_MISMATCH"
+            } else {
+                "SSH_HANDSHAKE_FAILED"
+            },
+            msg,
+        )
+    })?;
 
     let authed = if let Some(ref pem) = creds.ssh_private_key_pem {
         let key = decode_secret_key(pem, None)
             .map_err(|e| (false, "SSH_PRIVATE_KEY_INVALID", e.to_string()))?;
-        let hash_alg = handle
-            .best_supported_rsa_hash()
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-        let res = handle
-            .authenticate_publickey(
+        let hash_alg = timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            handle.best_supported_rsa_hash(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+        .flatten();
+        let res = timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            handle.authenticate_publickey(
                 &creds.username,
                 PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            (
+                true,
+                "SSH_AUTH_TIMEOUT",
+                format!(
+                    "SSH authentication exceeded {}s timeout",
+                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                ),
             )
-            .await
-            .map_err(|e| (false, "SSH_AUTH_FAILED", e.to_string()))?;
+        })?
+        .map_err(|e| (false, "SSH_AUTH_FAILED", e.to_string()))?;
         res.success()
     } else if let Some(ref pw) = creds.password {
-        let res = handle
-            .authenticate_password(&creds.username, pw)
-            .await
-            .map_err(|e| (false, "SSH_AUTH_FAILED", e.to_string()))?;
+        let res = timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            handle.authenticate_password(&creds.username, pw),
+        )
+        .await
+        .map_err(|_| {
+            (
+                true,
+                "SSH_AUTH_TIMEOUT",
+                format!(
+                    "SSH authentication exceeded {}s timeout",
+                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| (false, "SSH_AUTH_FAILED", e.to_string()))?;
         res.success()
     } else {
         false
@@ -631,17 +723,51 @@ async fn open_xshipping_sftp_session(
         ));
     }
 
-    let channel = handle
-        .channel_open_session()
+    let channel = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, handle.channel_open_session())
         .await
+        .map_err(|_| {
+            (
+                true,
+                "SFTP_CHANNEL_OPEN_TIMEOUT",
+                format!(
+                    "SFTP channel open exceeded {}s timeout",
+                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                ),
+            )
+        })?
         .map_err(|e| (true, "SFTP_CHANNEL_OPEN_FAILED", e.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| (true, "SFTP_SUBSYSTEM_FAILED", e.to_string()))?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| (true, "SFTP_INIT_FAILED", e.to_string()))?;
+    timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        channel.request_subsystem(true, "sftp"),
+    )
+    .await
+    .map_err(|_| {
+        (
+            true,
+            "SFTP_SUBSYSTEM_TIMEOUT",
+            format!(
+                "SFTP subsystem request exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| (true, "SFTP_SUBSYSTEM_FAILED", e.to_string()))?;
+    let sftp = timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        SftpSession::new(channel.into_stream()),
+    )
+    .await
+    .map_err(|_| {
+        (
+            true,
+            "SFTP_INIT_TIMEOUT",
+            format!(
+                "SFTP session init exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| (true, "SFTP_INIT_FAILED", e.to_string()))?;
 
     Ok((handle, sftp))
 }
@@ -651,6 +777,7 @@ pub async fn xshipping_push_sftp(
     opts: &OutboundPushOptions,
     plain_bytes: &[u8],
     t0: Instant,
+    entered_uncertain_phase: Arc<AtomicBool>,
 ) -> OutboundPushReply {
     let (handle, sftp) = match open_xshipping_sftp_session(creds).await {
         Ok(pair) => pair,
@@ -698,6 +825,10 @@ pub async fn xshipping_push_sftp(
     };
 
     // 2. Upload bytes to temporary file (or directly to final_path if atomic_rename == false)
+    if !opts.atomic_rename {
+        // Non-atomic direct write touches the final target immediately upon open
+        entered_uncertain_phase.store(true, Ordering::Release);
+    }
     let mut file = match sftp
         .open_with_flags(
             &tmp_path,
@@ -707,10 +838,21 @@ pub async fn xshipping_push_sftp(
     {
         Ok(f) => f,
         Err(e) => {
+            let open_phase = if opts.atomic_rename {
+                "before_rename"
+            } else {
+                "during_or_after_rename"
+            };
+            let open_retryable = opts.atomic_rename;
+            let open_outcome = if opts.atomic_rename {
+                None
+            } else {
+                Some("direct_write_uncertain")
+            };
             return OutboundPushReply::err(
-                "before_rename",
-                true,
-                None,
+                open_phase,
+                open_retryable,
+                open_outcome,
                 "SFTP_OPEN_TMP_FAILED",
                 e.to_string(),
                 t0,
@@ -792,8 +934,9 @@ pub async fn xshipping_push_sftp(
         }
     }
 
-    // 3. Atomic rename (CRITICAL BOUNDARY: any error from here onward is `during_or_after_rename`!)
+    // 3. Atomic rename (CRITICAL BOUNDARY: flip uncertain flag ONLY right before rename/remove!)
     if opts.atomic_rename {
+        entered_uncertain_phase.store(true, Ordering::Release);
         let rename_res = if opts.allow_posix_overwrite {
             match sftp.posix_rename(&tmp_path, &final_path).await {
                 Ok(true) => Ok(()),
@@ -827,11 +970,13 @@ pub async fn xshipping_push_sftp(
     OutboundPushReply::ok(plain_bytes.len() as u64, t0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn xshipping_pull_ack_sftp(
     creds: &OutboundConnCreds,
     remote_dir: &str,
     seen_files: &[SeenRemoteFile],
     min_age_secs: u64,
+    max_age_secs: u64,
     max_files: usize,
     max_file_bytes: usize,
 ) -> OutboundPullAckReply {
@@ -852,19 +997,8 @@ pub async fn xshipping_pull_ack_sftp(
         }
     };
 
-    let seen_set = build_seen_set(seen_files);
-    let now_ms = Utc::now().timestamp_millis();
-    let min_age_ms = (min_age_secs.max(30) as i64).saturating_mul(1000);
-
-    let mut files = Vec::new();
-    let mut skipped_seen = 0usize;
-    let mut skipped_fresh = 0usize;
-    let mut chunk = vec![0u8; 64 * 1024];
-
+    let mut discovered = Vec::new();
     for entry in entries {
-        if files.len() >= max_files {
-            break;
-        }
         let name = entry.file_name();
         if entry.file_type().is_dir()
             || !is_safe_remote_filename(&name)
@@ -872,7 +1006,6 @@ pub async fn xshipping_pull_ack_sftp(
         {
             continue;
         }
-
         let remote_path = join_validated_remote(&dir, &name);
         let meta = entry.metadata();
         let (size, mtime_secs) = match (meta.size, meta.mtime) {
@@ -885,22 +1018,47 @@ pub async fn xshipping_pull_ack_sftp(
                 Err(_) => continue,
             },
         };
-
         if size == 0 {
             continue;
         }
-        let mtime_ms = mtime_secs.saturating_mul(1000);
-        if mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < min_age_ms {
-            skipped_fresh += 1;
-            continue;
+        discovered.push(RemoteAckCandidate {
+            remote_path,
+            filename: name,
+            size_bytes: size,
+            mtime_ms: mtime_secs.saturating_mul(1000),
+        });
+    }
+
+    let seen_set = build_seen_set(seen_files);
+    let now_ms = Utc::now().timestamp_millis();
+    let (candidates, skipped_seen, skipped_fresh) = filter_and_sort_remote_ack_candidates(
+        discovered,
+        &seen_set,
+        now_ms,
+        min_age_secs,
+        max_age_secs,
+    );
+
+    let mut files = Vec::new();
+    let mut cumulative_response_bytes = 256usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+
+    for cand in candidates {
+        if files.len() >= max_files {
+            break;
         }
-        if seen_set.contains(&(remote_path.clone(), size, mtime_ms)) {
-            skipped_seen += 1;
-            continue;
+        if !files.is_empty() && cumulative_response_bytes >= MAX_PULL_ACK_RESPONSE_BYTES {
+            break;
         }
+        let RemoteAckCandidate {
+            remote_path,
+            filename: name,
+            size_bytes: size,
+            mtime_ms,
+        } = cand;
 
         if size as usize > MAX_DECOMPRESSED_BYTES {
-            files.push(PulledAckFile {
+            let item = PulledAckFile {
                 remote_path,
                 filename: name,
                 size_bytes: size,
@@ -910,7 +1068,16 @@ pub async fn xshipping_pull_ack_sftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
-            });
+            };
+            let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
+            if !files.is_empty()
+                && cumulative_response_bytes.saturating_add(item_bytes)
+                    > MAX_PULL_ACK_RESPONSE_BYTES
+            {
+                break;
+            }
+            cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
+            files.push(item);
             continue;
         }
 
@@ -947,8 +1114,8 @@ pub async fn xshipping_pull_ack_sftp(
         if io_error {
             continue;
         }
-        if exceeded_download_cap {
-            files.push(PulledAckFile {
+        let item = if exceeded_download_cap {
+            PulledAckFile {
                 remote_path,
                 filename: name,
                 size_bytes: size,
@@ -958,56 +1125,64 @@ pub async fn xshipping_pull_ack_sftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
-            });
-            continue;
-        }
-
-        match maybe_decompress_by_filename(&name, &raw_bytes, true) {
-            Ok((effective_name, plain)) => {
-                let raw_size_bytes = plain.len() as u64;
-                let raw_sha256 = hex::encode(Sha256::digest(&plain));
-                let content_type = Some(guess_content_type(&effective_name).to_string());
-                if plain.len() > max_file_bytes {
-                    files.push(PulledAckFile {
+            }
+        } else {
+            match maybe_decompress_by_filename_async(name.clone(), raw_bytes, true).await {
+                Ok((effective_name, plain)) => {
+                    let raw_size_bytes = plain.len() as u64;
+                    let raw_sha256 = hex::encode(Sha256::digest(&plain));
+                    let content_type = Some(guess_content_type(&effective_name).to_string());
+                    if plain.len() > max_file_bytes {
+                        PulledAckFile {
+                            remote_path,
+                            filename: effective_name,
+                            size_bytes: size,
+                            mtime_ms,
+                            content_type,
+                            content_base64: None,
+                            raw_size_bytes,
+                            raw_sha256,
+                            too_large: true,
+                        }
+                    } else {
+                        PulledAckFile {
+                            remote_path,
+                            filename: effective_name,
+                            size_bytes: size,
+                            mtime_ms,
+                            content_type,
+                            content_base64: Some(B64.encode(&plain)),
+                            raw_size_bytes,
+                            raw_sha256,
+                            too_large: false,
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Bomb exceeded or invalid archive: mark too_large so caller alerts/skips without crashing batch
+                    PulledAckFile {
                         remote_path,
-                        filename: effective_name,
+                        filename: name,
                         size_bytes: size,
                         mtime_ms,
-                        content_type,
+                        content_type: None,
                         content_base64: None,
-                        raw_size_bytes,
-                        raw_sha256,
+                        raw_size_bytes: size,
+                        raw_sha256: String::new(),
                         too_large: true,
-                    });
-                } else {
-                    files.push(PulledAckFile {
-                        remote_path,
-                        filename: effective_name,
-                        size_bytes: size,
-                        mtime_ms,
-                        content_type,
-                        content_base64: Some(B64.encode(&plain)),
-                        raw_size_bytes,
-                        raw_sha256,
-                        too_large: false,
-                    });
+                    }
                 }
             }
-            Err(_) => {
-                // Bomb exceeded or invalid archive: mark too_large so caller alerts/skips without crashing batch
-                files.push(PulledAckFile {
-                    remote_path,
-                    filename: name,
-                    size_bytes: size,
-                    mtime_ms,
-                    content_type: None,
-                    content_base64: None,
-                    raw_size_bytes: size,
-                    raw_sha256: String::new(),
-                    too_large: true,
-                });
-            }
+        };
+
+        let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
+        if !files.is_empty()
+            && cumulative_response_bytes.saturating_add(item_bytes) > MAX_PULL_ACK_RESPONSE_BYTES
+        {
+            break;
         }
+        cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
+        files.push(item);
     }
 
     let _ = sftp.close().await;

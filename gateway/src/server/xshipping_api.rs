@@ -3,20 +3,25 @@ use crate::config::XshippingConfig;
 use crate::db::models::AuditEvent;
 use crate::db::{ManagedUserUpsertInput, UpsertManagedUserOutcome, XsqldClient};
 use crate::delivery::archive::{
-    decompress_gzip_bounded, maybe_decompress_by_filename, DecompressError, MAX_DECOMPRESSED_BYTES,
+    decompress_gzip_bounded_async, maybe_decompress_by_filename_async, DecompressError,
+    MAX_DECOMPRESSED_BYTES,
 };
 use crate::delivery::ftp_client::{
     xshipping_ack_remote_ftp, xshipping_pull_ack_ftp, xshipping_push_ftp,
 };
-use crate::delivery::net_guard::{normalize_host_for_allowlist, parse_host_port_allowlist};
+use crate::delivery::net_guard::{
+    canonical_ip, normalize_host_for_allowlist, parse_host_port_allowlist,
+    resolve_and_validate_strict_ssrf,
+};
 use crate::delivery::sftp_client::{
     xshipping_ack_remote_sftp, xshipping_pull_ack_sftp, xshipping_push_sftp,
 };
 use crate::delivery::xshipping_types::{
     guess_content_type, is_ignorable_remote_ack_filename, validate_manifest_filename,
     validate_manifest_remote_dir, OutboundAckRemoteReply, OutboundConnCreds, OutboundPullAckReply,
-    OutboundPushOptions, OutboundPushReply, SeenRemoteFile, MAX_ACK_PLAINTEXT_BYTES,
-    MAX_HARD_OUTBOUND_TIMEOUT_MS, MAX_OUTBOUND_PLAINTEXT_BYTES,
+    OutboundPushOptions, OutboundPushReply, SeenRemoteFile, DEFAULT_PULL_ACK_MAX_AGE_SECS,
+    MAX_ACK_PLAINTEXT_BYTES, MAX_HARD_OUTBOUND_TIMEOUT_MS, MAX_OUTBOUND_PLAINTEXT_BYTES,
+    MAX_PULL_ACK_MAX_AGE_SECS, MIN_PULL_ACK_MAX_AGE_SECS, XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
@@ -32,9 +37,13 @@ use opendal::{EntryMode, Operator};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
 use zeroize::Zeroize;
 
 const MIN_RING_TOKEN_LEN: usize = 16;
@@ -278,6 +287,59 @@ impl XshippingApiState {
         Ok(())
     }
 
+    /// Post-DNS sandbox_hosts enforcement for `RuntimeEnv::Prod` (M4):
+    /// blocks hostname aliases that resolve to any IP literal or resolved IP in `sandbox_hosts`.
+    pub async fn check_resolved_sandbox_policy(
+        &self,
+        env: RuntimeEnv,
+        resolved_addrs: &[SocketAddr],
+    ) -> std::result::Result<(), (&'static str, String)> {
+        if env != RuntimeEnv::Prod || self.sandbox_hosts.is_empty() || resolved_addrs.is_empty() {
+            return Ok(());
+        }
+        let target_ports: BTreeSet<u16> = resolved_addrs.iter().map(|a| a.port()).collect();
+        let mut sandbox_endpoints: BTreeSet<(IpAddr, u16)> = BTreeSet::new();
+
+        for (sb_host, sb_port) in &self.sandbox_hosts {
+            if !target_ports.contains(sb_port) {
+                continue;
+            }
+            if let Ok(ip) = sb_host.parse::<IpAddr>() {
+                sandbox_endpoints.insert((canonical_ip(ip), *sb_port));
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::lookup_host((sb_host.as_str(), *sb_port)),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => {
+                        for sa in addrs {
+                            sandbox_endpoints.insert((canonical_ip(sa.ip()), *sb_port));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            sandbox_host = %sb_host,
+                            sandbox_port = sb_port,
+                            error = %e,
+                            "failed to resolve sandbox_hosts hostname during prod post-DNS check"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            sandbox_host = %sb_host,
+                            sandbox_port = sb_port,
+                            "timed out resolving sandbox_hosts hostname during prod post-DNS check"
+                        );
+                    }
+                }
+            }
+        }
+
+        check_resolved_addrs_against_sandbox_endpoints(env, resolved_addrs, &sandbox_endpoints)
+    }
+
     /// Protocol guard (F7): only encrypted `sftp` / `ftps` allowed unless plaintext `ftp`
     /// explicitly matches server-side env `plaintext_ftp_allowlist`.
     pub fn check_outbound_protocol(
@@ -457,6 +519,8 @@ struct PullAckRequest {
     #[serde(default)]
     min_age_secs: Option<u64>,
     #[serde(default)]
+    max_age_secs: Option<u64>,
+    #[serde(default)]
     max_files: Option<usize>,
     #[serde(default)]
     max_file_bytes: Option<usize>,
@@ -569,6 +633,8 @@ struct UpsertInboundAccountRequest {
     enabled: bool,
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    clear_password: bool,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     ssh_public_keys: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
@@ -689,13 +755,64 @@ fn etag_short_prefix(etag: &str) -> String {
     }
 }
 
-async fn resolve_object_etag(op: &Operator, s3_key: &str, meta_etag: Option<&str>) -> Result<String> {
+pub(crate) fn check_resolved_addrs_against_sandbox_endpoints(
+    env: RuntimeEnv,
+    resolved_addrs: &[SocketAddr],
+    sandbox_endpoints: &BTreeSet<(IpAddr, u16)>,
+) -> std::result::Result<(), (&'static str, String)> {
+    if env != RuntimeEnv::Prod {
+        return Ok(());
+    }
+    for addr in resolved_addrs {
+        let canon = canonical_ip(addr.ip());
+        if sandbox_endpoints.contains(&(canon, addr.port())) {
+            return Err((
+                "SANDBOX_HOST_FORBIDDEN_IN_PROD",
+                format!(
+                    "prod key resolved target address {} which matches sandbox_hosts",
+                    addr
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn compute_streaming_sha256_etag(
+    op: &Operator,
+    s3_key: &str,
+    content_length: u64,
+) -> std::result::Result<String, opendal::Error> {
+    let reader = op.reader(s3_key).await?;
+    let mut stream = reader
+        .into_futures_async_read(0..content_length)
+        .await?
+        .compat();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = stream.read(&mut buf).await.map_err(|e| {
+            opendal::Error::new(opendal::ErrorKind::Unexpected, "streaming etag read failed")
+                .set_source(e)
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
+}
+
+async fn resolve_object_etag(
+    op: &Operator,
+    s3_key: &str,
+    content_length: u64,
+    meta_etag: Option<&str>,
+) -> std::result::Result<String, opendal::Error> {
     if let Some(et) = meta_etag.map(normalize_etag).filter(|s| !s.is_empty()) {
         return Ok(et);
     }
-    let data = op.read(s3_key).await?;
-    let bytes = data.to_bytes();
-    Ok(format!("sha256-{}", hex::encode(Sha256::digest(&bytes))))
+    compute_streaming_sha256_etag(op, s3_key, content_length).await
 }
 
 fn inbox_s3_key(runtime_env: RuntimeEnv, api_env: &str, binding_id: &str, key: &str) -> String {
@@ -729,6 +846,38 @@ fn archive_or_quarantine_s3_key(
         etag_short,
         filename
     )
+}
+
+fn build_outbound_timeout_reply(
+    entered_uncertain_phase: &AtomicBool,
+    hard_timeout: Duration,
+    t0: Instant,
+) -> OutboundPushReply {
+    if entered_uncertain_phase.load(Ordering::Acquire) {
+        OutboundPushReply::err(
+            "during_or_after_rename",
+            false,
+            Some("session_timeout"),
+            "OUTBOUND_SESSION_TIMEOUT",
+            format!(
+                "outbound session exceeded {}ms hard timeout during/after rename; manual verification required",
+                hard_timeout.as_millis()
+            ),
+            t0,
+        )
+    } else {
+        OutboundPushReply::err(
+            "before_rename",
+            true,
+            Some("connect_or_upload_timeout"),
+            "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+            format!(
+                "outbound session exceeded {}ms hard timeout before rename; safe to retry",
+                hard_timeout.as_millis()
+            ),
+            t0,
+        )
+    }
 }
 
 fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -923,35 +1072,39 @@ async fn handle_outbound_push(
     };
 
     let plain_bytes = match meta.storage_codec.as_str() {
-        "gzip" => match decompress_gzip_bounded(artifact_slice, MAX_DECOMPRESSED_BYTES) {
-            Ok(out) => out,
-            Err(DecompressError::BombExceeded) => {
-                return (
-                    StatusCode::OK,
-                    Json(OutboundPushReply::err(
-                        "before_rename",
-                        false,
-                        None,
-                        "ARTIFACT_TOO_LARGE",
-                        "decompressed artifact exceeds 16 MiB cap",
-                        t0,
-                    )),
-                );
+        "gzip" => {
+            match decompress_gzip_bounded_async(artifact_slice.to_vec(), MAX_DECOMPRESSED_BYTES)
+                .await
+            {
+                Ok(out) => out,
+                Err(DecompressError::BombExceeded) => {
+                    return (
+                        StatusCode::OK,
+                        Json(OutboundPushReply::err(
+                            "before_rename",
+                            false,
+                            None,
+                            "ARTIFACT_TOO_LARGE",
+                            "decompressed artifact exceeds 16 MiB cap",
+                            t0,
+                        )),
+                    );
+                }
+                Err(DecompressError::InvalidArchive(e)) => {
+                    return (
+                        StatusCode::OK,
+                        Json(OutboundPushReply::err(
+                            "before_rename",
+                            false,
+                            None,
+                            "INVALID_GZIP_ARTIFACT",
+                            e,
+                            t0,
+                        )),
+                    );
+                }
             }
-            Err(DecompressError::InvalidArchive(e)) => {
-                return (
-                    StatusCode::OK,
-                    Json(OutboundPushReply::err(
-                        "before_rename",
-                        false,
-                        None,
-                        "INVALID_GZIP_ARTIFACT",
-                        e,
-                        t0,
-                    )),
-                );
-            }
-        },
+        }
         "raw" => artifact_slice.to_vec(),
         other => {
             return (
@@ -1029,9 +1182,103 @@ async fn handle_outbound_push(
         );
     };
 
+    if proto != "sftp"
+        && meta
+            .egress_proxy_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    {
+        return (
+            StatusCode::OK,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                false,
+                None,
+                "PROXY_UNSUPPORTED_FOR_FTPS",
+                "egress_proxy_url is not supported for FTPS/FTP (fail-closed; refusing silent direct bypass)",
+                t0,
+            )),
+        );
+    }
+    if proto == "sftp"
+        && meta
+            .host_key_sha256
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return (
+            StatusCode::OK,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                false,
+                None,
+                "SSH_HOST_KEY_MISSING",
+                "host_key_sha256 is required for SFTP (zero TOFU)",
+                t0,
+            )),
+        );
+    }
+
+    // Resolve target DNS once (strict SSRF + post-DNS prod sandbox_hosts guard) and pin SocketAddrs
+    let resolved_target_addrs = match tokio::time::timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        resolve_and_validate_strict_ssrf(&meta.host, meta.port, "target"),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::OK,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    e.retryable,
+                    None,
+                    e.code,
+                    e.message,
+                    t0,
+                )),
+            );
+        }
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    true,
+                    Some("connect_or_upload_timeout"),
+                    "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                    format!(
+                        "target DNS resolve exceeded {}s timeout before connect",
+                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                    ),
+                    t0,
+                )),
+            );
+        }
+    };
+
+    if let Err((code, msg)) = state
+        .check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs)
+        .await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                false,
+                Some("sandbox_policy_rejected"),
+                code,
+                msg,
+                t0,
+            )),
+        );
+    }
+
     let creds = OutboundConnCreds {
         host: meta.host.clone(),
         port: meta.port,
+        resolved_target_addrs: Some(resolved_target_addrs),
         host_key_sha256: meta.host_key_sha256.clone().unwrap_or_default(),
         ftps_implicit: meta.ftps_implicit,
         tls_max_version: meta.tls_max_version.clone(),
@@ -1053,11 +1300,19 @@ async fn handle_outbound_push(
     };
 
     let hard_timeout = Duration::from_millis(meta.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
-    let fut = async {
+    let entered_uncertain_phase = Arc::new(AtomicBool::new(false));
+    let uncertain_flag = entered_uncertain_phase.clone();
+    let fut = async move {
         match proto {
-            "sftp" => xshipping_push_sftp(&creds, &opts, &plain_bytes, t0).await,
-            "ftps" => xshipping_push_ftp(&creds, true, &opts, &plain_bytes, t0).await,
-            "ftp" => xshipping_push_ftp(&creds, false, &opts, &plain_bytes, t0).await,
+            "sftp" => {
+                xshipping_push_sftp(&creds, &opts, &plain_bytes, t0, uncertain_flag).await
+            }
+            "ftps" => {
+                xshipping_push_ftp(&creds, true, &opts, &plain_bytes, t0, uncertain_flag).await
+            }
+            "ftp" => {
+                xshipping_push_ftp(&creds, false, &opts, &plain_bytes, t0, uncertain_flag).await
+            }
             _ => OutboundPushReply::err(
                 "before_rename",
                 false,
@@ -1071,17 +1326,7 @@ async fn handle_outbound_push(
 
     let reply = match tokio::time::timeout(hard_timeout, fut).await {
         Ok(res) => res,
-        Err(_) => OutboundPushReply::err(
-            "during_or_after_rename",
-            false,
-            Some("session_timeout"),
-            "OUTBOUND_SESSION_TIMEOUT",
-            format!(
-                "outbound session exceeded {}ms hard timeout; manual verification required",
-                hard_timeout.as_millis()
-            ),
-            t0,
-        ),
+        Err(_) => build_outbound_timeout_reply(&entered_uncertain_phase, hard_timeout, t0),
     };
 
     tracing::info!(
@@ -1150,9 +1395,61 @@ async fn handle_outbound_pull_ack(
         );
     };
 
+    if proto != "sftp"
+        && req
+            .egress_proxy_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    {
+        return (
+            StatusCode::OK,
+            Json(OutboundPullAckReply::err(
+                "PROXY_UNSUPPORTED_FOR_FTPS",
+                "egress_proxy_url is not supported for FTPS/FTP (fail-closed; refusing silent direct bypass)",
+            )),
+        );
+    }
+
+    let resolved_target_addrs = match tokio::time::timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        resolve_and_validate_strict_ssrf(&req.host, req.port, "target"),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::OK,
+                Json(OutboundPullAckReply::err(e.code, e.message)),
+            );
+        }
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(OutboundPullAckReply::err(
+                    "DNS_RESOLVE_TIMEOUT",
+                    format!(
+                        "target DNS resolve exceeded {}s timeout",
+                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                    ),
+                )),
+            );
+        }
+    };
+    if let Err((code, msg)) = state
+        .check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs)
+        .await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundPullAckReply::err(code, msg)),
+        );
+    }
+
     let creds = OutboundConnCreds {
         host: req.host.clone(),
         port: req.port,
+        resolved_target_addrs: Some(resolved_target_addrs),
         host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
@@ -1164,6 +1461,10 @@ async fn handle_outbound_pull_ack(
         egress_proxy_password: req.egress_proxy_password.clone(),
     };
     let min_age_secs = req.min_age_secs.unwrap_or(30).max(30);
+    let max_age_secs = req
+        .max_age_secs
+        .unwrap_or(DEFAULT_PULL_ACK_MAX_AGE_SECS)
+        .clamp(MIN_PULL_ACK_MAX_AGE_SECS, MAX_PULL_ACK_MAX_AGE_SECS);
     let max_files = req.max_files.unwrap_or(20).clamp(1, 50);
     let max_file_bytes = req
         .max_file_bytes
@@ -1179,6 +1480,7 @@ async fn handle_outbound_pull_ack(
                     &req.remote_dir,
                     &req.seen_files,
                     min_age_secs,
+                    max_age_secs,
                     max_files,
                     max_file_bytes,
                 )
@@ -1191,6 +1493,7 @@ async fn handle_outbound_pull_ack(
                     &req.remote_dir,
                     &req.seen_files,
                     min_age_secs,
+                    max_age_secs,
                     max_files,
                     max_file_bytes,
                 )
@@ -1203,6 +1506,7 @@ async fn handle_outbound_pull_ack(
                     &req.remote_dir,
                     &req.seen_files,
                     min_age_secs,
+                    max_age_secs,
                     max_files,
                     max_file_bytes,
                 )
@@ -1272,9 +1576,66 @@ async fn handle_outbound_ack_remote(
         );
     };
 
+    let policy_str = req.policy.trim();
+    let resolved_target_addrs = if policy_str == "none" {
+        None
+    } else {
+        if proto != "sftp"
+            && req
+                .egress_proxy_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+        {
+            return (
+                StatusCode::OK,
+                Json(OutboundAckRemoteReply::err(
+                    "PROXY_UNSUPPORTED_FOR_FTPS",
+                    "egress_proxy_url is not supported for FTPS/FTP (fail-closed; refusing silent direct bypass)",
+                )),
+            );
+        }
+        let addrs = match tokio::time::timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            resolve_and_validate_strict_ssrf(&req.host, req.port, "target"),
+        )
+        .await
+        {
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => {
+                return (
+                    StatusCode::OK,
+                    Json(OutboundAckRemoteReply::err(e.code, e.message)),
+                );
+            }
+            Err(_) => {
+                return (
+                    StatusCode::OK,
+                    Json(OutboundAckRemoteReply::err(
+                        "DNS_RESOLVE_TIMEOUT",
+                        format!(
+                            "target DNS resolve exceeded {}s timeout",
+                            XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                        ),
+                    )),
+                );
+            }
+        };
+        if let Err((code, msg)) = state
+            .check_resolved_sandbox_policy(runtime_env, &addrs)
+            .await
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(OutboundAckRemoteReply::err(code, msg)),
+            );
+        }
+        Some(addrs)
+    };
+
     let creds = OutboundConnCreds {
         host: req.host.clone(),
         port: req.port,
+        resolved_target_addrs,
         host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
@@ -1387,12 +1748,15 @@ async fn handle_upsert_inbound_account(
         );
     }
 
-    let password_hash = req
-        .password
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(hash_password_pbkdf2);
+    let password_hash = if req.clear_password {
+        None
+    } else {
+        req.password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(hash_password_pbkdf2)
+    };
 
     let input = ManagedUserUpsertInput {
         managed_env: runtime_env.as_str().to_string(),
@@ -1402,6 +1766,7 @@ async fn handle_upsert_inbound_account(
         fencing_revision: req.fencing_revision,
         enabled: req.enabled,
         password_hash,
+        clear_password: req.clear_password,
         ssh_public_keys: req.ssh_public_keys.join("\n"),
         allowed_ips: req.ip_whitelist.join(","),
         note: format!(
@@ -1522,18 +1887,32 @@ async fn handle_inbound_get_file(
         }
     };
 
-    let etag_hdr = match resolve_object_etag(&state.op, &s3_key, meta.etag()).await {
-        Ok(et) => et,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "STORAGE_ERROR",
-                format!("failed to resolve file ETag: {e}"),
-            );
-        }
-    };
+    let meta_etag = meta.etag().map(normalize_etag).filter(|s| !s.is_empty());
 
+    // Check 16 MiB cap BEFORE buffering object into RAM (M1)
     if meta.content_length() as usize > MAX_INBOUND_RAW_READ_BYTES {
+        let etag_hdr = match meta_etag {
+            Some(et) => et,
+            None => match compute_streaming_sha256_etag(&state.op, &s3_key, meta.content_length())
+                .await
+            {
+                Ok(et) => et,
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "FILE_NOT_FOUND",
+                        "inbound file not found",
+                    );
+                }
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "STORAGE_ERROR",
+                        format!("failed to compute oversized file ETag: {e}"),
+                    );
+                }
+            },
+        };
         let mut resp = json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "ACK_FILE_TOO_LARGE",
@@ -1545,6 +1924,7 @@ async fn handle_inbound_get_file(
         return resp;
     }
 
+    // Single S3 read for <= 16 MiB objects; reuse read bytes if meta.etag() is absent (zero double read!)
     let raw_bytes = match state.op.read(&s3_key).await {
         Ok(buf) => buf.to_bytes(),
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
@@ -1559,33 +1939,53 @@ async fn handle_inbound_get_file(
         }
     };
 
+    let etag_hdr = meta_etag
+        .unwrap_or_else(|| format!("sha256-{}", hex::encode(Sha256::digest(&raw_bytes))));
+
+    if raw_bytes.len() > MAX_INBOUND_RAW_READ_BYTES {
+        let mut resp = json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ACK_FILE_TOO_LARGE",
+            "inbound file exceeds maximum readable size",
+        );
+        if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
+            resp.headers_mut().insert(ETAG, v);
+        }
+        return resp;
+    }
+
     let base_filename = key.rsplit('/').next().unwrap_or(&key);
-    let (effective_filename, plain) =
-        match maybe_decompress_by_filename(base_filename, &raw_bytes, query.decompress) {
-            Ok(pair) => pair,
-            Err(DecompressError::BombExceeded) => {
-                let mut resp = json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "ACK_DECOMPRESS_BOMB_EXCEEDED",
-                    "decompressed ACK exceeds 16 MiB cap",
-                );
-                if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
-                    resp.headers_mut().insert(ETAG, v);
-                }
-                return resp;
+    let (effective_filename, plain) = match maybe_decompress_by_filename_async(
+        base_filename.to_string(),
+        raw_bytes.to_vec(),
+        query.decompress,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(DecompressError::BombExceeded) => {
+            let mut resp = json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "ACK_DECOMPRESS_BOMB_EXCEEDED",
+                "decompressed ACK exceeds 16 MiB cap",
+            );
+            if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
+                resp.headers_mut().insert(ETAG, v);
             }
-            Err(DecompressError::InvalidArchive(msg)) => {
-                let mut resp = json_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "DECOMPRESS_FAILED",
-                    msg,
-                );
-                if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
-                    resp.headers_mut().insert(ETAG, v);
-                }
-                return resp;
+            return resp;
+        }
+        Err(DecompressError::InvalidArchive(msg)) => {
+            let mut resp = json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "DECOMPRESS_FAILED",
+                msg,
+            );
+            if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
+                resp.headers_mut().insert(ETAG, v);
             }
-        };
+            return resp;
+        }
+    };
 
     if plain.len() > MAX_ACK_PLAINTEXT_BYTES {
         let mut resp = json_error(
@@ -1654,14 +2054,22 @@ async fn move_inbound_with_etag_cas(
         }
     };
 
-    let actual_etag = resolve_object_etag(&state.op, &src_key, meta.etag())
+    let actual_etag = resolve_object_etag(&state.op, &src_key, meta.content_length(), meta.etag())
         .await
         .map_err(|e| {
-            json_error(
-                StatusCode::BAD_GATEWAY,
-                "STORAGE_ERROR",
-                format!("failed to read file ETag: {e}"),
-            )
+            if e.kind() == opendal::ErrorKind::NotFound {
+                json_error(
+                    StatusCode::NOT_FOUND,
+                    "FILE_NOT_FOUND",
+                    "inbound file not found",
+                )
+            } else {
+                json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "STORAGE_ERROR",
+                    format!("failed to read file ETag: {e}"),
+                )
+            }
         })?;
 
     if actual_etag != expected_norm {
@@ -1681,13 +2089,28 @@ async fn move_inbound_with_etag_cas(
     let dest_key =
         archive_or_quarantine_s3_key(runtime_env, api_env, binding_id, dest_dir, &actual_etag, key);
     if let Err(e) = state.op.copy(&src_key, &dest_key).await {
+        if e.kind() == opendal::ErrorKind::NotFound {
+            return Err(json_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "inbound file not found",
+            ));
+        }
         if e.kind() == opendal::ErrorKind::Unsupported {
             let data = state.op.read(&src_key).await.map_err(|re| {
-                json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "STORAGE_COPY_FAILED",
-                    format!("failed to read inbound file for {dest_dir}: {re}"),
-                )
+                if re.kind() == opendal::ErrorKind::NotFound {
+                    json_error(
+                        StatusCode::NOT_FOUND,
+                        "FILE_NOT_FOUND",
+                        "inbound file not found",
+                    )
+                } else {
+                    json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "STORAGE_COPY_FAILED",
+                        format!("failed to read inbound file for {dest_dir}: {re}"),
+                    )
+                }
             })?;
             state.op.write(&dest_key, data).await.map_err(|we| {
                 json_error(
@@ -1706,22 +2129,40 @@ async fn move_inbound_with_etag_cas(
     }
 
     // Re-check ETag before deleting inbox object so a concurrent overwrite mid-copy is never deleted!
+    // Map post-copy NotFound to 404 FILE_NOT_FOUND (another worker already moved/deleted it).
     let post_meta = state.op.stat(&src_key).await.map_err(|e| {
-        json_error(
-            StatusCode::BAD_GATEWAY,
-            "STORAGE_ERROR",
-            format!("failed to verify inbound file before delete: {e}"),
-        )
-    })?;
-    let post_etag = resolve_object_etag(&state.op, &src_key, post_meta.etag())
-        .await
-        .map_err(|e| {
+        if e.kind() == opendal::ErrorKind::NotFound {
+            json_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "inbound file not found",
+            )
+        } else {
             json_error(
                 StatusCode::BAD_GATEWAY,
                 "STORAGE_ERROR",
-                format!("failed to re-check ETag: {e}"),
+                format!("failed to verify inbound file before delete: {e}"),
             )
-        })?;
+        }
+    })?;
+    let post_etag =
+        resolve_object_etag(&state.op, &src_key, post_meta.content_length(), post_meta.etag())
+            .await
+            .map_err(|e| {
+                if e.kind() == opendal::ErrorKind::NotFound {
+                    json_error(
+                        StatusCode::NOT_FOUND,
+                        "FILE_NOT_FOUND",
+                        "inbound file not found",
+                    )
+                } else {
+                    json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "STORAGE_ERROR",
+                        format!("failed to re-check ETag: {e}"),
+                    )
+                }
+            })?;
     if post_etag != expected_norm {
         return Err((
             StatusCode::CONFLICT,
@@ -1736,13 +2177,15 @@ async fn move_inbound_with_etag_cas(
             .into_response());
     }
 
-    state.op.delete(&src_key).await.map_err(|e| {
-        json_error(
-            StatusCode::BAD_GATEWAY,
-            "STORAGE_DELETE_FAILED",
-            format!("failed to remove archived inbox file: {e}"),
-        )
-    })?;
+    if let Err(e) = state.op.delete(&src_key).await {
+        if e.kind() != opendal::ErrorKind::NotFound {
+            return Err(json_error(
+                StatusCode::BAD_GATEWAY,
+                "STORAGE_DELETE_FAILED",
+                format!("failed to remove archived inbox file: {e}"),
+            ));
+        }
+    }
 
     Ok(dest_key)
 }
@@ -2009,9 +2452,9 @@ async fn handle_inbound_stale_files(
                 if age_secs < min_age_secs {
                     continue;
                 }
-                let Ok(etag) = resolve_object_etag(&state.op, path, meta.etag()).await else {
-                    continue;
-                };
+                // Avoid downloading objects during list; if backend omits ETag, leave empty so
+                // Xshipping falls back to the authoritative GET ETag header.
+                let etag = meta.etag().map(normalize_etag).unwrap_or_default();
 
                 files.push(StaleInboundFile {
                     binding_id: binding_id.clone(),
@@ -2646,5 +3089,257 @@ mod tests {
         }))
         .unwrap();
         assert!(ack_req.host_key_sha256.is_none());
+
+        // 4. PullAckRequest max_age_secs & UpsertInboundAccountRequest clear_password wire fields
+        assert!(pull_req.max_age_secs.is_none());
+        let pull_req_with_age: PullAckRequest = serde_json::from_value(serde_json::json!({
+            "protocol": "sftp",
+            "host": "150.158.223.201",
+            "port": 50122,
+            "remote_dir": "/out",
+            "username": "u",
+            "max_age_secs": 1296000
+        }))
+        .unwrap();
+        assert_eq!(pull_req_with_age.max_age_secs, Some(1_296_000));
+
+        let upsert_clear: UpsertInboundAccountRequest = serde_json::from_value(serde_json::json!({
+            "env": "test",
+            "username": "xs_stg_yodel",
+            "fencing_revision": 2,
+            "clear_password": true
+        }))
+        .unwrap();
+        assert!(upsert_clear.clear_password);
+        let upsert_default: UpsertInboundAccountRequest = serde_json::from_value(serde_json::json!({
+            "env": "test",
+            "username": "xs_stg_yodel",
+            "fencing_revision": 2
+        }))
+        .unwrap();
+        assert!(!upsert_default.clear_password);
+    }
+
+    #[tokio::test]
+    async fn test_inbound_oversized_raw_file_413_streaming_etag_quarantine_and_stale_files() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        let app = build_xshipping_router(state.clone());
+
+        // 16 MiB + 1 KiB object (> MAX_INBOUND_RAW_READ_BYTES)
+        let big = vec![b'X'; MAX_INBOUND_RAW_READ_BYTES + 1024];
+        state
+            .op
+            .write("xshipping/staging/test/bind_yodel/inbox/huge.bin", big)
+            .await
+            .unwrap();
+
+        // 1. GET must return 413 ACK_FILE_TOO_LARGE WITH streaming sha256-... ETag header
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/huge.bin?env=test&decompress=true")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let etag = res
+            .headers()
+            .get(ETAG)
+            .expect("413 must carry authoritative ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag.starts_with("sha256-"));
+
+        // 2. stale-files must NOT download objects without meta.etag() (returns empty etag string)
+        let stale_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/stale-files?min_age_secs=0&limit=10")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_res.status(), StatusCode::OK);
+        let stale_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(stale_res.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stale_json["files"][0]["filename"], "huge.bin");
+        assert_eq!(stale_json["files"][0]["etag"], "");
+
+        // 3. Quarantine using the streaming ETag from 413 succeeds (200 OK)
+        let q_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/quarantine")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "env": "test",
+                            "key": "huge.bin",
+                            "expected_etag": etag,
+                            "reason": "too_large"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q_res.status(), StatusCode::OK);
+        assert!(state
+            .op
+            .stat("xshipping/staging/test/bind_yodel/inbox/huge.bin")
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_outbound_timeout_distinguishes_before_vs_after_rename_flag() {
+        let flag = AtomicBool::new(false);
+        let before = build_outbound_timeout_reply(&flag, Duration::from_secs(10), Instant::now());
+        assert!(!before.ok);
+        assert_eq!(before.phase, "before_rename");
+        assert!(before.retryable);
+        assert_eq!(
+            before.error_code.as_deref(),
+            Some("OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT")
+        );
+
+        flag.store(true, Ordering::Release);
+        let after = build_outbound_timeout_reply(&flag, Duration::from_secs(10), Instant::now());
+        assert!(!after.ok);
+        assert_eq!(after.phase, "during_or_after_rename");
+        assert!(!after.retryable);
+        assert_eq!(
+            after.error_code.as_deref(),
+            Some("OUTBOUND_SESSION_TIMEOUT")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_dns_resolved_sandbox_policy_blocks_prod_alias_ips() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+
+        // Resolved IPv4 matching sandbox_hosts (150.158.223.201:50122) MUST be rejected in Prod
+        let sandbox_addr: SocketAddr = "150.158.223.201:50122".parse().unwrap();
+        let err = state
+            .check_resolved_sandbox_policy(RuntimeEnv::Prod, &[sandbox_addr])
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, "SANDBOX_HOST_FORBIDDEN_IN_PROD");
+
+        // IPv4-mapped IPv6 matching sandbox IPv4 MUST also be rejected in Prod
+        let mapped_addr: SocketAddr = "[::ffff:150.158.223.201]:50122".parse().unwrap();
+        let err_mapped = state
+            .check_resolved_sandbox_policy(RuntimeEnv::Prod, &[mapped_addr])
+            .await
+            .unwrap_err();
+        assert_eq!(err_mapped.0, "SANDBOX_HOST_FORBIDDEN_IN_PROD");
+
+        // Different port or unrelated public IP is allowed in Prod
+        let other_port: SocketAddr = "150.158.223.201:22".parse().unwrap();
+        let other_ip: SocketAddr = "93.184.216.34:50122".parse().unwrap();
+        assert!(state
+            .check_resolved_sandbox_policy(RuntimeEnv::Prod, &[other_port, other_ip])
+            .await
+            .is_ok());
+
+        // Staging is NOT blocked by post-DNS Prod check
+        assert!(state
+            .check_resolved_sandbox_policy(RuntimeEnv::Staging, &[sandbox_addr])
+            .await
+            .is_ok());
+
+        // Pure helper also blocks resolved hostname-based sandbox endpoints
+        let mut sb_endpoints = BTreeSet::new();
+        sb_endpoints.insert(("198.51.100.77".parse().unwrap(), 22));
+        let alias_target: SocketAddr = "198.51.100.77:22".parse().unwrap();
+        assert_eq!(
+            check_resolved_addrs_against_sandbox_endpoints(
+                RuntimeEnv::Prod,
+                &[alias_target],
+                &sb_endpoints,
+            )
+            .unwrap_err()
+            .0,
+            "SANDBOX_HOST_FORBIDDEN_IN_PROD"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_move_inbound_concurrent_ack_returns_404_never_502() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        let app = build_xshipping_router(state.clone());
+
+        state
+            .op
+            .write(
+                "xshipping/staging/test/bind_yodel/inbox/race.xml",
+                "<ack>RACE</ack>",
+            )
+            .await
+            .unwrap();
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/race.xml?env=test")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let etag = get_res
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mk_req = || {
+            Request::builder()
+                .method("POST")
+                .uri("/internal/v1/xshipping/inbound/files/bind_yodel/ack")
+                .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "env": "test",
+                        "key": "race.xml",
+                        "expected_etag": etag
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        let (r1, r2) = tokio::join!(app.clone().oneshot(mk_req()), app.clone().oneshot(mk_req()));
+        let s1 = r1.unwrap().status();
+        let s2 = r2.unwrap().status();
+        assert_ne!(s1, StatusCode::BAD_GATEWAY);
+        assert_ne!(s2, StatusCode::BAD_GATEWAY);
+        assert!(
+            s1 == StatusCode::OK || s2 == StatusCode::OK,
+            "at least one concurrent ack must succeed, got ({s1}, {s2})"
+        );
+
+        // Subsequent ACK on already-moved file returns 404 FILE_NOT_FOUND
+        let r3 = app.oneshot(mk_req()).await.unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_FOUND);
     }
 }

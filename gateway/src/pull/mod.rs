@@ -1,4 +1,4 @@
-use crate::auth::acl::normalize_s3_prefix;
+use crate::auth::acl::{is_reserved_xshipping_s3_prefix, normalize_s3_prefix};
 use crate::config::DeliveryConfig;
 use crate::db::models::{AuditEvent, Protocol, PullSchedule};
 use crate::db::XsqldClient;
@@ -133,12 +133,40 @@ pub async fn run_pull_and_maintenance_worker(cfg: DeliveryConfig, db: XsqldClien
     }
 }
 
+pub(crate) fn validate_pull_s3_prefix(raw: &str, schedule_name: &str) -> Result<String> {
+    if raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
+        return Err(anyhow!(
+            "invalid s3_prefix '{}' for pull schedule '{}'",
+            raw,
+            schedule_name
+        ));
+    }
+    let prefix = normalize_s3_prefix(raw);
+    if prefix.is_empty() || prefix.split('/').any(|seg| seg == "..") {
+        return Err(anyhow!(
+            "invalid s3_prefix '{}' for pull schedule '{}'",
+            raw,
+            schedule_name
+        ));
+    }
+    if is_reserved_xshipping_s3_prefix(&prefix) {
+        return Err(anyhow!(
+            "s3_prefix '{}' is in reserved xshipping/ namespace for pull schedule '{}'",
+            raw,
+            schedule_name
+        ));
+    }
+    Ok(prefix)
+}
+
 async fn execute_pull(
     db: &XsqldClient,
     op: &Operator,
     policy: &OutboundPolicy,
     sched: &PullSchedule,
 ) -> Result<usize> {
+    let prefix = validate_pull_s3_prefix(&sched.s3_prefix, &sched.name)?;
+
     let target = db
         .get_delivery_target(&sched.target_id)
         .await?
@@ -146,18 +174,6 @@ async fn execute_pull(
 
     if !target.enabled {
         return Err(anyhow!("pull target '{}' is disabled", target.name));
-    }
-
-    let prefix = normalize_s3_prefix(&sched.s3_prefix);
-    if prefix.is_empty()
-        || prefix.contains('\\')
-        || prefix.split('/').any(|seg| seg == "..")
-    {
-        return Err(anyhow!(
-            "invalid s3_prefix '{}' for pull schedule '{}'",
-            sched.s3_prefix,
-            sched.name
-        ));
     }
 
     let target_name = target.name.clone();
@@ -256,4 +272,36 @@ async fn execute_pull(
     };
 
     Ok(pulled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pull_schedule_rejects_reserved_xshipping_s3_prefix() {
+        for bad in [
+            "xshipping",
+            "xshipping/",
+            "/xshipping/prod/live/bind_1/inbox",
+            "XShipping/staging/test",
+            "partners/../other",
+            "partners\\a",
+            "",
+        ] {
+            assert!(
+                validate_pull_s3_prefix(bad, "sched1").is_err(),
+                "expected pull s3_prefix {:?} to be rejected",
+                bad
+            );
+        }
+        assert_eq!(
+            validate_pull_s3_prefix("partners/a/in", "sched1").unwrap(),
+            "partners/a/in/"
+        );
+        assert_eq!(
+            validate_pull_s3_prefix("xshipping_archive/in", "sched1").unwrap(),
+            "xshipping_archive/in/"
+        );
+    }
 }

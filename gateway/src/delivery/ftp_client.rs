@@ -1,16 +1,18 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::{DeliveryTarget, Protocol};
-use crate::delivery::archive::{maybe_decompress_by_filename, MAX_DECOMPRESSED_BYTES};
+use crate::delivery::archive::{maybe_decompress_by_filename_async, MAX_DECOMPRESSED_BYTES};
 use crate::delivery::net_guard::{
     is_safe_remote_filename, resolve_and_validate_strict_ssrf, resolve_and_validate_target,
     select_pinned_addr, validate_remote_path_segment_list, OutboundPolicy,
 };
 use crate::delivery::sftp_client::PulledFileRecord;
 use crate::delivery::xshipping_types::{
-    build_seen_set, build_temp_rel_path, guess_content_type, is_ignorable_remote_ack_filename,
+    build_seen_set, build_temp_rel_path, estimate_pulled_ack_entry_json_bytes,
+    filter_and_sort_remote_ack_candidates, guess_content_type, is_ignorable_remote_ack_filename,
     join_validated_remote, validate_manifest_remote_dir, validate_remote_file_path,
     OutboundAckRemoteReply, OutboundConnCreds, OutboundPullAckReply, OutboundPushOptions,
-    OutboundPushReply, PulledAckFile, SeenRemoteFile,
+    OutboundPushReply, PulledAckFile, RemoteAckCandidate, SeenRemoteFile,
+    MAX_PULL_ACK_RESPONSE_BYTES, XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -20,6 +22,7 @@ use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
@@ -439,11 +442,27 @@ async fn open_xshipping_ftp_session(
         ));
     }
 
-    let addrs = resolve_and_validate_strict_ssrf(&creds.host, creds.port, "target")
+    let addr = if let Some(ref pre_addrs) = creds.resolved_target_addrs {
+        select_pinned_addr(pre_addrs, "target").map_err(|e| (e.retryable, e.code, e.message))?
+    } else {
+        let addrs = timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            resolve_and_validate_strict_ssrf(&creds.host, creds.port, "target"),
+        )
         .await
+        .map_err(|_| {
+            (
+                true,
+                "DNS_RESOLVE_TIMEOUT",
+                format!(
+                    "DNS resolve exceeded {}s timeout",
+                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                ),
+            )
+        })?
         .map_err(|e| (e.retryable, e.code, e.message))?;
-    let addr = select_pinned_addr(&addrs, "target")
-        .map_err(|e| (e.retryable, e.code, e.message))?;
+        select_pinned_addr(&addrs, "target").map_err(|e| (e.retryable, e.code, e.message))?
+    };
 
     let sni_host = creds
         .host
@@ -455,39 +474,97 @@ async fn open_xshipping_ftp_session(
         let tls_cfg = build_ftps_tls_config(creds.tls_max_version.as_deref())
             .map_err(|e| (false, "FTPS_TLS_CONFIG_INVALID", e.to_string()))?;
         let connector = AsyncRustlsConnector::from(TlsConnector::from(tls_cfg));
-        let tcp = TcpStream::connect(addr)
+        let tcp = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, TcpStream::connect(addr))
             .await
-            .map_err(|e| (true, "TCP_CONNECT_FAILED", format!("TCP connect failed: {e}")))?;
-        AsyncRustlsFtpStream::connect_secure_implicit_with_stream(tcp, connector, sni_host)
-            .await
-            .map_err(|e| {
+            .map_err(|_| {
                 (
                     true,
-                    "FTPS_IMPLICIT_HANDSHAKE_FAILED",
-                    format!("FTPS implicit TLS handshake failed: {e}"),
+                    "TCP_CONNECT_TIMEOUT",
+                    format!(
+                        "TCP connect exceeded {}s timeout",
+                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                    ),
                 )
             })?
-    } else {
-        let tcp = TcpStream::connect(addr)
-            .await
             .map_err(|e| (true, "TCP_CONNECT_FAILED", format!("TCP connect failed: {e}")))?;
-        let stream = AsyncRustlsFtpStream::connect_with_stream(tcp)
+        timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            AsyncRustlsFtpStream::connect_secure_implicit_with_stream(tcp, connector, sni_host),
+        )
+        .await
+        .map_err(|_| {
+            (
+                true,
+                "FTPS_IMPLICIT_HANDSHAKE_TIMEOUT",
+                format!(
+                    "FTPS implicit TLS handshake exceeded {}s timeout",
+                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| {
+            (
+                true,
+                "FTPS_IMPLICIT_HANDSHAKE_FAILED",
+                format!("FTPS implicit TLS handshake failed: {e}"),
+            )
+        })?
+    } else {
+        let tcp = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, TcpStream::connect(addr))
             .await
-            .map_err(|e| (true, "FTP_CONNECT_FAILED", format!("FTP connect failed: {e}")))?;
+            .map_err(|_| {
+                (
+                    true,
+                    "TCP_CONNECT_TIMEOUT",
+                    format!(
+                        "TCP connect exceeded {}s timeout",
+                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                    ),
+                )
+            })?
+            .map_err(|e| (true, "TCP_CONNECT_FAILED", format!("TCP connect failed: {e}")))?;
+        let stream = timeout(
+            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            AsyncRustlsFtpStream::connect_with_stream(tcp),
+        )
+        .await
+        .map_err(|_| {
+            (
+                true,
+                "FTP_CONNECT_TIMEOUT",
+                format!(
+                    "FTP connect banner exceeded {}s timeout",
+                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| (true, "FTP_CONNECT_FAILED", format!("FTP connect failed: {e}")))?;
         if use_tls {
             let tls_cfg = build_ftps_tls_config(creds.tls_max_version.as_deref())
                 .map_err(|e| (false, "FTPS_TLS_CONFIG_INVALID", e.to_string()))?;
             let connector = AsyncRustlsConnector::from(TlsConnector::from(tls_cfg));
-            stream
-                .into_secure(connector, sni_host)
-                .await
-                .map_err(|e| {
-                    (
-                        true,
-                        "FTPS_HANDSHAKE_FAILED",
-                        format!("FTPS explicit TLS handshake failed: {e}"),
-                    )
-                })?
+            timeout(
+                XSHIPPING_CONNECT_STEP_TIMEOUT,
+                stream.into_secure(connector, sni_host),
+            )
+            .await
+            .map_err(|_| {
+                (
+                    true,
+                    "FTPS_HANDSHAKE_TIMEOUT",
+                    format!(
+                        "FTPS explicit TLS handshake exceeded {}s timeout",
+                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                    ),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    true,
+                    "FTPS_HANDSHAKE_FAILED",
+                    format!("FTPS explicit TLS handshake failed: {e}"),
+                )
+            })?
         } else {
             stream
         }
@@ -504,12 +581,38 @@ async fn open_xshipping_ftp_session(
             "password is required for FTPS/FTP authentication".to_string(),
         )
     })?;
-    ftp.login(creds.username.as_str(), password)
-        .await
-        .map_err(|e| (false, "FTP_AUTH_REJECTED", format!("FTP login failed: {e}")))?;
-    ftp.transfer_type(FileType::Binary)
-        .await
-        .map_err(|e| (true, "FTP_TYPE_FAILED", format!("FTP TYPE I failed: {e}")))?;
+    timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        ftp.login(creds.username.as_str(), password),
+    )
+    .await
+    .map_err(|_| {
+        (
+            true,
+            "FTP_AUTH_TIMEOUT",
+            format!(
+                "FTP login exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| (false, "FTP_AUTH_REJECTED", format!("FTP login failed: {e}")))?;
+    timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        ftp.transfer_type(FileType::Binary),
+    )
+    .await
+    .map_err(|_| {
+        (
+            true,
+            "FTP_TYPE_TIMEOUT",
+            format!(
+                "FTP TYPE I exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| (true, "FTP_TYPE_FAILED", format!("FTP TYPE I failed: {e}")))?;
     Ok(ftp)
 }
 
@@ -536,6 +639,7 @@ pub async fn ftp_split_rename(
     ftp: &mut AsyncRustlsFtpStream,
     from: &str,
     to: &str,
+    entered_uncertain_phase: Option<&AtomicBool>,
 ) -> std::result::Result<(), (&'static str, bool, Option<&'static str>, &'static str, String)> {
     if let Err(e) = ftp
         .custom_command(format!("RNFR {from}"), &[Status::RequestFilePending])
@@ -548,6 +652,9 @@ pub async fn ftp_split_rename(
             "FTP_RNFR_FAILED",
             format!("FTP RNFR '{from}' failed: {e}"),
         ));
+    }
+    if let Some(flag) = entered_uncertain_phase {
+        flag.store(true, Ordering::Release);
     }
     if let Err(e) = ftp
         .custom_command(
@@ -573,6 +680,7 @@ pub async fn xshipping_push_ftp(
     opts: &OutboundPushOptions,
     plain_bytes: &[u8],
     t0: Instant,
+    entered_uncertain_phase: Arc<AtomicBool>,
 ) -> OutboundPushReply {
     let mut ftp = match open_xshipping_ftp_session(creds, use_tls).await {
         Ok(s) => s,
@@ -618,6 +726,10 @@ pub async fn xshipping_push_ftp(
     };
 
     // 2. Upload bytes (suppaftp put_file verifies 226/250 transfer completion and returns written bytes)
+    if !opts.atomic_rename {
+        // Non-atomic direct write touches the final target immediately upon STOR
+        entered_uncertain_phase.store(true, Ordering::Release);
+    }
     let write_fail_phase = if opts.atomic_rename {
         "before_rename"
     } else {
@@ -713,8 +825,13 @@ pub async fn xshipping_push_ftp(
 
     // 3. Guard I2(3): Split RNFR (`before_rename`) vs RNTO (`during_or_after_rename`)
     if opts.atomic_rename {
-        if let Err((phase, retryable, outcome, code, msg)) =
-            ftp_split_rename(&mut ftp, &upload_name, &opts.filename).await
+        if let Err((phase, retryable, outcome, code, msg)) = ftp_split_rename(
+            &mut ftp,
+            &upload_name,
+            &opts.filename,
+            Some(entered_uncertain_phase.as_ref()),
+        )
+        .await
         {
             if phase == "before_rename" {
                 let _ = ftp.rm(&upload_name).await;
@@ -728,12 +845,14 @@ pub async fn xshipping_push_ftp(
     OutboundPushReply::ok(plain_bytes.len() as u64, t0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn xshipping_pull_ack_ftp(
     creds: &OutboundConnCreds,
     use_tls: bool,
     remote_dir: &str,
     seen_files: &[SeenRemoteFile],
     min_age_secs: u64,
+    max_age_secs: u64,
     max_files: usize,
     max_file_bytes: usize,
 ) -> OutboundPullAckReply {
@@ -762,19 +881,8 @@ pub async fn xshipping_pull_ack_ftp(
         }
     };
 
-    let seen_set = build_seen_set(seen_files);
-    let now_ms = Utc::now().timestamp_millis();
-    let min_age_ms = (min_age_secs.max(30) as i64).saturating_mul(1000);
-
-    let mut files = Vec::new();
-    let mut skipped_seen = 0usize;
-    let mut skipped_fresh = 0usize;
-    let mut chunk = vec![0u8; 64 * 1024];
-
+    let mut discovered = Vec::new();
     for raw_name in names {
-        if files.len() >= max_files {
-            break;
-        }
         let trimmed_raw = raw_name.trim_end_matches(['\r', '\n']);
         if trimmed_raw.contains('\\') || trimmed_raw.split('/').any(|seg| seg == "..") {
             continue;
@@ -808,17 +916,44 @@ pub async fn xshipping_pull_ack_ftp(
         };
 
         let remote_path = join_validated_remote(&dir, &name);
-        if mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < min_age_ms {
-            skipped_fresh += 1;
-            continue;
+        discovered.push(RemoteAckCandidate {
+            remote_path,
+            filename: name,
+            size_bytes: size,
+            mtime_ms,
+        });
+    }
+
+    let seen_set = build_seen_set(seen_files);
+    let now_ms = Utc::now().timestamp_millis();
+    let (candidates, skipped_seen, skipped_fresh) = filter_and_sort_remote_ack_candidates(
+        discovered,
+        &seen_set,
+        now_ms,
+        min_age_secs,
+        max_age_secs,
+    );
+
+    let mut files = Vec::new();
+    let mut cumulative_response_bytes = 256usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+
+    for cand in candidates {
+        if files.len() >= max_files {
+            break;
         }
-        if seen_set.contains(&(remote_path.clone(), size, mtime_ms)) {
-            skipped_seen += 1;
-            continue;
+        if !files.is_empty() && cumulative_response_bytes >= MAX_PULL_ACK_RESPONSE_BYTES {
+            break;
         }
+        let RemoteAckCandidate {
+            remote_path,
+            filename: name,
+            size_bytes: size,
+            mtime_ms,
+        } = cand;
 
         if size as usize > MAX_DECOMPRESSED_BYTES {
-            files.push(PulledAckFile {
+            let item = PulledAckFile {
                 remote_path,
                 filename: name,
                 size_bytes: size,
@@ -828,7 +963,16 @@ pub async fn xshipping_pull_ack_ftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
-            });
+            };
+            let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
+            if !files.is_empty()
+                && cumulative_response_bytes.saturating_add(item_bytes)
+                    > MAX_PULL_ACK_RESPONSE_BYTES
+            {
+                break;
+            }
+            cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
+            files.push(item);
             continue;
         }
 
@@ -868,8 +1012,8 @@ pub async fn xshipping_pull_ack_ftp(
             );
             continue;
         }
-        if exceeded_download_cap {
-            files.push(PulledAckFile {
+        let item = if exceeded_download_cap {
+            PulledAckFile {
                 remote_path,
                 filename: name,
                 size_bytes: size,
@@ -879,43 +1023,40 @@ pub async fn xshipping_pull_ack_ftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
-            });
-            continue;
-        }
-
-        match maybe_decompress_by_filename(&name, &raw_bytes, true) {
-            Ok((effective_name, plain)) => {
-                let raw_size_bytes = plain.len() as u64;
-                let raw_sha256 = hex::encode(Sha256::digest(&plain));
-                let content_type = Some(guess_content_type(&effective_name).to_string());
-                if plain.len() > max_file_bytes {
-                    files.push(PulledAckFile {
-                        remote_path,
-                        filename: effective_name,
-                        size_bytes: size,
-                        mtime_ms,
-                        content_type,
-                        content_base64: None,
-                        raw_size_bytes,
-                        raw_sha256,
-                        too_large: true,
-                    });
-                } else {
-                    files.push(PulledAckFile {
-                        remote_path,
-                        filename: effective_name,
-                        size_bytes: size,
-                        mtime_ms,
-                        content_type,
-                        content_base64: Some(B64.encode(&plain)),
-                        raw_size_bytes,
-                        raw_sha256,
-                        too_large: false,
-                    });
-                }
             }
-            Err(_) => {
-                files.push(PulledAckFile {
+        } else {
+            match maybe_decompress_by_filename_async(name.clone(), raw_bytes, true).await {
+                Ok((effective_name, plain)) => {
+                    let raw_size_bytes = plain.len() as u64;
+                    let raw_sha256 = hex::encode(Sha256::digest(&plain));
+                    let content_type = Some(guess_content_type(&effective_name).to_string());
+                    if plain.len() > max_file_bytes {
+                        PulledAckFile {
+                            remote_path,
+                            filename: effective_name,
+                            size_bytes: size,
+                            mtime_ms,
+                            content_type,
+                            content_base64: None,
+                            raw_size_bytes,
+                            raw_sha256,
+                            too_large: true,
+                        }
+                    } else {
+                        PulledAckFile {
+                            remote_path,
+                            filename: effective_name,
+                            size_bytes: size,
+                            mtime_ms,
+                            content_type,
+                            content_base64: Some(B64.encode(&plain)),
+                            raw_size_bytes,
+                            raw_sha256,
+                            too_large: false,
+                        }
+                    }
+                }
+                Err(_) => PulledAckFile {
                     remote_path,
                     filename: name,
                     size_bytes: size,
@@ -925,9 +1066,18 @@ pub async fn xshipping_pull_ack_ftp(
                     raw_size_bytes: size,
                     raw_sha256: String::new(),
                     too_large: true,
-                });
+                },
             }
+        };
+
+        let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
+        if !files.is_empty()
+            && cumulative_response_bytes.saturating_add(item_bytes) > MAX_PULL_ACK_RESPONSE_BYTES
+        {
+            break;
         }
+        cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
+        files.push(item);
     }
 
     let _ = ftp.quit().await;
@@ -997,7 +1147,7 @@ pub async fn xshipping_ack_remote_ftp(
                 return OutboundAckRemoteReply::err("FTP_CWD_FAILED", msg);
             }
             let dest = join_validated_remote(&arch_dir, &filename);
-            match ftp_split_rename(&mut ftp, &full_path, &dest).await {
+            match ftp_split_rename(&mut ftp, &full_path, &dest, None).await {
                 Ok(()) => OutboundAckRemoteReply {
                     ok: true,
                     action: Some("moved_archive".to_string()),
@@ -1066,6 +1216,7 @@ mod tests {
         let creds = OutboundConnCreds {
             host: "1.1.1.1".into(),
             port: 21,
+            resolved_target_addrs: None,
             host_key_sha256: String::new(),
             ftps_implicit: false,
             tls_max_version: None,
@@ -1085,8 +1236,10 @@ mod tests {
             attempt_token: "tok".into(),
             attempt_no: 1,
         };
-        let reply = xshipping_push_ftp(&creds, true, &opts, b"hi", Instant::now()).await;
+        let uncertain = Arc::new(AtomicBool::new(false));
+        let reply = xshipping_push_ftp(&creds, true, &opts, b"hi", Instant::now(), uncertain.clone()).await;
         assert!(!reply.ok);
+        assert!(!uncertain.load(Ordering::Acquire));
         assert_eq!(reply.phase, "before_rename");
         assert!(!reply.retryable);
         assert_eq!(reply.error_code.as_deref(), Some("PROXY_UNSUPPORTED_FOR_FTPS"));
@@ -1109,12 +1262,14 @@ mod tests {
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut ftp = AsyncRustlsFtpStream::connect_with_stream(tcp).await.unwrap();
-        let err = ftp_split_rename(&mut ftp, ".tmp", "final.txt")
+        let uncertain1 = AtomicBool::new(false);
+        let err = ftp_split_rename(&mut ftp, ".tmp", "final.txt", Some(&uncertain1))
             .await
             .unwrap_err();
         assert_eq!(err.0, "before_rename");
         assert!(err.1);
         assert_eq!(err.3, "FTP_RNFR_FAILED");
+        assert!(!uncertain1.load(Ordering::Acquire));
         server_rnfr_fail.await.unwrap();
 
         // Case 2: RNFR succeeds (350) then RNTO fails (550) -> must report `during_or_after_rename` & retryable=false
@@ -1136,13 +1291,15 @@ mod tests {
         });
         let tcp2 = TcpStream::connect(addr2).await.unwrap();
         let mut ftp2 = AsyncRustlsFtpStream::connect_with_stream(tcp2).await.unwrap();
-        let err2 = ftp_split_rename(&mut ftp2, ".tmp", "final.txt")
+        let uncertain2 = AtomicBool::new(false);
+        let err2 = ftp_split_rename(&mut ftp2, ".tmp", "final.txt", Some(&uncertain2))
             .await
             .unwrap_err();
         assert_eq!(err2.0, "during_or_after_rename");
         assert!(!err2.1);
         assert_eq!(err2.2, Some("rename_uncertain"));
         assert_eq!(err2.3, "FTP_RNTO_FAILED");
+        assert!(uncertain2.load(Ordering::Acquire));
         server_rnto_fail.await.unwrap();
     }
 }

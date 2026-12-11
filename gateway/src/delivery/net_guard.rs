@@ -60,7 +60,7 @@ pub fn validate_remote_path_segment_list(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -597,6 +597,15 @@ pub async fn connect_via_socks5h(
     let target_addrs =
         resolve_and_validate_strict_ssrf(clean_target_lookup, target_port, "target").await?;
     let pinned_target = select_pinned_addr(&target_addrs, "target")?;
+    connect_via_socks5h_pinned(proxy_url, proxy_user, proxy_pass, pinned_target).await
+}
+
+pub async fn connect_via_socks5h_pinned(
+    proxy_url: &str,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+    pinned_target: SocketAddr,
+) -> std::result::Result<(TcpStream, SocketAddr), SsrfConnectError> {
     let connect_req = build_socks5_connect_request(pinned_target)?;
 
     let (proxy_host, proxy_port) = parse_proxy_host_port(proxy_url).map_err(|m| SsrfConnectError {

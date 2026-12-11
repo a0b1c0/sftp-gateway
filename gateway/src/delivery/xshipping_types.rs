@@ -1,11 +1,86 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::time::Instant;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 pub const MAX_OUTBOUND_PLAINTEXT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ACK_PLAINTEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_HARD_OUTBOUND_TIMEOUT_MS: u64 = 35_000;
+pub const XSHIPPING_CONNECT_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_PULL_ACK_MAX_AGE_SECS: u64 = 15 * 86_400;
+pub const MIN_PULL_ACK_MAX_AGE_SECS: u64 = 3_600;
+pub const MAX_PULL_ACK_MAX_AGE_SECS: u64 = 90 * 86_400;
+pub const MAX_PULL_ACK_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAckCandidate {
+    pub remote_path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub mtime_ms: i64,
+}
+
+/// Filter discovered remote ACK candidates by `min_age_secs` (freshness), `max_age_secs`
+/// (ignore ancient files when `mtime_ms > 0`), and `seen_set`, then sort newest-first
+/// (`mtime_ms DESC`, tie-broken by `remote_path ASC`) before downloading.
+pub fn filter_and_sort_remote_ack_candidates(
+    candidates: Vec<RemoteAckCandidate>,
+    seen_set: &HashSet<(String, u64, i64)>,
+    now_ms: i64,
+    min_age_secs: u64,
+    max_age_secs: u64,
+) -> (Vec<RemoteAckCandidate>, usize, usize) {
+    let min_age_ms = (min_age_secs.max(30) as i64).saturating_mul(1000);
+    let max_age_ms = (max_age_secs.clamp(MIN_PULL_ACK_MAX_AGE_SECS, MAX_PULL_ACK_MAX_AGE_SECS)
+        as i64)
+        .saturating_mul(1000);
+
+    let mut eligible = Vec::new();
+    let mut skipped_seen = 0usize;
+    let mut skipped_fresh = 0usize;
+
+    for c in candidates {
+        if c.size_bytes == 0 {
+            continue;
+        }
+        if c.mtime_ms > 0 {
+            let age_ms = now_ms.saturating_sub(c.mtime_ms);
+            if age_ms < min_age_ms {
+                skipped_fresh += 1;
+                continue;
+            }
+            if age_ms > max_age_ms {
+                continue;
+            }
+        }
+        if seen_set.contains(&(c.remote_path.clone(), c.size_bytes, c.mtime_ms)) {
+            skipped_seen += 1;
+            continue;
+        }
+        eligible.push(c);
+    }
+
+    eligible.sort_by(|a, b| {
+        b.mtime_ms
+            .cmp(&a.mtime_ms)
+            .then_with(|| a.remote_path.cmp(&b.remote_path))
+    });
+
+    (eligible, skipped_seen, skipped_fresh)
+}
+
+/// Estimate the serialized JSON byte footprint of a `PulledAckFile` entry so `pull-ack`
+/// stays well below Xshipping's 16 MiB response cap (`MAX_PULL_ACK_RESPONSE_BYTES = 10 MiB`).
+pub fn estimate_pulled_ack_entry_json_bytes(file: &PulledAckFile) -> usize {
+    const JSON_FIELD_OVERHEAD: usize = 256;
+    JSON_FIELD_OVERHEAD
+        .saturating_add(file.remote_path.len())
+        .saturating_add(file.filename.len())
+        .saturating_add(file.raw_sha256.len())
+        .saturating_add(file.content_type.as_deref().map_or(0, str::len))
+        .saturating_add(file.content_base64.as_deref().map_or(0, str::len))
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SeenRemoteFile {
@@ -23,6 +98,7 @@ pub fn build_seen_set(seen: &[SeenRemoteFile]) -> HashSet<(String, u64, i64)> {
 pub struct OutboundConnCreds {
     pub host: String,
     pub port: u16,
+    pub resolved_target_addrs: Option<Vec<SocketAddr>>,
     pub host_key_sha256: String,
     pub ftps_implicit: bool,
     pub tls_max_version: Option<String>,
@@ -340,5 +416,113 @@ mod tests {
         );
         assert!(validate_manifest_remote_dir("relative/path").is_err());
         assert!(validate_manifest_remote_dir("/in/../out").is_err());
+    }
+
+    #[test]
+    fn test_filter_sort_remote_ack_candidates_and_response_byte_budget() {
+        let now_ms: i64 = 1_800_000_000_000;
+        let seen = build_seen_set(&[SeenRemoteFile {
+            remote_path: "/out/seen.xml".into(),
+            size_bytes: 100,
+            mtime_ms: now_ms - 120_000,
+        }]);
+        let candidates = vec![
+            // Older than 15 days -> filtered out
+            RemoteAckCandidate {
+                remote_path: "/out/ancient.xml".into(),
+                filename: "ancient.xml".into(),
+                size_bytes: 100,
+                mtime_ms: now_ms - (16 * 86_400 * 1000),
+            },
+            // Too fresh (< 30s) -> skipped_fresh
+            RemoteAckCandidate {
+                remote_path: "/out/fresh.xml".into(),
+                filename: "fresh.xml".into(),
+                size_bytes: 100,
+                mtime_ms: now_ms - 10_000,
+            },
+            // Already seen -> skipped_seen
+            RemoteAckCandidate {
+                remote_path: "/out/seen.xml".into(),
+                filename: "seen.xml".into(),
+                size_bytes: 100,
+                mtime_ms: now_ms - 120_000,
+            },
+            // Eligible older
+            RemoteAckCandidate {
+                remote_path: "/out/mid.xml".into(),
+                filename: "mid.xml".into(),
+                size_bytes: 100,
+                mtime_ms: now_ms - 600_000,
+            },
+            // Eligible newest tie B
+            RemoteAckCandidate {
+                remote_path: "/out/new_b.xml".into(),
+                filename: "new_b.xml".into(),
+                size_bytes: 100,
+                mtime_ms: now_ms - 60_000,
+            },
+            // Eligible newest tie A (must sort before B)
+            RemoteAckCandidate {
+                remote_path: "/out/new_a.xml".into(),
+                filename: "new_a.xml".into(),
+                size_bytes: 100,
+                mtime_ms: now_ms - 60_000,
+            },
+            // Unknown mtime (0) -> not filtered by age, sorts after positive mtimes
+            RemoteAckCandidate {
+                remote_path: "/out/unknown_mtime.xml".into(),
+                filename: "unknown_mtime.xml".into(),
+                size_bytes: 100,
+                mtime_ms: 0,
+            },
+        ];
+
+        let (sorted, skipped_seen, skipped_fresh) = filter_and_sort_remote_ack_candidates(
+            candidates,
+            &seen,
+            now_ms,
+            30,
+            DEFAULT_PULL_ACK_MAX_AGE_SECS,
+        );
+        assert_eq!(skipped_seen, 1);
+        assert_eq!(skipped_fresh, 1);
+        let paths: Vec<&str> = sorted.iter().map(|c| c.remote_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/out/new_a.xml",
+                "/out/new_b.xml",
+                "/out/mid.xml",
+                "/out/unknown_mtime.xml"
+            ]
+        );
+
+        // Verify cumulative 10 MiB budget caps 2 MiB base64 (~2.67 MiB) files at 3 files (< 10 MiB)
+        let b64_2mib = "A".repeat((MAX_ACK_PLAINTEXT_BYTES / 3 + 1) * 4);
+        let sample = PulledAckFile {
+            remote_path: "/out/big.xml".into(),
+            filename: "big.xml".into(),
+            size_bytes: MAX_ACK_PLAINTEXT_BYTES as u64,
+            mtime_ms: now_ms - 60_000,
+            content_type: Some("application/xml".into()),
+            content_base64: Some(b64_2mib),
+            raw_size_bytes: MAX_ACK_PLAINTEXT_BYTES as u64,
+            raw_sha256: "0".repeat(64),
+            too_large: false,
+        };
+        let entry_bytes = estimate_pulled_ack_entry_json_bytes(&sample);
+        assert!(entry_bytes > 2_700_000 && entry_bytes < 3_000_000);
+        let mut total = 256usize;
+        let mut accepted = 0usize;
+        for _ in 0..20 {
+            if accepted > 0 && total.saturating_add(entry_bytes) > MAX_PULL_ACK_RESPONSE_BYTES {
+                break;
+            }
+            total = total.saturating_add(entry_bytes);
+            accepted += 1;
+        }
+        assert_eq!(accepted, 3);
+        assert!(total <= MAX_PULL_ACK_RESPONSE_BYTES);
     }
 }

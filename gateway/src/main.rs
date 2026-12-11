@@ -405,33 +405,73 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Graceful shutdown: stop accepting new connections and allow in-flight :8443 requests up to 40s
+    // Graceful shutdown: stop accepting new connections and concurrently drain
+    // :8443 HTTPS + SFTP/FTP protocol servers within the drain_timeout window.
     startup_ready.store(false, Ordering::Release);
     let _ = shutdown_tx.send(true);
 
-    if let Some(rh) = reload_handle {
-        let wait_window = drain_timeout + Duration::from_secs(2);
-        match tokio::time::timeout(wait_window, rh).await {
-            Ok(Ok(Ok(()))) => {
-                tracing::info!(":8443 server drained cleanly");
-            }
-            Ok(Ok(Err(e))) => {
-                tracing::warn!(error = %e, ":8443 server returned error during shutdown");
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, ":8443 server task join error during shutdown");
-            }
-            Err(_) => {
-                tracing::warn!(":8443 server did not finish within drain timeout");
-            }
-        }
-    }
+    let wait_window = drain_timeout + Duration::from_secs(2);
+    drain_servers_on_shutdown(reload_handle, &mut critical_tasks, wait_window).await;
 
     critical_tasks.abort_all();
     for h in handles {
         h.abort();
     }
     exit_res
+}
+
+async fn drain_servers_on_shutdown(
+    reload_handle: Option<tokio::task::JoinHandle<Result<()>>>,
+    critical_tasks: &mut JoinSet<(&'static str, Result<()>)>,
+    wait_window: Duration,
+) {
+    let reload_fut = async {
+        if let Some(rh) = reload_handle {
+            match rh.await {
+                Ok(Ok(())) => {
+                    tracing::info!(":8443 server drained cleanly");
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, ":8443 server returned error during shutdown");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ":8443 server task join error during shutdown");
+                }
+            }
+        }
+    };
+    let critical_fut = async {
+        while let Some(joined) = critical_tasks.join_next().await {
+            match joined {
+                Ok((name, Ok(()))) => {
+                    tracing::info!(server = name, "protocol server drained cleanly");
+                }
+                Ok((name, Err(e))) => {
+                    tracing::warn!(
+                        server = name,
+                        error = %e,
+                        "protocol server returned error during shutdown"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "protocol server task join error during shutdown");
+                }
+            }
+        }
+    };
+
+    if tokio::time::timeout(wait_window, async {
+        tokio::join!(reload_fut, critical_fut);
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            wait_secs = wait_window.as_secs(),
+            remaining_critical = critical_tasks.len(),
+            "shutdown drain window elapsed; aborting remaining tasks"
+        );
+    }
 }
 
 async fn wait_for_os_shutdown_signal() {
@@ -480,4 +520,46 @@ fn parse_addr_port(addr: &str, default_port: u16) -> u16 {
     addr.rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .unwrap_or(default_port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_drain_servers_on_shutdown_waits_for_reload_and_critical_concurrently() {
+        let reload_done = Arc::new(AtomicBool::new(false));
+        let sftp_done = Arc::new(AtomicBool::new(false));
+        let ftp_done = Arc::new(AtomicBool::new(false));
+
+        let rd = reload_done.clone();
+        let reload_handle = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            rd.store(true, Ordering::Release);
+            Ok(())
+        }));
+
+        let mut critical: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
+        let sd = sftp_done.clone();
+        critical.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            sd.store(true, Ordering::Release);
+            ("sftp", Ok(()))
+        });
+        let fd = ftp_done.clone();
+        critical.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fd.store(true, Ordering::Release);
+            ("ftp", Ok(()))
+        });
+
+        let t0 = std::time::Instant::now();
+        drain_servers_on_shutdown(reload_handle, &mut critical, Duration::from_secs(2)).await;
+        assert!(reload_done.load(Ordering::Acquire));
+        assert!(sftp_done.load(Ordering::Acquire));
+        assert!(ftp_done.load(Ordering::Acquire));
+        assert!(critical.is_empty());
+        // Concurrent wait must finish in ~120ms, not sequentially (~300ms)
+        assert!(t0.elapsed() < Duration::from_millis(260));
+    }
 }

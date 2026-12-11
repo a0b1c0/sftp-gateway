@@ -256,6 +256,18 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+async fn wait_for_active_conns_drain(active_conns: &AtomicUsize, drained_notify: &Notify) {
+    loop {
+        let notified = drained_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if active_conns.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        notified.await;
+    }
+}
+
 /// Serves an Axum `Router` over `TcpListener` + `TlsAcceptor` with zero per-IP bans,
 /// zero 10s read timeout, and a bounded graceful shutdown drain window (default 40s).
 pub async fn serve_tls_with_graceful_drain(
@@ -347,14 +359,7 @@ pub async fn serve_tls_with_graceful_drain(
             drain_secs = drain_timeout.as_secs(),
             "draining active :8443 connections before shutdown"
         );
-        let drain_wait = async {
-            loop {
-                if active_conns.load(Ordering::Acquire) == 0 {
-                    break;
-                }
-                drained_notify.notified().await;
-            }
-        };
+        let drain_wait = wait_for_active_conns_drain(&active_conns, &drained_notify);
         if timeout(drain_timeout, drain_wait).await.is_err() {
             tracing::warn!(
                 remaining = active_conns.load(Ordering::Acquire),
@@ -583,9 +588,7 @@ mod tests {
                 });
             }
             drop(listener);
-            while active_c.load(Ordering::Acquire) > 0 {
-                drained_c.notified().await;
-            }
+            wait_for_active_conns_drain(&active_c, &drained_c).await;
         });
 
         let client = reqwest::Client::new();
@@ -609,5 +612,27 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_active_conns_drain_no_lost_wakeup() {
+        for _ in 0..50 {
+            let active = Arc::new(AtomicUsize::new(0));
+            let drained = Arc::new(Notify::new());
+            let guard = ActiveConnGuard::new(active.clone(), drained.clone());
+
+            let active_c = active.clone();
+            let drained_c = drained.clone();
+            let waiter = tokio::spawn(async move {
+                wait_for_active_conns_drain(&active_c, &drained_c).await;
+            });
+
+            // Drop guard concurrently with waiter registration — must NEVER hang
+            drop(guard);
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("wait_for_active_conns_drain lost wakeup!")
+                .unwrap();
+        }
     }
 }

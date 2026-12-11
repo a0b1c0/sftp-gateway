@@ -20,6 +20,7 @@ pub struct AuthService {
     db: XsqldClient,
     users: Arc<RwLock<HashMap<String, UserAccount>>>,
     ban_guard: IpBanGuard,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AuthService {
@@ -28,12 +29,15 @@ impl AuthService {
             db,
             users: Arc::new(RwLock::new(HashMap::new())),
             ban_guard: IpBanGuard::new(),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     /// Reload all users, path rules, and active IP bans from XSQLD into memory.
-    /// On error, the previous in-memory snapshot is preserved untouched.
+    /// Serialized by `reload_lock` so a slow periodic sync can never overwrite a newer
+    /// immediate revocation/upsert reload. On error, the previous in-memory snapshot is preserved.
     pub async fn reload_from_db(&self) -> Result<(usize, usize)> {
+        let _reload_guard = self.reload_lock.lock().await;
         let (user_list, bans) = tokio::try_join!(
             self.db.list_all_users_with_rules(),
             self.db.list_active_ip_bans()
@@ -516,5 +520,110 @@ mod tests {
             assert!(!auth.check_public_key_offered("alice", &pub_good, Some(disallowed_ip)));
         }
         assert!(auth.is_ip_banned(disallowed_ip));
+    }
+
+    #[tokio::test]
+    async fn test_reload_from_db_mutex_serializes_slow_sync_and_revocation() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+
+        let uid_b64 = B64.encode(Uuid::now_v7().as_bytes());
+        let user_queries = Arc::new(AtomicUsize::new(0));
+        let user_queries_c = user_queries.clone();
+        let app = Router::new().route(
+            "/v2/pipeline",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let uid_b64 = uid_b64.clone();
+                let uq = user_queries_c.clone();
+                async move {
+                    let sql = req["requests"][0]["stmt"]["sql"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if sql.contains("FROM users") {
+                        let call_no = uq.fetch_add(1, Ordering::SeqCst);
+                        if call_no == 0 {
+                            // Slow periodic sync snapshot: user is still enabled
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        }
+                        let enabled = if call_no == 0 { "1" } else { "0" };
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "ok",
+                                "response": {
+                                    "result": {
+                                        "cols": [
+                                            {"name": "id"},
+                                            {"name": "username"},
+                                            {"name": "enabled"},
+                                            {"name": "allowed_protocols"},
+                                            {"name": "password_hash"},
+                                            {"name": "ssh_public_keys"},
+                                            {"name": "allowed_ips"},
+                                            {"name": "managed_by"},
+                                            {"name": "managed_env"},
+                                            {"name": "external_binding_id"},
+                                            {"name": "fencing_revision"}
+                                        ],
+                                        "rows": [[
+                                            {"type": "blob", "base64": uid_b64},
+                                            {"type": "text", "value": "xs_stg_yodel"},
+                                            {"type": "integer", "value": enabled},
+                                            {"type": "text", "value": "sftp,ftps"},
+                                            {"type": "null"},
+                                            {"type": "text", "value": ""},
+                                            {"type": "text", "value": ""},
+                                            {"type": "text", "value": "xshipping"},
+                                            {"type": "text", "value": "staging"},
+                                            {"type": "text", "value": "bind_1"},
+                                            {"type": "integer", "value": "2"}
+                                        ]],
+                                        "affected_row_count": 0
+                                    }
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "results": [{
+                                "type": "ok",
+                                "response": {
+                                    "result": {
+                                        "cols": [],
+                                        "rows": [],
+                                        "affected_row_count": 0
+                                    }
+                                }
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = XsqldClient::new(&format!("http://{addr}"), "k", None).unwrap();
+        let auth = AuthService::new(db);
+
+        let a1 = auth.clone();
+        let slow_sync = tokio::spawn(async move { a1.reload_from_db().await.unwrap() });
+        // Give slow_sync a moment to acquire reload_lock and start its DB fetch
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let a2 = auth.clone();
+        let revocation_reload = tokio::spawn(async move { a2.reload_from_db().await.unwrap() });
+
+        let _ = slow_sync.await.unwrap();
+        let _ = revocation_reload.await.unwrap();
+
+        // Revocation reload MUST have serialized after slow_sync, leaving user disabled!
+        let cached = auth.get_cached_user("xs_stg_yodel").unwrap();
+        assert!(!cached.enabled);
+
+        srv.abort();
     }
 }
