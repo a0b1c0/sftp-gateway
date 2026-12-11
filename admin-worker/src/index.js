@@ -160,15 +160,44 @@ function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function htmlResp(html, status = 200, extraHeaders = {}) {
+function newCspNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function buildCspHeader(nonce) {
+  return [
+    "default-src 'none'",
+    `script-src 'nonce-${nonce}'`,
+    `style-src 'nonce-${nonce}'`,
+    "connect-src 'self'",
+    "img-src 'self' data:",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+function htmlResp(html, status = 200, extraHeaders = {}, cspNonce = "") {
+  const headers = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  };
+  if (cspNonce) {
+    headers["content-security-policy"] = buildCspHeader(cspNonce);
+  }
   return new Response(html, {
     status,
     headers: {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "x-frame-options": "DENY",
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
+      ...headers,
       ...extraHeaders,
     },
   });
@@ -641,12 +670,17 @@ export default {
       }
       if (authed) {
         const ports = await loadGatewayPorts(env);
+        const nonce = newCspNonce();
         return htmlResp(
           renderAppHtml({
             gatewayHost: env.GATEWAY_HOST || "your-gateway-host",
             bucketLabel: env.S3_BUCKET_LABEL || "your-bucket/sftp/",
             ports,
-          })
+            nonce,
+          }),
+          200,
+          {},
+          nonce
         );
       }
       const extraHeaders = {};
@@ -686,7 +720,17 @@ export default {
         () => ({ rows: [{ cnt: 0 }] })
       );
       const hasPasskeys = Number(rows?.[0]?.cnt || 0) > 0;
-      return htmlResp(renderLoginHtml({ hasPasskeys }), 200, extraHeaders);
+      const nonce = newCspNonce();
+      return htmlResp(
+        renderLoginHtml({
+          hasPasskeys,
+          gatewayHost: env.GATEWAY_HOST || "your-gateway-host",
+          nonce,
+        }),
+        200,
+        extraHeaders,
+        nonce
+      );
     }
 
     // Passkey login options (public)
@@ -1679,7 +1723,13 @@ export default {
         ]);
         const total = Number(cntRes.rows?.[0]?.total || 0);
         const bans = listRes.rows || [];
-        return json({ bans, total, truncated: total > bans.length });
+        return json({
+          bans,
+          total,
+          truncated: total > bans.length,
+          limit,
+          viewer_ip: clientIpOf(request),
+        });
       }
 
       if (pathname === "/api/ip-bans" && method === "POST") {
@@ -1740,6 +1790,7 @@ export default {
       // ---------------- Gateway Ports & UpCloud Firewall ----------------
       if (pathname === "/api/gateway-ports" && method === "GET") {
         const includeFirewall = url.searchParams.get("include_firewall") === "1";
+        const probeLive = url.searchParams.get("probe_live") === "1";
         const ports = await loadGatewayPorts(env);
         const cred = await loadUpcloudFirewallCred(env).catch(() => null);
         let managed_rules = null;
@@ -1752,12 +1803,33 @@ export default {
             managed_rules = [];
           }
         }
-        return json({
+        const payload = {
           ports,
           firewall_linked: Boolean(cred),
           managed_rules,
           firewall_error,
-        });
+        };
+        if (probeLive) {
+          let live_ports = null;
+          let live_verified = false;
+          let live_status = "unreachable";
+          try {
+            const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
+            if (r.ok) {
+              live_ports = r.data?.ports || null;
+              live_verified = Boolean(portsMatch(live_ports, ports));
+              live_status = live_verified ? "ready" : "mismatch";
+            } else if (r.data?.error) {
+              live_status = String(r.data.error);
+            }
+          } catch {
+            live_status = "unreachable";
+          }
+          payload.live_ports = live_ports;
+          payload.live_verified = live_verified;
+          payload.live_status = live_status;
+        }
+        return json(payload);
       }
 
       if (pathname === "/api/gateway-ports" && method === "PUT") {
@@ -1957,14 +2029,33 @@ export default {
         const rawSize = parseInt(url.searchParams.get("page_size") || "50", 10) || 50;
         const page_size = Math.min(100, Math.max(10, rawSize));
         const q = (url.searchParams.get("q") || "").trim().slice(0, 120);
+        const statusFilter = (url.searchParams.get("status") || "").trim().toLowerCase();
+        const protocolFilter = (url.searchParams.get("protocol") || "").trim().toLowerCase();
 
-        let whereSql = "";
-        let whereArgs = [];
+        const clauses = [];
+        const whereArgs = [];
         if (q) {
           const like = `%${q}%`;
-          whereSql = `WHERE protocol LIKE ? OR username LIKE ? OR action LIKE ? OR remote_ip LIKE ? OR path LIKE ? OR status LIKE ? OR detail LIKE ?`;
-          whereArgs = [like, like, like, like, like, like, like];
+          clauses.push(
+            "(protocol LIKE ? OR username LIKE ? OR action LIKE ? OR remote_ip LIKE ? OR path LIKE ? OR status LIKE ? OR detail LIKE ?)"
+          );
+          whereArgs.push(like, like, like, like, like, like, like);
         }
+        if (statusFilter === "ok") {
+          clauses.push("status = ?");
+          whereArgs.push("ok");
+        } else if (statusFilter === "error" || statusFilter === "fail") {
+          clauses.push("status != ?");
+          whereArgs.push("ok");
+        }
+        if (protocolFilter === "admin") {
+          clauses.push("protocol = ?");
+          whereArgs.push("admin");
+        } else if (protocolFilter === "partner") {
+          clauses.push("protocol != ?");
+          whereArgs.push("admin");
+        }
+        const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
         const cntRes = await xsqldQuery(
           env,

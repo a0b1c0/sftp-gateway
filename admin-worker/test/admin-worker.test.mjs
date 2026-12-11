@@ -9,6 +9,7 @@ import {
   validatePortConfig,
 } from "../src/upcloud.js";
 import worker, { validateS3Prefix, isReservedXshippingS3Path } from "../src/index.js";
+import { signSessionCookie } from "../src/crypto.js";
 import { renderAppHtml } from "../src/ui.js";
 
 test("validatePortConfig locks reload_port to 8443 and rejects changes", () => {
@@ -621,5 +622,424 @@ test("PUT /api/gateway-ports still rolls back DB when old process returns 503 ga
   } finally {
     globalThis.fetch = origFetch;
     globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("GET / emits strict per-request nonce CSP and zero inline event handlers for login and app pages", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    GATEWAY_HOST: "sftp.example.test",
+    S3_BUCKET_LABEL: "bucket/sftp/",
+  };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("FROM admin_passkeys")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: { result: { cols: [{ name: "cnt" }], rows: [[{ type: "integer", value: "1" }]] } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (
+      sql.includes("FROM app_secrets WHERE key = 'admin_auth'") ||
+      sql.includes("FROM gateway_settings WHERE key = 'ports'")
+    ) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+
+  function assertStrictCspAndMarkup(res, html, label) {
+    assert.equal(res.status, 200, `${label}: expected 200`);
+    const csp = res.headers.get("content-security-policy") || "";
+    const match = csp.match(
+      /^default-src 'none'; script-src 'nonce-([A-Za-z0-9+/=]+)'; style-src 'nonce-([A-Za-z0-9+/=]+)'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'$/
+    );
+    assert.ok(match, `${label}: CSP header did not match strict policy, got: ${csp}`);
+    assert.equal(match[1], match[2], `${label}: script-src and style-src nonces must match`);
+    const nonce = match[1];
+    assert.equal(Buffer.from(nonce, "base64").length, 16, `${label}: nonce must be 128-bit`);
+
+    const styleTags = [...html.matchAll(/<style\b[^>]*>/gi)].map((m) => m[0]);
+    const scriptTags = [...html.matchAll(/<script\b[^>]*>/gi)].map((m) => m[0]);
+    assert.ok(styleTags.length > 0, `${label}: expected at least one <style> tag`);
+    assert.ok(scriptTags.length > 0, `${label}: expected at least one <script> tag`);
+    for (const tag of [...styleTags, ...scriptTags]) {
+      assert.ok(
+        tag.includes(`nonce="${nonce}"`),
+        `${label}: tag missing matching CSP nonce="${nonce}": ${tag}`
+      );
+    }
+
+    const markupOnly = html
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+    assert.doesNotMatch(markupOnly, /\son[a-z]+\s*=/i, `${label}: inline event handler found in HTML markup`);
+    assert.doesNotMatch(html, /<[a-z][^>]*\son[a-z]+\s*=/i, `${label}: inline event handler found in HTML tag`);
+    return nonce;
+  }
+
+  try {
+    // 1. Unauthenticated GET / (login page) twice -> unique per-request nonces
+    const loginRes1 = await worker.fetch(new Request("https://admin.example.com/"), env, {});
+    const loginHtml1 = await loginRes1.text();
+    const loginNonce1 = assertStrictCspAndMarkup(loginRes1, loginHtml1, "login#1");
+
+    const loginRes2 = await worker.fetch(new Request("https://admin.example.com/"), env, {});
+    const loginHtml2 = await loginRes2.text();
+    const loginNonce2 = assertStrictCspAndMarkup(loginRes2, loginHtml2, "login#2");
+    assert.notEqual(loginNonce1, loginNonce2, "CSP nonce must be freshly generated per request");
+
+    // 2. Authenticated GET / (app shell)
+    const cookieVal = await signSessionCookie(env.ADMIN_TOKEN, 3600, 1);
+    const appRes = await worker.fetch(
+      new Request("https://admin.example.com/", {
+        headers: { cookie: `__Host-sftp_admin=${encodeURIComponent(cookieVal)}` },
+      }),
+      env,
+      {}
+    );
+    const appHtml = await appRes.text();
+    const appNonce = assertStrictCspAndMarkup(appRes, appHtml, "app");
+    assert.notEqual(appNonce, loginNonce1);
+    assert.notEqual(appNonce, loginNonce2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /api/ip-bans returns viewer_ip extracted from request headers", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("SELECT COUNT(*) AS total FROM ip_bans")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: { result: { cols: [{ name: "total" }], rows: [[{ type: "integer", value: "0" }]] } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM ip_bans")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+
+  try {
+    const resCf = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans?limit=50", {
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "cf-connecting-ip": "203.0.113.42",
+        },
+      }),
+      env,
+      {}
+    );
+    assert.equal(resCf.status, 200);
+    const dataCf = await resCf.json();
+    assert.deepEqual(dataCf.bans, []);
+    assert.equal(dataCf.total, 0);
+    assert.equal(dataCf.truncated, false);
+    assert.equal(dataCf.limit, 50);
+    assert.equal(dataCf.viewer_ip, "203.0.113.42");
+
+    const resXff = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "x-forwarded-for": "198.51.100.7, 10.0.0.1",
+        },
+      }),
+      env,
+      {}
+    );
+    assert.equal(resXff.status, 200);
+    const dataXff = await resXff.json();
+    assert.equal(dataXff.limit, 200);
+    assert.equal(dataXff.viewer_ip, "198.51.100.7");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /api/audit-logs supports parameterized status and protocol filters alongside q search", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const auditQueries = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const stmt = body.requests[0].stmt;
+    const sql = stmt.sql;
+    if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'") || sql.includes("FROM ip_bans")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM audit_logs")) {
+      auditQueries.push({
+        sql,
+        args: (stmt.args || []).map((a) => a.value),
+      });
+      if (sql.includes("SELECT COUNT(*)")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: { result: { cols: [{ name: "total" }], rows: [[{ type: "integer", value: "0" }]] } },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+
+  try {
+    const headers = { authorization: `Bearer ${env.ADMIN_TOKEN}` };
+
+    // 1. status=fail & protocol=partner -> status != ? ('ok') AND protocol != ? ('admin')
+    const res1 = await worker.fetch(
+      new Request("https://admin.example.com/api/audit-logs?status=fail&protocol=partner", { headers }),
+      env,
+      {}
+    );
+    assert.equal(res1.status, 200);
+    assert.equal(auditQueries.length, 2);
+    assert.match(auditQueries[0].sql, /WHERE status != \? AND protocol != \?/);
+    assert.deepEqual(auditQueries[0].args, ["ok", "admin"]);
+    assert.match(auditQueries[1].sql, /WHERE status != \? AND protocol != \?/);
+    assert.deepEqual(auditQueries[1].args, ["ok", "admin", "50", "0"]);
+
+    // 2. status=ok & protocol=admin & q=login -> parenthesized OR group + parameterized filters
+    auditQueries.length = 0;
+    const res2 = await worker.fetch(
+      new Request("https://admin.example.com/api/audit-logs?status=ok&protocol=admin&q=login&page_size=20", {
+        headers,
+      }),
+      env,
+      {}
+    );
+    assert.equal(res2.status, 200);
+    assert.equal(auditQueries.length, 2);
+    assert.match(auditQueries[0].sql, /WHERE \(protocol LIKE \? .* detail LIKE \?\) AND status = \? AND protocol = \?/);
+    assert.deepEqual(auditQueries[0].args, [
+      "%login%",
+      "%login%",
+      "%login%",
+      "%login%",
+      "%login%",
+      "%login%",
+      "%login%",
+      "ok",
+      "admin",
+    ]);
+    assert.deepEqual(auditQueries[1].args.slice(-4), ["ok", "admin", "20", "0"]);
+
+    // 3. status=error alias behaves identically to status=fail
+    auditQueries.length = 0;
+    const res3 = await worker.fetch(
+      new Request("https://admin.example.com/api/audit-logs?status=error", { headers }),
+      env,
+      {}
+    );
+    assert.equal(res3.status, 200);
+    assert.match(auditQueries[0].sql, /WHERE status != \?/);
+    assert.deepEqual(auditQueries[0].args, ["ok"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /api/gateway-ports?probe_live=1 verifies live gateway ports across drain, mismatch, unreachable, and ready", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const dbPorts = {
+    sftp_enabled: true,
+    sftp_port: 2223,
+    ftp_enabled: true,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  let liveMode = "not_ready";
+  let reloadCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.startsWith("https://mock.xsqld.local")) {
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      if (
+        sql.includes("FROM app_secrets WHERE key = 'admin_auth'") ||
+        sql.includes("FROM app_secrets WHERE key = 'upcloud_firewall'") ||
+        sql.includes("FROM ip_bans")
+      ) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "value" }],
+                    rows: [[{ type: "text", value: JSON.stringify(dbPorts) }]],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`unexpected SQL: ${sql}`);
+    }
+    if (urlStr.endsWith("/internal/reload")) {
+      reloadCalls++;
+      if (liveMode === "not_ready") {
+        return new Response(JSON.stringify({ error: "service_not_ready" }), { status: 503 });
+      }
+      if (liveMode === "unreachable") {
+        throw new Error("ECONNREFUSED");
+      }
+      if (liveMode === "mismatch") {
+        return new Response(
+          JSON.stringify({ ok: true, ports: { ...dbPorts, sftp_port: 2222 } }),
+          { status: 200 }
+        );
+      }
+      if (liveMode === "ready") {
+        return new Response(JSON.stringify({ ok: true, ports: dbPorts }), { status: 200 });
+      }
+    }
+    throw new Error(`unexpected fetch: ${urlStr}`);
+  };
+
+  try {
+    const headers = { authorization: `Bearer ${env.ADMIN_TOKEN}` };
+
+    // 0. Default GET without probe_live must NOT probe gateway webhook
+    const resDefault = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", { headers }),
+      env,
+      {}
+    );
+    assert.equal(resDefault.status, 200);
+    const dataDefault = await resDefault.json();
+    assert.equal(reloadCalls, 0);
+    assert.equal("live_verified" in dataDefault, false);
+
+    // 1. probe_live=1 during 503 service_not_ready
+    liveMode = "not_ready";
+    const resNotReady = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports?probe_live=1", { headers }),
+      env,
+      {}
+    );
+    assert.equal(resNotReady.status, 200);
+    const dataNotReady = await resNotReady.json();
+    assert.equal(dataNotReady.live_verified, false);
+    assert.equal(dataNotReady.live_ports, null);
+    assert.equal(dataNotReady.live_status, "service_not_ready");
+
+    // 2. probe_live=1 when gateway is unreachable
+    liveMode = "unreachable";
+    const resUnreach = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports?probe_live=1", { headers }),
+      env,
+      {}
+    );
+    assert.equal(resUnreach.status, 200);
+    const dataUnreach = await resUnreach.json();
+    assert.equal(dataUnreach.live_verified, false);
+    assert.equal(dataUnreach.live_ports, null);
+    assert.equal(dataUnreach.live_status, "unreachable");
+
+    // 3. probe_live=1 when live ports mismatch DB ports
+    liveMode = "mismatch";
+    const resMismatch = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports?probe_live=1", { headers }),
+      env,
+      {}
+    );
+    assert.equal(resMismatch.status, 200);
+    const dataMismatch = await resMismatch.json();
+    assert.equal(dataMismatch.live_verified, false);
+    assert.equal(dataMismatch.live_ports.sftp_port, 2222);
+    assert.equal(dataMismatch.live_status, "mismatch");
+
+    // 4. probe_live=1 after new gateway matches DB ports
+    liveMode = "ready";
+    const resReady = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports?probe_live=1", { headers }),
+      env,
+      {}
+    );
+    assert.equal(resReady.status, 200);
+    const dataReady = await resReady.json();
+    assert.equal(dataReady.live_verified, true);
+    assert.deepEqual(dataReady.live_ports, dbPorts);
+    assert.equal(dataReady.live_status, "ready");
+    assert.equal(reloadCalls, 4);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
