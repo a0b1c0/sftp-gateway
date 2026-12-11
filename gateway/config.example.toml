@@ -8,7 +8,10 @@ db_url = "https://<your-db-id>.xsqld.dev"
 api_key = ""
 
 [s3]
-# Any S3-compatible object storage (UpCloud, AWS S3, Cloudflare R2, MinIO)
+# Any S3-compatible object storage (UpCloud, AWS S3, Cloudflare R2, MinIO).
+# This entire section may be omitted or left empty when credentials (including
+# endpoint/region/bucket) are stored encrypted in XSQLD `app_secrets` (`s3_credentials`)
+# and decrypted via APP_MASTER_KEY.
 endpoint = "https://<your-endpoint>.upcloudobjects.com"
 region = "us-1"
 bucket = "your-bucket"
@@ -31,16 +34,29 @@ listen_addr = "0.0.0.0:21"
 # Public IPv4 or DNS announced in PASV responses (required behind NAT)
 passive_host = "127.0.0.1"
 passive_port_start = 50000
-passive_port_end = 50100
+passive_port_end = 50009
 # Optional FTPS TLS cert/key (PEM). Leave empty to run plain FTP only.
 ftps_cert_path = ""
 ftps_key_path = ""
-ftps_required = false
+# When ftps_cert_path & ftps_key_path are configured, require TLS on both control
+# and data channels by default (env override: FTPS_REQUIRED).
+ftps_required = true
 
 [delivery]
 enabled = true
 poll_interval_secs = 15
 max_concurrency = 3
+# Outbound SSRF protection: block private/RFC1918/CGNAT/ULA targets by default.
+# Loopback/link-local/metadata IPs remain blocked unless explicitly listed in allowed_private_cidrs.
+# Env override: DELIVERY_ALLOW_PRIVATE_TARGETS
+allow_private_targets = false
+# Explicit CIDR or single-IP allowlist for trusted internal targets (e.g. ["10.20.0.0/16"]).
+# Env override: DELIVERY_ALLOWED_PRIVATE_CIDRS (comma-separated)
+allowed_private_cidrs = []
+# Fail-closed SFTP SSH host key verification by default: targets must specify an
+# expected SHA256 host key fingerprint unless this opt-out is explicitly enabled.
+# Env override: DELIVERY_ALLOW_UNVERIFIED_SFTP_HOST_KEY
+allow_unverified_sftp_host_key = false
 
 [reload]
 # Optional internal HTTPS endpoint (POST /internal/reload) for instant cache refresh

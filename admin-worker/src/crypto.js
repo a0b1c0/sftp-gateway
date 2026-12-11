@@ -98,29 +98,33 @@ async function hmacHex(secret, message) {
 }
 
 /**
- * Issue a signed session cookie value: "<exp_sec>.<nonce>.<hmac_hex>"
+ * Issue a signed session cookie value: "v<sessionVersion>.<exp_sec>.<nonce>.<hmac_hex>"
  */
-export async function signSessionCookie(secret, ttlSeconds = 43200) {
+export async function signSessionCookie(secret, ttlSeconds = 43200, sessionVersion = 1) {
+  const ver = Math.max(1, Math.trunc(Number(sessionVersion) || 1));
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
   const nonce = toHex(crypto.getRandomValues(new Uint8Array(12)));
-  const payload = `${exp}.${nonce}`;
+  const payload = `v${ver}.${exp}.${nonce}`;
   const sig = await hmacHex(secret, `sftp-admin-session:${payload}`);
   return `${payload}.${sig}`;
 }
 
 /**
- * Verify a signed session cookie value and check expiration.
+ * Verify a signed session cookie value, expiration, and strict sessionVersion match.
  */
-export async function verifySessionCookie(cookieVal, secret) {
+export async function verifySessionCookie(cookieVal, secret, expectedVersion = 1) {
   if (!cookieVal || !secret) return false;
   const parts = String(cookieVal).split(".");
-  if (parts.length !== 3) return false;
-  const [expStr, nonce, sig] = parts;
+  if (parts.length !== 4) return false;
+  const [verTag, expStr, nonce, sig] = parts;
+  const expVer = Math.max(1, Math.trunc(Number(expectedVersion) || 1));
+  if (verTag !== `v${expVer}`) return false;
+  if (!/^\d+$/.test(expStr) || !nonce || !sig) return false;
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
     return false;
   }
-  const expected = await hmacHex(secret, `sftp-admin-session:${expStr}.${nonce}`);
+  const expected = await hmacHex(secret, `sftp-admin-session:${verTag}.${expStr}.${nonce}`);
   return constantTimeEqual(sig, expected);
 }
 

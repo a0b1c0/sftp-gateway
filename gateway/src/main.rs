@@ -12,8 +12,10 @@ use crate::db::XsqldClient;
 use crate::storage::build_s3_operator;
 use crate::storage::vfs::VirtualFs;
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinSet;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -133,9 +135,23 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Normalize root_prefix and validate S3 config AFTER XSQLD s3_credentials hydration
+    if !cfg.s3.root_prefix.is_empty() && !cfg.s3.root_prefix.ends_with('/') {
+        cfg.s3.root_prefix.push('/');
+    }
+    anyhow::ensure!(
+        !cfg.s3.endpoint.is_empty(),
+        "s3.endpoint is required (set in config.toml, S3_ENDPOINT, or XSQLD s3_credentials)"
+    );
+    anyhow::ensure!(
+        !cfg.s3.bucket.is_empty(),
+        "s3.bucket is required (set in config.toml, S3_BUCKET, or XSQLD s3_credentials)"
+    );
+
     let op = build_s3_operator(&cfg.s3)?;
     let delivery_notify = Arc::new(Notify::new());
     let shutdown_notify = Arc::new(Notify::new());
+    let startup_ready = Arc::new(AtomicBool::new(false));
     let auth = AuthService::new(db.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone());
 
@@ -163,7 +179,123 @@ async fn main() -> Result<()> {
         return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to preload auth cache from XSQLD")));
     }
 
+    let (fatal_tx, mut fatal_rx) = mpsc::channel::<String>(8);
+    let mut critical_tasks: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
     let mut handles = Vec::new();
+
+    // Start core SFTP and FTP servers FIRST so startup bind/cert failures are caught
+    // before the internal reload webhook ever reports runtime_ports as live.
+    if cfg.sftp.enabled {
+        let sftp_cfg = cfg.sftp.clone();
+        let sftp_auth = auth.clone();
+        let sftp_vfs = vfs.clone();
+        let tx = fatal_tx.clone();
+        critical_tasks.spawn(async move {
+            let res = server::sftp::run_sftp_server(sftp_cfg, sftp_auth, sftp_vfs).await;
+            let reason = match &res {
+                Err(e) => format!("SFTP server failed: {e:#}"),
+                Ok(()) => "SFTP server exited unexpectedly".to_string(),
+            };
+            tracing::error!("{reason}");
+            let _ = tx.send(reason).await;
+            ("sftp", res)
+        });
+    }
+
+    if cfg.ftp.enabled {
+        let ftp_cfg = cfg.ftp.clone();
+        let ftp_auth = auth.clone();
+        let ftp_vfs = vfs.clone();
+        let tx = fatal_tx.clone();
+        critical_tasks.spawn(async move {
+            let res = server::ftp::run_ftp_server(ftp_cfg, ftp_auth, ftp_vfs).await;
+            let reason = match &res {
+                Err(e) => format!("FTP server failed: {e:#}"),
+                Ok(()) => "FTP server exited unexpectedly".to_string(),
+            };
+            tracing::error!("{reason}");
+            let _ = tx.send(reason).await;
+            ("ftp", res)
+        });
+    }
+
+    // Brief startup health gate: ensure enabled SFTP/FTP tasks did not immediately fail
+    // to bind ports or load TLS/SSH keys before exposing the reload webhook.
+    if !critical_tasks.is_empty() {
+        let startup_check = tokio::select! {
+            Some(reason) = fatal_rx.recv() => {
+                Err(anyhow::anyhow!("startup failed: {reason}"))
+            }
+            Some(joined) = critical_tasks.join_next() => {
+                Err(format_critical_exit(joined))
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => Ok(()),
+        };
+        if let Err(err) = startup_check {
+            tracing::error!(error = %err, "core protocol server failed during startup; aborting before starting reload webhook");
+            critical_tasks.abort_all();
+            return Err(err);
+        }
+    }
+
+    startup_ready.store(true, Ordering::Release);
+
+    // Optional internal HTTPS reload webhook for instant cache invalidation from admin-worker
+    if cfg.reload.enabled {
+        let cert_path = if !cfg.reload.tls_cert_path.is_empty() {
+            cfg.reload.tls_cert_path.clone()
+        } else {
+            cfg.ftp.ftps_cert_path.clone()
+        };
+        let key_path = if !cfg.reload.tls_key_path.is_empty() {
+            cfg.reload.tls_key_path.clone()
+        } else {
+            cfg.ftp.ftps_key_path.clone()
+        };
+        if let Some(mk) = master_key.as_deref() {
+            if !cert_path.is_empty() && !key_path.is_empty() {
+                let token = server::reload::derive_reload_token(mk);
+                let listen_addr = cfg.reload.listen_addr.clone();
+                let r_auth = auth.clone();
+                let r_shutdown = shutdown_notify.clone();
+                let r_ready = startup_ready.clone();
+                let tx = fatal_tx.clone();
+                let runtime_ports = server::reload::RuntimePorts {
+                    sftp_enabled: cfg.sftp.enabled,
+                    sftp_port: parse_addr_port(&cfg.sftp.listen_addr, 2222),
+                    ftp_enabled: cfg.ftp.enabled,
+                    ftp_port: parse_addr_port(&cfg.ftp.listen_addr, 21),
+                    pasv_start: cfg.ftp.passive_port_start,
+                    pasv_end: cfg.ftp.passive_port_end,
+                    reload_port: parse_addr_port(&cfg.reload.listen_addr, 8443),
+                };
+                critical_tasks.spawn(async move {
+                    let res = server::reload::run_reload_server(
+                        listen_addr,
+                        cert_path,
+                        key_path,
+                        token,
+                        r_auth,
+                        r_shutdown,
+                        runtime_ports,
+                        r_ready,
+                    )
+                    .await;
+                    let reason = match &res {
+                        Err(e) => format!("internal reload webhook failed: {e:#}"),
+                        Ok(()) => "internal reload webhook exited unexpectedly".to_string(),
+                    };
+                    tracing::error!("{reason}");
+                    let _ = tx.send(reason).await;
+                    ("reload", res)
+                });
+            } else {
+                tracing::warn!("reload webhook enabled but TLS cert/key paths are empty; skipping");
+            }
+        } else {
+            tracing::warn!("reload webhook enabled but APP_MASTER_KEY is not set; skipping");
+        }
+    }
 
     // Periodic fallback sync from XSQLD (default: every 1 hour)
     {
@@ -186,78 +318,6 @@ async fn main() -> Result<()> {
         }));
     }
 
-    // Optional internal HTTPS reload webhook for instant cache invalidation from admin-worker
-    if cfg.reload.enabled {
-        let cert_path = if !cfg.reload.tls_cert_path.is_empty() {
-            cfg.reload.tls_cert_path.clone()
-        } else {
-            cfg.ftp.ftps_cert_path.clone()
-        };
-        let key_path = if !cfg.reload.tls_key_path.is_empty() {
-            cfg.reload.tls_key_path.clone()
-        } else {
-            cfg.ftp.ftps_key_path.clone()
-        };
-        if let Some(mk) = master_key.as_deref() {
-            if !cert_path.is_empty() && !key_path.is_empty() {
-                let token = server::reload::derive_reload_token(mk);
-                let listen_addr = cfg.reload.listen_addr.clone();
-                let r_auth = auth.clone();
-                let r_shutdown = shutdown_notify.clone();
-                let runtime_ports = server::reload::RuntimePorts {
-                    sftp_enabled: cfg.sftp.enabled,
-                    sftp_port: parse_addr_port(&cfg.sftp.listen_addr, 2222),
-                    ftp_enabled: cfg.ftp.enabled,
-                    ftp_port: parse_addr_port(&cfg.ftp.listen_addr, 21),
-                    pasv_start: cfg.ftp.passive_port_start,
-                    pasv_end: cfg.ftp.passive_port_end,
-                    reload_port: parse_addr_port(&cfg.reload.listen_addr, 8443),
-                };
-                handles.push(tokio::spawn(async move {
-                    if let Err(e) = server::reload::run_reload_server(
-                        listen_addr,
-                        cert_path,
-                        key_path,
-                        token,
-                        r_auth,
-                        r_shutdown,
-                        runtime_ports,
-                    )
-                    .await
-                    {
-                        tracing::error!(error = %e, "internal reload webhook failed");
-                    }
-                }));
-            } else {
-                tracing::warn!("reload webhook enabled but TLS cert/key paths are empty; skipping");
-            }
-        } else {
-            tracing::warn!("reload webhook enabled but APP_MASTER_KEY is not set; skipping");
-        }
-    }
-
-    if cfg.sftp.enabled {
-        let sftp_cfg = cfg.sftp.clone();
-        let sftp_auth = auth.clone();
-        let sftp_vfs = vfs.clone();
-        handles.push(tokio::spawn(async move {
-            if let Err(e) = server::sftp::run_sftp_server(sftp_cfg, sftp_auth, sftp_vfs).await {
-                tracing::error!(error = %e, "SFTP server failed");
-            }
-        }));
-    }
-
-    if cfg.ftp.enabled {
-        let ftp_cfg = cfg.ftp.clone();
-        let ftp_auth = auth.clone();
-        let ftp_vfs = vfs.clone();
-        handles.push(tokio::spawn(async move {
-            if let Err(e) = server::ftp::run_ftp_server(ftp_cfg, ftp_auth, ftp_vfs).await {
-                tracing::error!(error = %e, "FTP server failed");
-            }
-        }));
-    }
-
     if cfg.delivery.enabled {
         let d_cfg = cfg.delivery.clone();
         let d_db = db.clone();
@@ -267,25 +327,49 @@ async fn main() -> Result<()> {
             delivery::run_delivery_worker(d_cfg, d_db, d_op, d_notify).await;
         }));
 
+        let p_cfg = cfg.delivery.clone();
         let p_db = db.clone();
         let p_op = op.clone();
         handles.push(tokio::spawn(async move {
-            pull::run_pull_and_maintenance_worker(p_db, p_op).await;
+            pull::run_pull_and_maintenance_worker(p_cfg, p_db, p_op).await;
         }));
     }
 
-    tokio::select! {
+    let exit_res = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("received ctrl-c, shutting down sftp-gateway");
+            Ok(())
         }
         _ = shutdown_notify.notified() => {
             tracing::info!("received restart signal via webhook, exiting cleanly for systemd restart");
+            Ok(())
         }
-    }
+        Some(reason) = fatal_rx.recv() => {
+            Err(anyhow::anyhow!("critical server failed: {reason}"))
+        }
+        Some(joined) = critical_tasks.join_next(), if !critical_tasks.is_empty() => {
+            Err(format_critical_exit(joined))
+        }
+    };
+
+    startup_ready.store(false, Ordering::Release);
+    critical_tasks.abort_all();
     for h in handles {
         h.abort();
     }
-    Ok(())
+    exit_res
+}
+
+fn format_critical_exit(
+    joined: std::result::Result<(&'static str, Result<()>), tokio::task::JoinError>,
+) -> anyhow::Error {
+    match joined {
+        Ok((name, Err(e))) => anyhow::anyhow!("critical server '{name}' failed: {e:#}"),
+        Ok((name, Ok(()))) => anyhow::anyhow!("critical server '{name}' exited unexpectedly"),
+        Err(join_err) => {
+            anyhow::anyhow!("critical server task panicked or was cancelled: {join_err}")
+        }
+    }
 }
 
 fn replace_addr_port(addr: &str, new_port: u16) -> String {

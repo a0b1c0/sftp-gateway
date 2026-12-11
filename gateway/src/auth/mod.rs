@@ -111,6 +111,36 @@ impl AuthService {
         }
     }
 
+    /// Pre-check for SSH public key offer probes (`auth_publickey_offered`).
+    /// - If IP is already banned: reject silently.
+    /// - If user does not exist or fails `check_common_policy` (account disabled, SFTP disallowed,
+    ///   or IP not in allowlist): record an auth failure (audit + IP auto-ban) and reject.
+    /// - If user exists and passes policy, simply check whether the offered key matches:
+    ///   a non-matching key returns `false` without penalizing the IP, preventing legitimate
+    ///   clients with multiple keys in `ssh-agent` from banning themselves while probing.
+    pub fn check_public_key_offered(
+        &self,
+        username: &str,
+        key: &PublicKey,
+        remote_ip: Option<IpAddr>,
+    ) -> bool {
+        if let Some(ip) = remote_ip {
+            if self.ban_guard.is_banned(ip) {
+                tracing::debug!(%ip, username, "rejected pubkey offer from banned IP");
+                return false;
+            }
+        }
+        let Some(user) = self.get_cached_user(username) else {
+            self.record_auth_failure(Protocol::Sftp, username, "user not found", remote_ip);
+            return false;
+        };
+        if let Err(reason) = check_common_policy(&user, Protocol::Sftp, remote_ip) {
+            self.record_auth_failure(Protocol::Sftp, username, reason, remote_ip);
+            return false;
+        }
+        public_key_matches(&user, key)
+    }
+
     pub async fn authenticate_public_key(
         &self,
         username: &str,
@@ -135,11 +165,7 @@ impl AuthService {
             return None;
         }
 
-        let matched = user.ssh_public_keys.iter().any(|raw| {
-            PublicKey::from_openssh(raw)
-                .map(|parsed| parsed == *key)
-                .unwrap_or(false)
-        });
+        let matched = public_key_matches(&user, key);
 
         if matched {
             if let Some(ip) = remote_ip {
@@ -233,6 +259,24 @@ impl AuthService {
     }
 }
 
+fn public_key_matches(user: &UserAccount, key: &PublicKey) -> bool {
+    user.ssh_public_keys.iter().any(|raw| {
+        PublicKey::from_openssh(raw)
+            .map(|parsed| parsed == *key)
+            .unwrap_or(false)
+    })
+}
+
+/// Shared session policy check used both at login and before every active SFTP/FTP operation
+/// so disabled accounts, protocol revocations, and IP allowlist changes take effect immediately.
+pub fn check_active_session_policy(
+    user: &UserAccount,
+    protocol: Protocol,
+    remote_ip: Option<IpAddr>,
+) -> Result<(), &'static str> {
+    check_common_policy(user, protocol, remote_ip)
+}
+
 fn check_common_policy(
     user: &UserAccount,
     protocol: Protocol,
@@ -317,6 +361,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::keys::{Algorithm, PrivateKey};
+    use std::collections::HashSet;
+
+    fn sample_user() -> UserAccount {
+        UserAccount {
+            id: "u1".into(),
+            username: "alice".into(),
+            enabled: true,
+            allowed_protocols: [Protocol::Sftp, Protocol::Ftps].into_iter().collect(),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec!["10.0.0.0/24".into(), "203.0.113.5".into()],
+            path_rules: vec![],
+        }
+    }
 
     #[test]
     fn test_pbkdf2_verify() {
@@ -326,5 +385,110 @@ mod tests {
         let stored = format!("pbkdf2_sha256$100000${}${}", B64.encode(salt), B64.encode(hash));
         assert!(verify_password("secret-pass", &stored));
         assert!(!verify_password("wrong-pass", &stored));
+    }
+
+    #[test]
+    fn test_check_active_session_policy() {
+        let mut user = sample_user();
+        let allowed_cidr: IpAddr = "10.0.0.42".parse().unwrap();
+        let allowed_exact: IpAddr = "203.0.113.5".parse().unwrap();
+        let denied_ip: IpAddr = "198.51.100.9".parse().unwrap();
+
+        assert!(check_active_session_policy(&user, Protocol::Sftp, Some(allowed_cidr)).is_ok());
+        assert!(check_active_session_policy(&user, Protocol::Ftps, Some(allowed_exact)).is_ok());
+        assert_eq!(
+            check_active_session_policy(&user, Protocol::Ftp, Some(allowed_cidr)),
+            Err("protocol not allowed")
+        );
+        assert_eq!(
+            check_active_session_policy(&user, Protocol::Sftp, Some(denied_ip)),
+            Err("ip not in allowlist")
+        );
+        assert_eq!(
+            check_active_session_policy(&user, Protocol::Sftp, None),
+            Err("missing client ip")
+        );
+
+        user.enabled = false;
+        assert_eq!(
+            check_active_session_policy(&user, Protocol::Sftp, Some(allowed_cidr)),
+            Err("account disabled")
+        );
+
+        user.enabled = true;
+        user.allowed_ips.clear();
+        user.allowed_protocols = HashSet::from([Protocol::Sftp]);
+        assert!(check_active_session_policy(&user, Protocol::Sftp, None).is_ok());
+    }
+
+    #[test]
+    fn test_public_key_matches() {
+        let priv_a = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let priv_b = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pub_a = priv_a.public_key().clone();
+        let pub_b = priv_b.public_key().clone();
+
+        let mut user = sample_user();
+        user.ssh_public_keys = vec![pub_a.to_openssh().unwrap()];
+
+        assert!(public_key_matches(&user, &pub_a));
+        assert!(!public_key_matches(&user, &pub_b));
+    }
+
+    #[tokio::test]
+    async fn test_check_public_key_offered_ban_vs_agent_probe() {
+        let priv_good = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let priv_other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pub_good = priv_good.public_key().clone();
+        let pub_other = priv_other.public_key().clone();
+
+        let mut active_user = sample_user();
+        active_user.ssh_public_keys = vec![pub_good.to_openssh().unwrap()];
+
+        let mut disabled_user = sample_user();
+        disabled_user.username = "bob_disabled".into();
+        disabled_user.enabled = false;
+        disabled_user.ssh_public_keys = vec![pub_good.to_openssh().unwrap()];
+
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db);
+        {
+            let mut guard = auth.users.write().unwrap();
+            guard.insert(active_user.username.clone(), active_user);
+            guard.insert(disabled_user.username.clone(), disabled_user);
+        }
+
+        // 1. Legitimate user probing multiple non-matching ssh-agent keys must NOT be banned
+        let legit_ip: IpAddr = "10.0.0.42".parse().unwrap();
+        for _ in 0..(crate::auth::ban::FAIL_THRESHOLD * 2) {
+            assert!(!auth.check_public_key_offered("alice", &pub_other, Some(legit_ip)));
+        }
+        assert!(!auth.is_ip_banned(legit_ip));
+        assert!(auth.check_public_key_offered("alice", &pub_good, Some(legit_ip)));
+
+        // 2. Probing an unknown username must count toward auto-ban
+        let unknown_attacker: IpAddr = "198.51.100.10".parse().unwrap();
+        for _ in 0..crate::auth::ban::FAIL_THRESHOLD {
+            assert!(!auth.check_public_key_offered("ghost", &pub_other, Some(unknown_attacker)));
+        }
+        assert!(auth.is_ip_banned(unknown_attacker));
+
+        // 3. Probing a disabled account must count toward auto-ban
+        let disabled_attacker: IpAddr = "10.0.0.99".parse().unwrap();
+        for _ in 0..crate::auth::ban::FAIL_THRESHOLD {
+            assert!(!auth.check_public_key_offered(
+                "bob_disabled",
+                &pub_good,
+                Some(disabled_attacker)
+            ));
+        }
+        assert!(auth.is_ip_banned(disabled_attacker));
+
+        // 4. Probing from a non-allowlisted IP must count toward auto-ban
+        let disallowed_ip: IpAddr = "198.51.100.20".parse().unwrap();
+        for _ in 0..crate::auth::ban::FAIL_THRESHOLD {
+            assert!(!auth.check_public_key_offered("alice", &pub_good, Some(disallowed_ip)));
+        }
+        assert!(auth.is_ip_banned(disallowed_ip));
     }
 }

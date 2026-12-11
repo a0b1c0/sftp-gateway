@@ -1,18 +1,21 @@
-use crate::auth::acl::normalize_virtual_path;
-use crate::auth::AuthService;
+use crate::auth::acl::{normalize_virtual_path, resolve_path, virtual_mount_children};
+use crate::auth::{check_active_session_policy, AuthService};
 use crate::config::SftpConfig;
-use crate::db::models::{Protocol, UserAccount};
+use crate::db::models::{Permission, Protocol, UserAccount};
 use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs};
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey};
-use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
+use russh::server::{
+    Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Server as _, Session, VerifiedPublicKey,
+};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
     Version,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +28,7 @@ pub async fn run_sftp_server(
     let key = load_or_generate_host_key(Path::new(&cfg.host_key_path))?;
 
     let russh_cfg = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(std::time::Duration::from_secs(1800)),
         auth_rejection_time: std::time::Duration::from_secs(1),
         auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
         keys: vec![key],
@@ -111,6 +115,25 @@ impl russh::server::Handler for SshSessionHandler {
         }
     }
 
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let ip = self.peer_addr.map(|a| a.ip());
+        if self
+            .auth
+            .check_public_key_offered(user, offer.public_key, ip)
+        {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
@@ -174,11 +197,9 @@ impl russh::server::Handler for SshSessionHandler {
         };
 
         session.channel_success(channel_id)?;
-        let remote_ip = self
-            .peer_addr
-            .map(|a| a.ip().to_string())
-            .unwrap_or_default();
-        let sftp_handler = SftpSessionHandler::new(user, self.vfs.clone(), remote_ip);
+        let peer_ip = self.peer_addr.map(|a| a.ip());
+        let sftp_handler =
+            SftpSessionHandler::new(self.auth.clone(), user.username, peer_ip, self.vfs.clone());
         russh_sftp::server::run(channel.into_stream(), sftp_handler).await;
         Ok(())
     }
@@ -186,8 +207,9 @@ impl russh::server::Handler for SshSessionHandler {
 
 enum OpenHandle {
     Dir {
+        virtual_path: String,
         entries: Vec<VfsMetadata>,
-        read_done: bool,
+        offset: usize,
     },
     Reader {
         reader: opendal::Reader,
@@ -195,40 +217,65 @@ enum OpenHandle {
         virtual_path: String,
         s3_key: String,
         bytes_read: u64,
+        buf_start: u64,
+        buf: Bytes,
     },
     Writer {
-        writer: opendal::Writer,
+        writer: Option<opendal::Writer>,
         virtual_path: String,
         s3_key: String,
         bytes_written: u64,
+        failed: bool,
     },
 }
 
 const MAX_OPEN_HANDLES: usize = 64;
+const READDIR_PAGE_SIZE: usize = 128;
+const READ_AHEAD_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 
 struct SftpSessionHandler {
-    user: UserAccount,
-    vfs: VirtualFs,
+    auth: AuthService,
+    username: String,
+    peer_ip: Option<IpAddr>,
     remote_ip: String,
+    vfs: VirtualFs,
     next_handle_id: u64,
     handles: HashMap<SftpHandle, OpenHandle>,
 }
 
 impl SftpSessionHandler {
-    fn new(user: UserAccount, vfs: VirtualFs, remote_ip: String) -> Self {
+    fn new(auth: AuthService, username: String, peer_ip: Option<IpAddr>, vfs: VirtualFs) -> Self {
+        let remote_ip = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
         Self {
-            user,
-            vfs,
+            auth,
+            username,
+            peer_ip,
             remote_ip,
+            vfs,
             next_handle_id: 1,
             handles: HashMap::new(),
         }
     }
 
+    fn active_user(&self) -> Result<UserAccount, StatusCode> {
+        if let Some(ip) = self.peer_ip {
+            if self.auth.is_ip_banned(ip) {
+                return Err(StatusCode::PermissionDenied);
+            }
+        }
+        let Some(user) = self.auth.get_cached_user(&self.username) else {
+            return Err(StatusCode::PermissionDenied);
+        };
+        if check_active_session_policy(&user, Protocol::Sftp, self.peer_ip).is_err() {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Ok(user)
+    }
+
     fn alloc_handle(&mut self, handle: OpenHandle) -> Result<SftpHandle, StatusCode> {
         if self.handles.len() >= MAX_OPEN_HANDLES {
             tracing::warn!(
-                username = %self.user.username,
+                username = %self.username,
                 limit = MAX_OPEN_HANDLES,
                 "SFTP session exceeded max open handles"
             );
@@ -249,7 +296,7 @@ fn map_vfs_err(e: VfsError) -> StatusCode {
         VfsError::Acl(crate::auth::acl::AclError::NotFound(_)) | VfsError::NotFound(_) => {
             StatusCode::NoSuchFile
         }
-        VfsError::Storage(_) => StatusCode::Failure,
+        VfsError::DirectoryNotEmpty(_) | VfsError::Storage(_) => StatusCode::Failure,
     }
 }
 
@@ -308,7 +355,8 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let meta = self.vfs.stat(&self.user, &path).await.map_err(map_vfs_err)?;
+        let user = self.active_user()?;
+        let meta = self.vfs.stat(&user, &path).await.map_err(map_vfs_err)?;
         Ok(Attrs {
             id,
             attrs: to_file_attrs(&meta),
@@ -320,6 +368,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        let _ = self.active_user()?;
         let Some(h) = self.handles.get(&handle) else {
             return Err(StatusCode::NoSuchFile);
         };
@@ -350,30 +399,45 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        let user = self.active_user()?;
         let entries = self
             .vfs
-            .list_dir(&self.user, &path)
+            .list_dir(&user, &path)
             .await
             .map_err(map_vfs_err)?;
         let handle = self.alloc_handle(OpenHandle::Dir {
+            virtual_path: normalize_virtual_path(&path),
             entries,
-            read_done: false,
+            offset: 0,
         })?;
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
-        let Some(OpenHandle::Dir { entries, read_done }) = self.handles.get_mut(&handle) else {
+        let user = self.active_user()?;
+        let Some(OpenHandle::Dir {
+            virtual_path,
+            entries,
+            offset,
+        }) = self.handles.get_mut(&handle)
+        else {
             return Err(StatusCode::Failure);
         };
-        if *read_done {
+        let dir_allowed = virtual_path.as_str() == "/"
+            || !virtual_mount_children(&user, virtual_path.as_str()).is_empty()
+            || resolve_path(&user, virtual_path.as_str(), Permission::List).is_ok();
+        if !dir_allowed {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if *offset >= entries.len() {
             return Err(StatusCode::Eof);
         }
-        *read_done = true;
-        let files = entries
+        let end = (*offset + READDIR_PAGE_SIZE).min(entries.len());
+        let files = entries[*offset..end]
             .iter()
             .map(|m| File::new(m.name.clone(), to_file_attrs(m)))
             .collect();
+        *offset = end;
         Ok(Name { id, files })
     }
 
@@ -384,27 +448,39 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        let user = self.active_user()?;
+
+        if pflags.contains(OpenFlags::APPEND) {
+            return Err(StatusCode::OpUnsupported);
+        }
+
+        let is_read = pflags.contains(OpenFlags::READ);
         let is_write = pflags.contains(OpenFlags::WRITE)
             || pflags.contains(OpenFlags::CREATE)
             || pflags.contains(OpenFlags::TRUNCATE);
 
+        if is_read && is_write {
+            return Err(StatusCode::OpUnsupported);
+        }
+
         if is_write {
             let (writer, virtual_path, s3_key) = self
                 .vfs
-                .open_writer(&self.user, &filename)
+                .open_writer(&user, &filename)
                 .await
                 .map_err(map_vfs_err)?;
             let handle = self.alloc_handle(OpenHandle::Writer {
-                writer,
+                writer: Some(writer),
                 virtual_path,
                 s3_key,
                 bytes_written: 0,
+                failed: false,
             })?;
             Ok(Handle { id, handle })
         } else {
             let (reader, size, s3_key) = self
                 .vfs
-                .open_reader(&self.user, &filename)
+                .open_reader(&user, &filename)
                 .await
                 .map_err(map_vfs_err)?;
             let handle = self.alloc_handle(OpenHandle::Reader {
@@ -413,6 +489,8 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                 virtual_path: normalize_virtual_path(&filename),
                 s3_key,
                 bytes_read: 0,
+                buf_start: 0,
+                buf: Bytes::new(),
             })?;
             Ok(Handle { id, handle })
         }
@@ -425,28 +503,55 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        let user = self.active_user()?;
         let Some(OpenHandle::Reader {
             reader,
             size,
+            virtual_path,
             bytes_read,
+            buf_start,
+            buf,
             ..
         }) = self.handles.get_mut(&handle)
         else {
             return Err(StatusCode::Failure);
         };
 
+        if resolve_path(&user, virtual_path, Permission::Read).is_err() {
+            return Err(StatusCode::PermissionDenied);
+        }
+
         if offset >= *size {
             return Err(StatusCode::Eof);
         }
-        let end = (offset + len as u64).min(*size);
-        let buf = reader
-            .read(offset..end)
-            .await
-            .map_err(|_| StatusCode::Failure)?;
-        let data = buf.to_vec();
-        if data.is_empty() {
+        if len == 0 {
+            return Ok(Data {
+                id,
+                data: Vec::new(),
+            });
+        }
+
+        let end = offset.saturating_add(len as u64).min(*size);
+        let buf_end = buf_start.saturating_add(buf.len() as u64);
+
+        if offset < *buf_start || end > buf_end {
+            let fetch_len = (len as u64).max(READ_AHEAD_CHUNK_SIZE);
+            let fetch_end = offset.saturating_add(fetch_len).min(*size);
+            let fetched = reader
+                .read(offset..fetch_end)
+                .await
+                .map_err(|_| StatusCode::Failure)?;
+            *buf_start = offset;
+            *buf = fetched.to_bytes();
+        }
+
+        let rel_start = (offset - *buf_start) as usize;
+        let rel_end = ((end - *buf_start) as usize).min(buf.len());
+        if rel_start >= rel_end {
             return Err(StatusCode::Eof);
         }
+
+        let data = buf[rel_start..rel_end].to_vec();
         *bytes_read += data.len() as u64;
         Ok(Data { id, data })
     }
@@ -458,14 +563,43 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        let user = match self.active_user() {
+            Ok(u) => u,
+            Err(code) => {
+                if let Some(OpenHandle::Writer { writer, failed, .. }) =
+                    self.handles.get_mut(&handle)
+                {
+                    *failed = true;
+                    if let Some(mut w) = writer.take() {
+                        let _ = w.abort().await;
+                    }
+                }
+                return Err(code);
+            }
+        };
+
         let Some(OpenHandle::Writer {
             writer,
+            virtual_path,
             bytes_written,
+            failed,
             ..
         }) = self.handles.get_mut(&handle)
         else {
             return Err(StatusCode::Failure);
         };
+
+        if *failed {
+            return Err(StatusCode::Failure);
+        }
+
+        if resolve_path(&user, virtual_path, Permission::Write).is_err() {
+            *failed = true;
+            if let Some(mut w) = writer.take() {
+                let _ = w.abort().await;
+            }
+            return Err(StatusCode::PermissionDenied);
+        }
 
         if offset != *bytes_written {
             tracing::warn!(
@@ -473,11 +607,29 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                 got = offset,
                 "non-sequential SFTP write rejected (S3 requires sequential streaming)"
             );
+            *failed = true;
+            if let Some(mut w) = writer.take() {
+                let _ = w.abort().await;
+            }
             return Err(StatusCode::OpUnsupported);
         }
 
         let n = data.len() as u64;
-        writer.write(data).await.map_err(|_| StatusCode::Failure)?;
+        let write_res = match writer.as_mut() {
+            Some(w) => w.write(data).await,
+            None => {
+                *failed = true;
+                return Err(StatusCode::Failure);
+            }
+        };
+        if let Err(e) = write_res {
+            tracing::warn!(error = %e, "SFTP write to S3 failed; aborting upload");
+            *failed = true;
+            if let Some(mut w) = writer.take() {
+                let _ = w.abort().await;
+            }
+            return Err(StatusCode::Failure);
+        }
         *bytes_written += n;
 
         Ok(Status {
@@ -496,18 +648,49 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                     virtual_path,
                     s3_key,
                     bytes_written,
+                    failed,
                 } => {
-                    writer.close().await.map_err(|_| StatusCode::Failure)?;
-                    self.vfs
-                        .on_file_uploaded(
-                            &self.user,
-                            &virtual_path,
-                            &s3_key,
-                            bytes_written,
-                            Protocol::Sftp,
-                            &self.remote_ip,
-                        )
-                        .await;
+                    if failed || writer.is_none() {
+                        if let Some(mut w) = writer.take() {
+                            let _ = w.abort().await;
+                        }
+                    } else {
+                        let user = match self.active_user() {
+                            Ok(u) => u,
+                            Err(code) => {
+                                if let Some(mut w) = writer.take() {
+                                    let _ = w.abort().await;
+                                }
+                                return Err(code);
+                            }
+                        };
+                        if resolve_path(&user, &virtual_path, Permission::Write).is_err() {
+                            if let Some(mut w) = writer.take() {
+                                let _ = w.abort().await;
+                            }
+                            return Err(StatusCode::PermissionDenied);
+                        }
+                        let mut w = writer.take().expect("writer presence verified above");
+                        if let Err(e) = w.close().await {
+                            tracing::warn!(
+                                error = %e,
+                                path = %virtual_path,
+                                "SFTP writer close failed; aborting upload"
+                            );
+                            let _ = w.abort().await;
+                            return Err(StatusCode::Failure);
+                        }
+                        self.vfs
+                            .on_file_uploaded(
+                                &user,
+                                &virtual_path,
+                                &s3_key,
+                                bytes_written,
+                                Protocol::Sftp,
+                                &self.remote_ip,
+                            )
+                            .await;
+                    }
                 }
                 OpenHandle::Reader {
                     virtual_path,
@@ -519,7 +702,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                         .db()
                         .write_audit(crate::db::models::AuditEvent {
                             protocol: Protocol::Sftp.as_str().to_string(),
-                            username: self.user.username.clone(),
+                            username: self.username.clone(),
                             action: "download".to_string(),
                             path: virtual_path,
                             size_bytes: bytes_read,
@@ -541,8 +724,9 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        let user = self.active_user()?;
         self.vfs
-            .delete(&self.user, &filename, Protocol::Sftp, &self.remote_ip)
+            .delete(&user, &filename, Protocol::Sftp, &self.remote_ip)
             .await
             .map_err(map_vfs_err)?;
         Ok(Status {
@@ -559,8 +743,9 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         path: String,
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        let user = self.active_user()?;
         self.vfs
-            .mkdir(&self.user, &path)
+            .mkdir(&user, &path)
             .await
             .map_err(map_vfs_err)?;
         Ok(Status {
@@ -572,7 +757,17 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        self.remove(id, path).await
+        let user = self.active_user()?;
+        self.vfs
+            .rmdir(&user, &path, Protocol::Sftp, &self.remote_ip)
+            .await
+            .map_err(map_vfs_err)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_string(),
+            language_tag: "en-US".to_string(),
+        })
     }
 
     async fn rename(
@@ -581,8 +776,9 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
+        let user = self.active_user()?;
         self.vfs
-            .rename(&self.user, &oldpath, &newpath, Protocol::Sftp, &self.remote_ip)
+            .rename(&user, &oldpath, &newpath, Protocol::Sftp, &self.remote_ip)
             .await
             .map_err(map_vfs_err)?;
         Ok(Status {

@@ -16,6 +16,8 @@ pub enum VfsError {
     Acl(#[from] AclError),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("directory not empty: {0}")]
+    DirectoryNotEmpty(String),
     #[error("storage error: {0}")]
     Storage(String),
 }
@@ -275,6 +277,58 @@ impl VirtualFs {
         Ok(())
     }
 
+    pub async fn rmdir(
+        &self,
+        user: &UserAccount,
+        raw_path: &str,
+        protocol: Protocol,
+        remote_ip: &str,
+    ) -> Result<(), VfsError> {
+        let norm = normalize_virtual_path(raw_path);
+        if norm == "/" {
+            return Err(AclError::PermissionDenied("cannot remove root directory".into()).into());
+        }
+
+        let resolved = resolve_path(user, &norm, Permission::Delete)?;
+        if resolved.virtual_path == resolved.mount_path
+            || resolved.s3_key.is_empty()
+            || resolved.s3_key.ends_with('/')
+            || !virtual_mount_children(user, &norm).is_empty()
+        {
+            return Err(AclError::PermissionDenied(format!(
+                "cannot remove mount point: {}",
+                resolved.virtual_path
+            ))
+            .into());
+        }
+
+        let dir_key = format!("{}/", resolved.s3_key);
+        let entries = match self.op.list(&dir_key).await {
+            Ok(v) => v,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+
+        if entries.iter().any(|e| e.path() != dir_key) {
+            return Err(VfsError::DirectoryNotEmpty(resolved.virtual_path));
+        }
+
+        self.op.delete(&dir_key).await?;
+        self.db
+            .write_audit(AuditEvent {
+                protocol: protocol.as_str().to_string(),
+                username: user.username.clone(),
+                action: "rmdir".to_string(),
+                path: resolved.virtual_path,
+                size_bytes: 0,
+                status: "ok".to_string(),
+                detail: dir_key,
+                remote_ip: remote_ip.to_string(),
+            })
+            .await;
+        Ok(())
+    }
+
     pub async fn rename(
         &self,
         user: &UserAccount,
@@ -285,7 +339,19 @@ impl VirtualFs {
     ) -> Result<(), VfsError> {
         let old_res = resolve_path(user, old_raw, Permission::Rename)?;
         let new_res = resolve_path(user, new_raw, Permission::Write)?;
+        if old_res.mount_path != new_res.mount_path {
+            return Err(AclError::PermissionDenied(format!(
+                "cross-mount rename from {} to {} is not allowed",
+                old_res.mount_path, new_res.mount_path
+            ))
+            .into());
+        }
+
         let meta = self.op.stat(&old_res.s3_key).await?;
+        if old_res.s3_key == new_res.s3_key {
+            return Ok(());
+        }
+
         let size = meta.content_length();
         self.op.copy(&old_res.s3_key, &new_res.s3_key).await?;
         self.op.delete(&old_res.s3_key).await?;

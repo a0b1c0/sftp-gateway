@@ -36,6 +36,7 @@ export async function xsqldQuery(env, sql, args = []) {
         { type: "close" },
       ],
     }),
+    signal: AbortSignal.timeout(10000),
   });
 
   if (!resp.ok) {

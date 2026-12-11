@@ -382,16 +382,30 @@ impl XsqldClient {
         Ok(id)
     }
 
-    pub async fn reset_stale_running_jobs(&self) -> Result<u64> {
+    pub async fn reset_stale_running_jobs(&self, stale_after_ms: i64) -> Result<u64> {
         let now = Utc::now().timestamp_millis();
+        let cutoff = now - stale_after_ms.max(0);
         let (_, affected) = self
             .query(
-                "UPDATE delivery_jobs SET status = 'pending', next_retry_at = ?, updated_at = ? WHERE status = 'running'",
-                vec![HranaArg::int(now), HranaArg::int(now)],
+                "UPDATE delivery_jobs
+                 SET status = 'pending', next_retry_at = ?, updated_at = ?
+                 WHERE status = 'running' AND updated_at < ?",
+                vec![HranaArg::int(now), HranaArg::int(now), HranaArg::int(cutoff)],
                 true,
             )
             .await?;
         Ok(affected)
+    }
+
+    pub async fn touch_running_job(&self, job_id: &str) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        self.query(
+            "UPDATE delivery_jobs SET updated_at = ? WHERE id = ? AND status = 'running'",
+            vec![HranaArg::int(now), HranaArg::uuid_blob(job_id)?],
+            true,
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn claim_due_jobs(&self, limit: i64) -> Result<Vec<DeliveryJob>> {
@@ -411,13 +425,32 @@ impl XsqldClient {
         let mut claimed = Vec::new();
         for r in rows {
             let id = col_str(&r, "id");
-            let (_, affected) = self
+            let id_arg = match HranaArg::uuid_blob(&id) {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::error!(job_id = %id, error = %e, "invalid delivery_jobs UUID while claiming; skipping");
+                    continue;
+                }
+            };
+            let affected = match self
                 .query(
                     "UPDATE delivery_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'",
-                    vec![HranaArg::int(now), HranaArg::uuid_blob(&id)?],
+                    vec![HranaArg::int(now), id_arg],
                     true,
                 )
-                .await?;
+                .await
+            {
+                Ok((_, affected)) => affected,
+                Err(e) => {
+                    tracing::error!(
+                        job_id = %id,
+                        claimed_so_far = claimed.len(),
+                        error = %e,
+                        "failed to claim delivery job; returning already-claimed jobs"
+                    );
+                    break;
+                }
+            };
             if affected == 1 {
                 claimed.push(DeliveryJob {
                     id,
@@ -527,7 +560,7 @@ impl XsqldClient {
 
     // ---------------- Pull Schedules ----------------
 
-    pub async fn list_due_pull_schedules(&self) -> Result<Vec<PullSchedule>> {
+    pub async fn claim_due_pull_schedules(&self) -> Result<Vec<PullSchedule>> {
         let now = Utc::now().timestamp_millis();
         let (rows, _) = self
             .query(
@@ -540,19 +573,58 @@ impl XsqldClient {
             )
             .await?;
 
-        Ok(rows
-            .iter()
-            .map(|r| PullSchedule {
-                id: col_str(r, "id"),
-                name: col_str(r, "name"),
-                target_id: col_str(r, "target_id"),
-                remote_dir: col_str(r, "remote_dir"),
-                filename_glob: col_str(r, "filename_glob"),
-                s3_prefix: col_str(r, "s3_prefix"),
-                interval_secs: col_i64(r, "interval_secs").max(30),
-                delete_after_pull: col_i64(r, "delete_after_pull") != 0,
-            })
-            .collect())
+        let mut claimed = Vec::new();
+        for r in &rows {
+            let id = col_str(r, "id");
+            let interval_secs = col_i64(r, "interval_secs").max(30);
+            let lease_until = now + interval_secs.max(960) * 1000;
+            let id_arg = match HranaArg::uuid_blob(&id) {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::error!(schedule_id = %id, error = %e, "invalid pull_schedules UUID while claiming; skipping");
+                    continue;
+                }
+            };
+            let affected = match self
+                .query(
+                    "UPDATE pull_schedules
+                     SET next_run_at = ?, updated_at = ?
+                     WHERE id = ? AND enabled = 1 AND next_run_at <= ?",
+                    vec![
+                        HranaArg::int(lease_until),
+                        HranaArg::int(now),
+                        id_arg,
+                        HranaArg::int(now),
+                    ],
+                    true,
+                )
+                .await
+            {
+                Ok((_, affected)) => affected,
+                Err(e) => {
+                    tracing::error!(
+                        schedule_id = %id,
+                        claimed_so_far = claimed.len(),
+                        error = %e,
+                        "failed to claim pull schedule; returning already-claimed schedules"
+                    );
+                    break;
+                }
+            };
+            if affected == 1 {
+                claimed.push(PullSchedule {
+                    id,
+                    name: col_str(r, "name"),
+                    target_id: col_str(r, "target_id"),
+                    remote_dir: col_str(r, "remote_dir"),
+                    filename_glob: col_str(r, "filename_glob"),
+                    s3_prefix: col_str(r, "s3_prefix"),
+                    interval_secs,
+                    delete_after_pull: col_i64(r, "delete_after_pull") != 0,
+                });
+            }
+        }
+        Ok(claimed)
     }
 
     pub async fn has_pulled_file(

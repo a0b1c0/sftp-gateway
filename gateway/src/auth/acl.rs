@@ -44,6 +44,8 @@ pub fn normalize_s3_prefix(raw: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct ResolvedPath {
     pub virtual_path: String,
+    /// Canonical normalized mount path of the matched `PathRule`.
+    pub mount_path: String,
     /// Relative key under the configured S3 root_prefix (no leading `/`).
     pub s3_key: String,
 }
@@ -56,7 +58,7 @@ pub fn resolve_path(
 ) -> Result<ResolvedPath, AclError> {
     let norm = normalize_virtual_path(raw_path);
 
-    let mut best: Option<(&PathRule, String)> = None;
+    let mut best: Option<(&PathRule, String, String)> = None;
     let mut best_len = 0usize;
 
     for rule in &user.path_rules {
@@ -73,13 +75,13 @@ pub fn resolve_path(
         if let Some(rel) = matched_rel {
             let mlen = mount.len();
             if best.is_none() || mlen > best_len {
-                best = Some((rule, rel));
+                best = Some((rule, mount, rel));
                 best_len = mlen;
             }
         }
     }
 
-    let (rule, rel) = best.ok_or_else(|| AclError::NotFound(norm.clone()))?;
+    let (rule, mount_path, rel) = best.ok_or_else(|| AclError::NotFound(norm.clone()))?;
 
     if !rule.permissions.contains(&required) {
         return Err(AclError::PermissionDenied(format!(
@@ -97,6 +99,7 @@ pub fn resolve_path(
 
     Ok(ResolvedPath {
         virtual_path: norm,
+        mount_path,
         s3_key,
     })
 }
@@ -201,7 +204,15 @@ mod tests {
     fn test_resolve_permissions_and_mapping() {
         let user = sample_user();
         let res = resolve_path(&user, "/inbox/order.csv", Permission::Write).unwrap();
+        assert_eq!(res.virtual_path, "/inbox/order.csv");
+        assert_eq!(res.mount_path, "/inbox");
         assert_eq!(res.s3_key, "partners/a/inbox/order.csv");
+
+        // Exact mount point carries canonical mount_path and trailing-slash prefix
+        let mount_res = resolve_path(&user, "/inbox/", Permission::List).unwrap();
+        assert_eq!(mount_res.virtual_path, "/inbox");
+        assert_eq!(mount_res.mount_path, "/inbox");
+        assert_eq!(mount_res.s3_key, "partners/a/inbox/");
 
         // Reading from write-only inbox must fail
         assert!(matches!(
@@ -220,6 +231,31 @@ mod tests {
             resolve_path(&user, "/secret/data.txt", Permission::Read),
             Err(AclError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_resolve_longest_mount_path() {
+        let mut user = sample_user();
+        user.path_rules.push(PathRule {
+            virtual_path: "/".into(),
+            s3_prefix: "partners/a/root".into(),
+            permissions: [Permission::List, Permission::Read].into_iter().collect(),
+        });
+        user.path_rules.push(PathRule {
+            virtual_path: "/inbox/special/".into(),
+            s3_prefix: "partners/a/special".into(),
+            permissions: [Permission::List, Permission::Read, Permission::Write]
+                .into_iter()
+                .collect(),
+        });
+
+        let root_file = resolve_path(&user, "/readme.txt", Permission::Read).unwrap();
+        assert_eq!(root_file.mount_path, "/");
+        assert_eq!(root_file.s3_key, "partners/a/root/readme.txt");
+
+        let nested = resolve_path(&user, "/inbox/special/item.csv", Permission::Read).unwrap();
+        assert_eq!(nested.mount_path, "/inbox/special");
+        assert_eq!(nested.s3_key, "partners/a/special/item.csv");
     }
 
     #[test]

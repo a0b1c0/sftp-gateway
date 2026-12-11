@@ -723,8 +723,8 @@ export function renderAppHtml(opts = {}) {
           <div class="guide-top">
             <div class="guide-endpoints">
               <strong style="font-size:13px">对外传输入口（给合作方连接）</strong>
-              <span id="epSftpPill" class="ep-pill" onclick="copyText('${gatewayHost}:' + GATEWAY_PORTS.sftp_port, '已复制 SFTP 地址')" title="点击复制">SFTP：<code id="epSftpCode">${gatewayHost}:${sftpPort}</code></span>
-              <span id="epFtpPill" class="ep-pill" onclick="copyText('${gatewayHost}:' + GATEWAY_PORTS.ftp_port, '已复制 FTPS/FTP 地址')" title="点击复制">FTPS / FTP：<code id="epFtpCode">${gatewayHost}:${ftpPort}</code></span>
+              <span id="epSftpPill" class="ep-pill" data-action="copy-ep" data-ep="sftp" title="点击复制">SFTP：<code id="epSftpCode">${gatewayHost}:${sftpPort}</code></span>
+              <span id="epFtpPill" class="ep-pill" data-action="copy-ep" data-ep="ftp" title="点击复制">FTPS / FTP：<code id="epFtpCode">${gatewayHost}:${ftpPort}</code></span>
             </div>
             <span style="font-size:11px;color:var(--muted)">当前后台仅限内部管理，与外部传输入口隔离</span>
           </div>
@@ -838,6 +838,7 @@ export function renderAppHtml(opts = {}) {
           <div class="card-head">
             <h3>IP 封禁列表 <span class="sub-hint">连续 5 次认证失败自动递进封禁（10m → 1h → 24h → 7d → 30d），手动封禁/解封实时通知网关生效</span></h3>
           </div>
+          <div id="bansTruncBanner" class="hidden" style="padding:10px 18px;background:var(--warn-soft);color:var(--warn);border-bottom:1px solid var(--border);font-size:12px"></div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>IP 地址</th><th>类型 / 递进等级</th><th>失败次数</th><th>解封时间 / 剩余</th><th>封禁原因</th><th>更新时间</th><th>操作</th></tr></thead>
@@ -956,10 +957,10 @@ export function renderAppHtml(opts = {}) {
     let CURRENT_TAB = "users";
     let EDIT_CONTEXT = null; // { kind: "user"|"rule"|"target"|"route"|"pull", id }
     let SELECTED_ROLE_PRESET = "none";
-    const GATEWAY_HOST = "${gatewayHost}";
+    const GATEWAY_HOST = ${JSON.stringify(gatewayHost)};
     let GATEWAY_PORTS = { sftp_enabled: ${Boolean(ports.sftp_enabled)}, sftp_port: ${sftpPort}, ftp_enabled: ${Boolean(ports.ftp_enabled)}, ftp_port: ${ftpPort}, pasv_start: ${Number(ports.pasv_start || 50000)}, pasv_end: ${Number(ports.pasv_end || 50009)}, reload_port: ${Number(ports.reload_port || 8443)} };
     let LOG_PAGER = { page: 1, page_size: 50, total: 0, total_pages: 1, q: "" };
-    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], portsInfo: null, adminAuth: null, passkeys: [] };
+    let STATE = { users: [], rules: [], targets: [], routes: [], pulls: [], jobs: [], logs: [], bans: [], bansTotal: 0, bansTruncated: false, portsInfo: null, adminAuth: null, passkeys: [] };
 
     const TAB_META = {
       users:    { title: "登录账号",     action: "+ 新建账号" },
@@ -1090,6 +1091,8 @@ export function renderAppHtml(opts = {}) {
           jobs: j.jobs || [],
           logs: l.logs || [],
           bans: b.bans || [],
+          bansTotal: Number(b.total ?? (b.bans || []).length),
+          bansTruncated: Boolean(b.truncated),
           portsInfo: gp || null,
           adminAuth: aa || null,
           passkeys: pk.passkeys || [],
@@ -1105,6 +1108,58 @@ export function renderAppHtml(opts = {}) {
       }
     }
 
+    async function refreshTab(tab) {
+      try {
+        if (tab === "users") {
+          const [u, r] = await Promise.all([api("/api/users"), api("/api/path-rules")]);
+          STATE.users = u.users || [];
+          STATE.rules = r.path_rules || [];
+        } else if (tab === "rules") {
+          const r = await api("/api/path-rules");
+          STATE.rules = r.path_rules || [];
+        } else if (tab === "targets") {
+          const t = await api("/api/targets");
+          STATE.targets = t.targets || [];
+        } else if (tab === "routes") {
+          const rt = await api("/api/routes");
+          STATE.routes = rt.routes || [];
+        } else if (tab === "pulls") {
+          const p = await api("/api/pulls");
+          STATE.pulls = p.pulls || [];
+        } else if (tab === "jobs") {
+          const j = await api("/api/jobs");
+          STATE.jobs = j.jobs || [];
+        } else if (tab === "logs") {
+          await fetchLogsPage();
+          return;
+        } else if (tab === "bans") {
+          const b = await api("/api/ip-bans");
+          STATE.bans = b.bans || [];
+          STATE.bansTotal = Number(b.total ?? STATE.bans.length);
+          STATE.bansTruncated = Boolean(b.truncated);
+        } else if (tab === "ports") {
+          const gp = await api("/api/gateway-ports?include_firewall=1");
+          if (gp?.ports) GATEWAY_PORTS = gp.ports;
+          STATE.portsInfo = gp || null;
+        } else if (tab === "admin") {
+          STATE.adminAuth = await api("/api/admin-auth");
+        } else if (tab === "passkeys") {
+          const pk = await api("/api/passkeys");
+          STATE.passkeys = pk.passkeys || [];
+        } else {
+          await refreshAll(false);
+          return;
+        }
+        renderAll();
+      } catch (e) {
+        if (e.status === 401) {
+          location.reload();
+        } else {
+          toast("刷新失败：" + e.message, "err");
+        }
+      }
+    }
+
     function renderAll() {
       const userMap = Object.fromEntries(STATE.users.map((x) => [x.id, x.username]));
       const targetMap = Object.fromEntries(STATE.targets.map((x) => [x.id, x.name]));
@@ -1116,7 +1171,7 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("cnt-pulls").textContent = STATE.pulls.length;
       document.getElementById("cnt-jobs").textContent = STATE.jobs.length;
       document.getElementById("cnt-logs").textContent = LOG_PAGER.total;
-      document.getElementById("cnt-bans").textContent = STATE.bans.length;
+      document.getElementById("cnt-bans").textContent = STATE.bansTotal || STATE.bans.length;
       document.getElementById("cnt-ports").textContent = STATE.portsInfo?.managed_rules ? STATE.portsInfo.managed_rules.length : "·";
       document.getElementById("cnt-passkeys").textContent = STATE.passkeys.length;
 
@@ -1139,10 +1194,10 @@ export function renderAppHtml(opts = {}) {
             <td>\${x.allowed_ips ? \`<code>\${esc(x.allowed_ips)}</code>\` : '<span style="color:var(--muted)">不限</span>'}</td>
             <td>\${esc(x.note || '-')}</td>
             <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" onclick="copyConn('\${esc(x.username)}')">连接</button>
-              <button class="btn btn-ghost btn-sm" onclick="openEditUser('\${esc(x.id)}')">编辑</button>
-              <button class="btn btn-ghost btn-sm" onclick="toggleUser('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
-              <button class="btn btn-danger btn-sm" onclick="delItem('/api/users/\${esc(x.id)}', '删除账号及关联路径规则？')">删除</button>
+              <button class="btn btn-ghost btn-sm" data-action="copy-conn" data-username="\${esc(x.username)}">连接</button>
+              <button class="btn btn-ghost btn-sm" data-action="edit-user" data-id="\${esc(x.id)}">编辑</button>
+              <button class="btn btn-ghost btn-sm" data-action="toggle-user" data-id="\${esc(x.id)}" data-next="\${x.enabled ? '0' : '1'}">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/users/\${esc(x.id)}" data-tab="users" data-confirm="删除账号及关联路径规则？">删除</button>
             </td>
           </tr>\`).join("")
         : '<tr><td colspan="7" class="empty">暂无登录账号，点击右上角「+ 新建账号」创建第一个 SFTP/FTP 账号</td></tr>';
@@ -1154,8 +1209,8 @@ export function renderAppHtml(opts = {}) {
             <td><code>sftp/\${esc(x.s3_prefix.replace(/^\\/+/, ''))}</code></td>
             <td>\${x.permissions.split(',').filter(Boolean).map((p) => \`<span class="badge badge-gray">\${esc(p)}</span>\`).join('')}</td>
             <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" onclick="openEditRule('\${esc(x.id)}')">编辑</button>
-              <button class="btn btn-danger btn-sm" onclick="delItem('/api/path-rules/\${esc(x.id)}', '确认删除该路径规则？')">删除</button>
+              <button class="btn btn-ghost btn-sm" data-action="edit-rule" data-id="\${esc(x.id)}">编辑</button>
+              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/path-rules/\${esc(x.id)}" data-tab="rules" data-confirm="确认删除该路径规则？">删除</button>
             </td>
           </tr>\`).join("")
         : '<tr><td colspan="5" class="empty">暂无路径映射规则，请先创建账号再配置虚拟路径与权限</td></tr>';
@@ -1169,9 +1224,9 @@ export function renderAppHtml(opts = {}) {
             <td>\${esc(x.username)}</td>
             <td><code>\${esc(x.remote_dir)}</code></td>
             <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" onclick="openEditTarget('\${esc(x.id)}')">编辑</button>
-              <button class="btn btn-ghost btn-sm" onclick="toggleTarget('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
-              <button class="btn btn-danger btn-sm" onclick="delItem('/api/targets/\${esc(x.id)}', '确认删除该外部投递目标？')">删除</button>
+              <button class="btn btn-ghost btn-sm" data-action="edit-target" data-id="\${esc(x.id)}">编辑</button>
+              <button class="btn btn-ghost btn-sm" data-action="toggle-target" data-id="\${esc(x.id)}" data-next="\${x.enabled ? '0' : '1'}">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/targets/\${esc(x.id)}" data-tab="targets" data-confirm="确认删除该外部投递目标？">删除</button>
             </td>
           </tr>\`).join("")
         : '<tr><td colspan="7" class="empty">暂无外部投递目标，点击右上角「+ 新增投递目标」配置</td></tr>';
@@ -1185,9 +1240,9 @@ export function renderAppHtml(opts = {}) {
             <td><code>\${esc(x.filename_glob)}</code></td>
             <td><span class="badge badge-blue">\${esc(targetMap[x.target_id] || x.target_id)}</span></td>
             <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" onclick="openEditRoute('\${esc(x.id)}')">编辑</button>
-              <button class="btn btn-ghost btn-sm" onclick="toggleRoute('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
-              <button class="btn btn-danger btn-sm" onclick="delItem('/api/routes/\${esc(x.id)}', '确认删除该自动路由？')">删除</button>
+              <button class="btn btn-ghost btn-sm" data-action="edit-route" data-id="\${esc(x.id)}">编辑</button>
+              <button class="btn btn-ghost btn-sm" data-action="toggle-route" data-id="\${esc(x.id)}" data-next="\${x.enabled ? '0' : '1'}">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/routes/\${esc(x.id)}" data-tab="routes" data-confirm="确认删除该自动路由？">删除</button>
             </td>
           </tr>\`).join("")
         : '<tr><td colspan="7" class="empty">暂无自动投递路由，配置后收到文件将自动推送到外部目标</td></tr>';
@@ -1202,10 +1257,10 @@ export function renderAppHtml(opts = {}) {
             <td class="nowrap">每 \${esc(x.interval_secs)}s\${x.delete_after_pull ? ' · 拉后删' : ''}</td>
             <td style="max-width:220px;word-break:break-word">\${x.last_error ? \`<span style="color:var(--danger)">\${esc(x.last_error)}</span>\` : fmtTime(x.last_run_at)}</td>
             <td class="nowrap">
-              <button class="btn btn-ghost btn-sm" onclick="runPullNow('\${esc(x.id)}')">立即拉取</button>
-              <button class="btn btn-ghost btn-sm" onclick="openEditPull('\${esc(x.id)}')">编辑</button>
-              <button class="btn btn-ghost btn-sm" onclick="togglePull('\${esc(x.id)}', \${x.enabled ? 0 : 1})">\${x.enabled ? '停用' : '启用'}</button>
-              <button class="btn btn-danger btn-sm" onclick="delItem('/api/pulls/\${esc(x.id)}', '确认删除该定时拉取任务？')">删除</button>
+              <button class="btn btn-ghost btn-sm" data-action="run-pull" data-id="\${esc(x.id)}">立即拉取</button>
+              <button class="btn btn-ghost btn-sm" data-action="edit-pull" data-id="\${esc(x.id)}">编辑</button>
+              <button class="btn btn-ghost btn-sm" data-action="toggle-pull" data-id="\${esc(x.id)}" data-next="\${x.enabled ? '0' : '1'}">\${x.enabled ? '停用' : '启用'}</button>
+              <button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/pulls/\${esc(x.id)}" data-tab="pulls" data-confirm="确认删除该定时拉取任务？">删除</button>
             </td>
           </tr>\`).join("")
         : '<tr><td colspan="8" class="empty">暂无定时拉取任务，可配置定期从外部 SFTP/FTP 拉取文件存入 S3</td></tr>';
@@ -1220,10 +1275,20 @@ export function renderAppHtml(opts = {}) {
               <td>\${esc(x.retry_count)} / \${esc(x.max_retries)}</td>
               <td style="color:var(--danger);max-width:260px;word-break:break-word">\${esc(x.last_error || '-')}</td>
               <td>\${fmtTime(x.created_at)}</td>
-              <td><button class="btn btn-ghost btn-sm" onclick="retryJob('\${esc(x.id)}')">重试</button></td>
+              <td><button class="btn btn-ghost btn-sm" data-action="retry-job" data-id="\${esc(x.id)}">重试</button></td>
             </tr>\`;
           }).join("")
         : '<tr><td colspan="7" class="empty">暂无投递任务</td></tr>';
+
+      const truncBanner = document.getElementById("bansTruncBanner");
+      if (truncBanner) {
+        if (STATE.bansTruncated) {
+          truncBanner.textContent = "当前生效封禁共 " + STATE.bansTotal + " 条，仅展示最近更新的 " + STATE.bans.length + " 条。";
+          truncBanner.classList.remove("hidden");
+        } else {
+          truncBanner.classList.add("hidden");
+        }
+      }
 
       document.getElementById("tb-bans").innerHTML = STATE.bans.length
         ? STATE.bans.map((x) => {
@@ -1253,7 +1318,7 @@ export function renderAppHtml(opts = {}) {
               <td class="nowrap">\${remText}</td>
               <td>\${esc(x.reason || '-')}</td>
               <td class="nowrap">\${fmtTime(x.updated_at)}</td>
-              <td class="nowrap"><button class="btn btn-danger btn-sm" onclick="delItem('/api/ip-bans/\${esc(x.id)}', '确认解除 IP \${esc(x.ip)} 的封禁？')">解除封禁</button></td>
+              <td class="nowrap"><button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/ip-bans/\${esc(x.id)}" data-tab="bans" data-confirm="确认解除 IP \${esc(x.ip)} 的封禁？">解除封禁</button></td>
             </tr>\`;
           }).join("")
         : '<tr><td colspan="7" class="empty">当前没有生效中的 IP 封禁记录</td></tr>';
@@ -1261,11 +1326,11 @@ export function renderAppHtml(opts = {}) {
       document.getElementById("tb-passkeys").innerHTML = STATE.passkeys.length
         ? STATE.passkeys.map((x) => \`<tr>
             <td><strong>\${esc(x.name)}</strong></td>
-            <td><span class="badge badge-blue">\${x.alg === -7 ? 'ES256 (P-256)' : (x.alg === -257 ? 'RS256' : x.alg)}</span></td>
+            <td><span class="badge badge-blue">\${x.alg === -7 ? 'ES256 (P-256)' : (x.alg === -257 ? 'RS256' : esc(x.alg))}</span></td>
             <td>\${esc(x.sign_count)}</td>
             <td class="nowrap">\${fmtTime(x.created_at)}</td>
             <td class="nowrap">\${fmtTime(x.last_used_at)}</td>
-            <td class="nowrap"><button class="btn btn-danger btn-sm" onclick="delItem('/api/passkeys/\${esc(x.id)}', '确认解绑该 Passkey 设备？')">解绑</button></td>
+            <td class="nowrap"><button class="btn btn-danger btn-sm" data-action="del-item" data-url="/api/passkeys/\${esc(x.id)}" data-tab="passkeys" data-confirm="确认解绑该 Passkey 设备？">解绑</button></td>
           </tr>\`).join("")
         : '<tr><td colspan="6" class="empty">尚未绑定 Passkey，点击右上角「+ 绑定本机 Passkey」开启 Touch ID / 面容 / 硬件密钥登录</td></tr>';
 
@@ -1319,8 +1384,8 @@ export function renderAppHtml(opts = {}) {
         if (uEl) delete uEl.dataset.dirty;
         const pEl = document.getElementById("a_pass");
         if (pEl) { pEl.value = ""; pEl.type = "password"; }
-        toast("管理员凭据已加密保存，下次登录生效");
-        await refreshAll(false);
+        toast("管理员凭据已加密保存，其他旧会话已立即失效");
+        await refreshTab("admin");
       } catch (e) {
         toast("保存失败：" + e.message, "err");
       } finally {
@@ -1408,10 +1473,10 @@ export function renderAppHtml(opts = {}) {
         } else {
           toast("端口已保存并放行新规则，等待网关完成重启（旧规则已暂留保护）", "ok");
         }
-        await refreshAll(false);
-        await loadFirewallRules(false);
+        await refreshTab("ports");
       } catch (e) {
         toast("保存失败：" + e.message, "err");
+        await refreshTab("ports");
       } finally {
         btn.disabled = false;
         btn.textContent = "保存并同步防火墙";
@@ -1644,8 +1709,9 @@ export function renderAppHtml(opts = {}) {
         </div>
         <div class="form-row">
           <div class="field"><label>远端基础目录</label><input id="f_tdir" value="\${esc(t.remote_dir)}" /></div>
-          <div class="field"><label>SSH Host Key 指纹（可选，防 MITM）</label><input id="f_tfp" value="\${esc(t.ssh_host_key_fingerprint || '')}" placeholder="SHA256:..." /></div>
+          <div class="field"><label>SSH Host Key 指纹（SFTP 必填，FTP/FTPS 留空）</label><input id="f_tfp" value="\${esc(t.ssh_host_key_fingerprint || '')}" placeholder="SFTP 必填，例如 SHA256:..." /></div>
         </div>
+        <div class="checks" style="margin-bottom:14px"><label><input id="f_ttmp" type="checkbox" \${t.use_temp_suffix ? 'checked' : ''} /> 先传 .part 临时文件再改名（防对方读到半截文件）</label></div>
         <div class="field"><label>重置 SSH 私钥 PEM（留空保持不变）</label><textarea id="f_tkey" rows="2" placeholder="留空不修改"></textarea></div>\`;
       document.getElementById("modalBackdrop").classList.remove("hidden");
     }
@@ -1784,8 +1850,9 @@ export function renderAppHtml(opts = {}) {
           </div>
           <div class="form-row">
             <div class="field"><label>远端基础目录</label><input id="f_tdir" value="/" /></div>
-            <div class="field"><label>SSH Host Key 指纹（可选，防 MITM）</label><input id="f_tfp" placeholder="SHA256:..." /></div>
+            <div class="field"><label>SSH Host Key 指纹（SFTP 必填，FTP/FTPS 留空）</label><input id="f_tfp" placeholder="SFTP 必填，例如 SHA256:..." /></div>
           </div>
+          <div class="checks" style="margin-bottom:14px"><label><input id="f_ttmp" type="checkbox" checked /> 先传 .part 临时文件再改名（防对方读到半截文件）</label></div>
           <div class="field"><label>SSH 私钥 PEM（仅 SFTP 公钥登录需要，将加密存库）</label><textarea id="f_tkey" rows="3"></textarea></div>\`;
       } else if (CURRENT_TAB === "routes") {
         if (!STATE.targets.length) return toast("请先创建至少一个外部投递目标", "err");
@@ -1875,6 +1942,9 @@ export function renderAppHtml(opts = {}) {
 
     async function submitModal() {
       const btn = document.getElementById("modalSubmitBtn");
+      const tabToRefresh = EDIT_CONTEXT ? (
+        { user: "users", rule: "rules", target: "targets", route: "routes", pull: "pulls" }[EDIT_CONTEXT.kind] || CURRENT_TAB
+      ) : CURRENT_TAB;
       btn.disabled = true;
       try {
         if (EDIT_CONTEXT) {
@@ -1919,6 +1989,7 @@ export function renderAppHtml(opts = {}) {
                 remote_dir: document.getElementById("f_tdir").value,
                 ssh_host_key_fingerprint: document.getElementById("f_tfp").value,
                 ssh_private_key: document.getElementById("f_tkey").value,
+                use_temp_suffix: document.getElementById("f_ttmp").checked,
                 enabled: t ? Boolean(t.enabled) : true,
               }),
             });
@@ -2019,6 +2090,7 @@ export function renderAppHtml(opts = {}) {
               remote_dir: document.getElementById("f_tdir").value,
               ssh_host_key_fingerprint: document.getElementById("f_tfp").value,
               ssh_private_key: document.getElementById("f_tkey").value,
+              use_temp_suffix: document.getElementById("f_ttmp").checked,
             }),
           });
           toast("投递目标已加密保存");
@@ -2114,7 +2186,7 @@ export function renderAppHtml(opts = {}) {
           toast("Passkey 绑定成功：" + pkName);
         }
         closeModal();
-        await refreshAll(false);
+        await refreshTab(tabToRefresh);
       } catch (e) {
         toast("保存失败：" + e.message, "err");
       } finally {
@@ -2137,7 +2209,7 @@ export function renderAppHtml(opts = {}) {
           }),
         });
         toast(nextEnabled ? "账号已启用" : "账号已停用");
-        await refreshAll(false);
+        await refreshTab("users");
       } catch (e) {
         toast("操作失败：" + e.message, "err");
       }
@@ -2149,10 +2221,22 @@ export function renderAppHtml(opts = {}) {
       try {
         await api("/api/targets/" + id, {
           method: "PUT",
-          body: JSON.stringify({ ...t, password: "", ssh_private_key: "", enabled: Boolean(nextEnabled) }),
+          body: JSON.stringify({
+            name: t.name,
+            protocol: t.protocol,
+            host: t.host,
+            port: Number(t.port),
+            username: t.username,
+            password: "",
+            ssh_private_key: "",
+            ssh_host_key_fingerprint: t.ssh_host_key_fingerprint || "",
+            remote_dir: t.remote_dir || "/",
+            use_temp_suffix: Boolean(t.use_temp_suffix),
+            enabled: Boolean(nextEnabled),
+          }),
         });
         toast(nextEnabled ? "目标已启用" : "目标已停用");
-        await refreshAll(false);
+        await refreshTab("targets");
       } catch (e) { toast("操作失败：" + e.message, "err"); }
     }
 
@@ -2165,7 +2249,7 @@ export function renderAppHtml(opts = {}) {
           body: JSON.stringify({ ...r, enabled: Boolean(nextEnabled) }),
         });
         toast(nextEnabled ? "路由已启用" : "路由已停用");
-        await refreshAll(false);
+        await refreshTab("routes");
       } catch (e) { toast("操作失败：" + e.message, "err"); }
     }
 
@@ -2178,7 +2262,7 @@ export function renderAppHtml(opts = {}) {
           body: JSON.stringify({ ...p, enabled: Boolean(nextEnabled) }),
         });
         toast(nextEnabled ? "拉取任务已启用" : "拉取任务已停用");
-        await refreshAll(false);
+        await refreshTab("pulls");
       } catch (e) { toast("操作失败：" + e.message, "err"); }
     }
 
@@ -2186,7 +2270,7 @@ export function renderAppHtml(opts = {}) {
       try {
         await api("/api/pulls/" + id + "/run", { method: "POST" });
         toast("已触发立即拉取");
-        await refreshAll(false);
+        await refreshTab("pulls");
       } catch (e) { toast("触发失败：" + e.message, "err"); }
     }
 
@@ -2194,22 +2278,58 @@ export function renderAppHtml(opts = {}) {
       try {
         await api("/api/jobs/" + id + "/retry", { method: "POST" });
         toast("任务已重新入队");
-        await refreshAll(false);
+        await refreshTab("jobs");
       } catch (e) {
         toast("重试失败：" + e.message, "err");
       }
     }
 
-    async function delItem(url, msg) {
+    async function delItem(url, msg, tab) {
       if (!confirm(msg)) return;
       try {
         await api(url, { method: "DELETE" });
         toast("已删除");
-        await refreshAll(false);
+        await refreshTab(tab || CURRENT_TAB);
       } catch (e) {
         toast("删除失败：" + e.message, "err");
       }
     }
+
+    document.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-action]");
+      if (!btn) return;
+      const { action, id, username, url, confirm: confirmMsg, next, tab, ep } = btn.dataset;
+      if (action === "copy-ep") {
+        if (ep === "sftp") copyText(GATEWAY_HOST + ":" + GATEWAY_PORTS.sftp_port, "已复制 SFTP 地址");
+        else if (ep === "ftp") copyText(GATEWAY_HOST + ":" + GATEWAY_PORTS.ftp_port, "已复制 FTPS/FTP 地址");
+      } else if (action === "copy-conn") {
+        copyConn(username || "");
+      } else if (action === "edit-user") {
+        openEditUser(id);
+      } else if (action === "toggle-user") {
+        toggleUser(id, Number(next));
+      } else if (action === "edit-rule") {
+        openEditRule(id);
+      } else if (action === "edit-target") {
+        openEditTarget(id);
+      } else if (action === "toggle-target") {
+        toggleTarget(id, Number(next));
+      } else if (action === "edit-route") {
+        openEditRoute(id);
+      } else if (action === "toggle-route") {
+        toggleRoute(id, Number(next));
+      } else if (action === "run-pull") {
+        runPullNow(id);
+      } else if (action === "edit-pull") {
+        openEditPull(id);
+      } else if (action === "toggle-pull") {
+        togglePull(id, Number(next));
+      } else if (action === "retry-job") {
+        retryJob(id);
+      } else if (action === "del-item") {
+        delItem(url, confirmMsg || "确认删除？", tab || CURRENT_TAB);
+      }
+    });
 
     refreshAll(false);
   </script>

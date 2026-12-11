@@ -89,9 +89,10 @@ function parseAuthData(authData) {
   const rpIdHash = authData.slice(0, 32);
   const flags = authData[32];
   const userPresent = (flags & 0x01) !== 0;
+  const userVerified = (flags & 0x04) !== 0;
   const view = new DataView(authData.buffer, authData.byteOffset, authData.byteLength);
   const signCount = view.getUint32(33, false);
-  return { rpIdHash, flags, userPresent, signCount };
+  return { rpIdHash, flags, userPresent, userVerified, signCount };
 }
 
 async function importSpkiKey(spkiBytes, alg) {
@@ -234,7 +235,7 @@ export async function verifyAuthentication(env, url, body) {
   }
 
   const prevCount = Number(keyRow.sign_count || 0);
-  if (parsed.signCount > 0 && prevCount > 0 && parsed.signCount <= prevCount) {
+  if ((parsed.signCount > 0 || prevCount > 0) && parsed.signCount <= prevCount) {
     throw new Error("authenticator signCount did not increment (possible cloned key)");
   }
 
@@ -275,5 +276,5 @@ export async function verifyAuthentication(env, url, body) {
     [Math.max(parsed.signCount, prevCount), now, uuidBlob(keyRow.id)]
   );
 
-  return { id: keyRow.id, name: keyRow.name };
+  return { id: keyRow.id, name: keyRow.name, userVerified: parsed.userVerified };
 }

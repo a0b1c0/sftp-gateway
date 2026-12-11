@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -116,6 +117,7 @@ pub async fn run_reload_server(
     auth: AuthService,
     shutdown: Arc<Notify>,
     runtime_ports: RuntimePorts,
+    ready: Arc<AtomicBool>,
 ) -> Result<()> {
     let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
     let listener = TcpListener::bind(&listen_addr)
@@ -132,6 +134,7 @@ pub async fn run_reload_server(
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, "reload webhook accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
@@ -151,10 +154,20 @@ pub async fn run_reload_server(
         let auth = auth.clone();
         let shutdown = shutdown.clone();
         let ports = ports.clone();
+        let ready = ready.clone();
 
         tokio::spawn(async move {
             let _permit = permit;
-            let fut = handle_conn(tcp, peer.ip(), acceptor, &expected, auth, shutdown, &ports);
+            let fut = handle_conn(
+                tcp,
+                peer.ip(),
+                acceptor,
+                &expected,
+                auth,
+                shutdown,
+                &ports,
+                &ready,
+            );
             if let Err(e) = timeout(Duration::from_secs(10), fut).await {
                 tracing::debug!(%peer, error = %e, "reload webhook connection timed out");
             }
@@ -162,6 +175,7 @@ pub async fn run_reload_server(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_conn(
     tcp: tokio::net::TcpStream,
     peer_ip: IpAddr,
@@ -170,6 +184,7 @@ async fn handle_conn(
     auth: AuthService,
     shutdown: Arc<Notify>,
     ports: &RuntimePorts,
+    ready: &AtomicBool,
 ) {
     let Ok(mut stream) = acceptor.accept(tcp).await else {
         return;
@@ -219,8 +234,15 @@ async fn handle_conn(
         ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
     } else if path == "/internal/restart" {
         tracing::info!("accepted graceful restart request via webhook");
+        ready.store(false, Ordering::Release);
         trigger_restart = true;
         ("200 OK", r#"{"ok":true,"restarting":true}"#.to_string())
+    } else if !ready.load(Ordering::Acquire) {
+        tracing::warn!("rejected /internal/reload because gateway is not ready or shutting down");
+        (
+            "503 Service Unavailable",
+            r#"{"error":"service_not_ready"}"#.to_string(),
+        )
     } else {
         match auth.reload_from_db().await {
             Ok((users, bans)) => {

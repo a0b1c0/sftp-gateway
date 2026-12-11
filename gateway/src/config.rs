@@ -7,6 +7,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub xsqld: XsqldConfig,
+    #[serde(default)]
     pub s3: S3Config,
     #[serde(default)]
     pub sftp: SftpConfig,
@@ -27,8 +28,11 @@ pub struct XsqldConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct S3Config {
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub region: String,
+    #[serde(default)]
     pub bucket: String,
     #[serde(default = "default_root_prefix")]
     pub root_prefix: String,
@@ -36,6 +40,19 @@ pub struct S3Config {
     pub access_key_id: String,
     #[serde(default)]
     pub secret_access_key: String,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            root_prefix: default_root_prefix(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+        }
+    }
 }
 
 fn default_root_prefix() -> String {
@@ -88,7 +105,7 @@ pub struct FtpConfig {
     pub ftps_cert_path: String,
     #[serde(default)]
     pub ftps_key_path: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub ftps_required: bool,
 }
 
@@ -102,13 +119,13 @@ impl Default for FtpConfig {
             passive_port_end: default_passive_end(),
             ftps_cert_path: String::new(),
             ftps_key_path: String::new(),
-            ftps_required: false,
+            ftps_required: true,
         }
     }
 }
 
 fn default_ftp_listen() -> String {
-    "0.0.0.0:2121".to_string()
+    "0.0.0.0:21".to_string()
 }
 fn default_passive_host() -> String {
     "127.0.0.1".to_string()
@@ -117,7 +134,7 @@ fn default_passive_start() -> u16 {
     50000
 }
 fn default_passive_end() -> u16 {
-    50100
+    50009
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +145,12 @@ pub struct DeliveryConfig {
     pub poll_interval_secs: u64,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: usize,
+    #[serde(default)]
+    pub allow_private_targets: bool,
+    #[serde(default)]
+    pub allowed_private_cidrs: Vec<String>,
+    #[serde(default)]
+    pub allow_unverified_sftp_host_key: bool,
 }
 
 impl Default for DeliveryConfig {
@@ -136,6 +159,9 @@ impl Default for DeliveryConfig {
             enabled: true,
             poll_interval_secs: default_poll_interval(),
             max_concurrency: default_max_concurrency(),
+            allow_private_targets: false,
+            allowed_private_cidrs: Vec::new(),
+            allow_unverified_sftp_host_key: false,
         }
     }
 }
@@ -231,9 +257,33 @@ impl AppConfig {
                 cfg.ftp.passive_host = v;
             }
         }
+        if let Ok(v) = env::var("FTPS_REQUIRED") {
+            if !v.trim().is_empty() {
+                cfg.ftp.ftps_required = parse_bool_env(&v);
+            }
+        }
+        if let Ok(v) = env::var("DELIVERY_ALLOW_PRIVATE_TARGETS") {
+            if !v.trim().is_empty() {
+                cfg.delivery.allow_private_targets = parse_bool_env(&v);
+            }
+        }
+        if let Ok(v) = env::var("DELIVERY_ALLOWED_PRIVATE_CIDRS") {
+            if !v.trim().is_empty() {
+                cfg.delivery.allowed_private_cidrs = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = env::var("DELIVERY_ALLOW_UNVERIFIED_SFTP_HOST_KEY") {
+            if !v.trim().is_empty() {
+                cfg.delivery.allow_unverified_sftp_host_key = parse_bool_env(&v);
+            }
+        }
         if let Ok(v) = env::var("RELOAD_ENABLED") {
-            if !v.is_empty() {
-                cfg.reload.enabled = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+            if !v.trim().is_empty() {
+                cfg.reload.enabled = parse_bool_env(&v);
             }
         }
         if let Ok(v) = env::var("RELOAD_LISTEN_ADDR") {
@@ -249,8 +299,79 @@ impl AppConfig {
 
         anyhow::ensure!(!cfg.xsqld.db_url.is_empty(), "xsqld.db_url is required");
         anyhow::ensure!(!cfg.xsqld.api_key.is_empty(), "xsqld.api_key / XSQLD_KEY is required");
-        anyhow::ensure!(!cfg.s3.bucket.is_empty(), "s3.bucket is required");
 
         Ok(cfg)
+    }
+}
+
+fn parse_bool_env(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_minimal_config_without_s3_section() {
+        let toml_str = r#"
+[xsqld]
+db_url = "https://example.xsqld.dev"
+api_key = "secret"
+"#;
+        let cfg: AppConfig = toml::from_str(toml_str).expect("minimal config should parse");
+        assert!(cfg.s3.endpoint.is_empty());
+        assert!(cfg.s3.region.is_empty());
+        assert!(cfg.s3.bucket.is_empty());
+        assert_eq!(cfg.s3.root_prefix, "sftp/");
+
+        assert_eq!(cfg.ftp.listen_addr, "0.0.0.0:21");
+        assert_eq!(cfg.ftp.passive_port_start, 50000);
+        assert_eq!(cfg.ftp.passive_port_end, 50009);
+        assert!(cfg.ftp.ftps_required);
+
+        assert!(!cfg.delivery.allow_private_targets);
+        assert!(cfg.delivery.allowed_private_cidrs.is_empty());
+        assert!(!cfg.delivery.allow_unverified_sftp_host_key);
+    }
+
+    #[test]
+    fn test_delivery_security_flags_and_ftps_override() {
+        let toml_str = r#"
+[xsqld]
+db_url = "https://example.xsqld.dev"
+api_key = "secret"
+
+[ftp]
+ftps_required = false
+
+[delivery]
+allow_private_targets = true
+allowed_private_cidrs = ["10.0.0.0/8", "192.168.1.5"]
+allow_unverified_sftp_host_key = true
+"#;
+        let cfg: AppConfig = toml::from_str(toml_str).expect("explicit config should parse");
+        assert!(!cfg.ftp.ftps_required);
+        assert!(cfg.delivery.allow_private_targets);
+        assert_eq!(
+            cfg.delivery.allowed_private_cidrs,
+            vec!["10.0.0.0/8".to_string(), "192.168.1.5".to_string()]
+        );
+        assert!(cfg.delivery.allow_unverified_sftp_host_key);
+    }
+
+    #[test]
+    fn test_parse_bool_env() {
+        assert!(parse_bool_env("1"));
+        assert!(parse_bool_env("true"));
+        assert!(parse_bool_env("TRUE"));
+        assert!(parse_bool_env(" yes "));
+        assert!(!parse_bool_env("0"));
+        assert!(!parse_bool_env("false"));
+        assert!(!parse_bool_env("FALSE"));
+        assert!(!parse_bool_env("no"));
     }
 }
