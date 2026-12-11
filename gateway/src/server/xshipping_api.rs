@@ -382,7 +382,7 @@ struct OutboundPushMeta {
     remote_dir: String,
     filename: String,
     #[serde(default)]
-    host_key_sha256: String,
+    host_key_sha256: Option<String>,
     #[serde(default = "default_dot_prefix")]
     temp_naming_mode: String,
     #[serde(default = "default_true")]
@@ -436,7 +436,7 @@ struct PullAckRequest {
     port: u16,
     remote_dir: String,
     #[serde(default)]
-    host_key_sha256: String,
+    host_key_sha256: Option<String>,
     #[serde(default)]
     ftps_implicit: bool,
     #[serde(default)]
@@ -492,7 +492,7 @@ struct AckRemoteRequest {
     host: String,
     port: u16,
     #[serde(default)]
-    host_key_sha256: String,
+    host_key_sha256: Option<String>,
     #[serde(default)]
     ftps_implicit: bool,
     #[serde(default)]
@@ -1032,7 +1032,7 @@ async fn handle_outbound_push(
     let creds = OutboundConnCreds {
         host: meta.host.clone(),
         port: meta.port,
-        host_key_sha256: meta.host_key_sha256.clone(),
+        host_key_sha256: meta.host_key_sha256.clone().unwrap_or_default(),
         ftps_implicit: meta.ftps_implicit,
         tls_max_version: meta.tls_max_version.clone(),
         username: meta.username.clone(),
@@ -1153,7 +1153,7 @@ async fn handle_outbound_pull_ack(
     let creds = OutboundConnCreds {
         host: req.host.clone(),
         port: req.port,
-        host_key_sha256: req.host_key_sha256.clone(),
+        host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
         username: req.username.clone(),
@@ -1275,7 +1275,7 @@ async fn handle_outbound_ack_remote(
     let creds = OutboundConnCreds {
         host: req.host.clone(),
         port: req.port,
-        host_key_sha256: req.host_key_sha256.clone(),
+        host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
         username: req.username.clone(),
@@ -1563,11 +1563,22 @@ async fn handle_inbound_get_file(
     let (effective_filename, plain) =
         match maybe_decompress_by_filename(base_filename, &raw_bytes, query.decompress) {
             Ok(pair) => pair,
-            Err(e) => {
+            Err(DecompressError::BombExceeded) => {
+                let mut resp = json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "ACK_DECOMPRESS_BOMB_EXCEEDED",
+                    "decompressed ACK exceeds 16 MiB cap",
+                );
+                if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
+                    resp.headers_mut().insert(ETAG, v);
+                }
+                return resp;
+            }
+            Err(DecompressError::InvalidArchive(msg)) => {
                 let mut resp = json_error(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "DECOMPRESS_FAILED",
-                    e.to_string(),
+                    msg,
                 );
                 if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
                     resp.headers_mut().insert(ETAG, v);
@@ -1660,6 +1671,7 @@ async fn move_inbound_with_etag_cas(
                 "ok": false,
                 "error_code": "ETAG_MISMATCH",
                 "error_message": "inbound file was overwritten by a newer upload; refusing to delete unread version",
+                "current_etag": actual_etag,
                 "actual_etag": actual_etag,
             })),
         )
@@ -1717,6 +1729,7 @@ async fn move_inbound_with_etag_cas(
                 "ok": false,
                 "error_code": "ETAG_MISMATCH",
                 "error_message": "inbound file changed during archival; keeping newer upload intact",
+                "current_etag": post_etag,
                 "actual_etag": post_etag,
             })),
         )
@@ -1887,98 +1900,130 @@ async fn handle_inbound_stale_files(
 
     let limit = query.limit.clamp(1, 500);
     let min_age_secs = query.min_age_secs;
-    let prefix = format!("xshipping/{}/", runtime_env.as_str());
     let now_secs = Utc::now().timestamp();
-
-    let mut lister = match state.op.lister_with(&prefix).recursive(true).await {
-        Ok(l) => l,
-        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "files": [] })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "STORAGE_LIST_FAILED",
-                format!("failed to list stale inbound files: {e}"),
-            );
-        }
-    };
-
     let mut files = Vec::new();
-    while files.len() < limit {
-        let entry = match lister.try_next().await {
-            Ok(Some(e)) => e,
-            Ok(None) => break,
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => break,
+
+    // Walk non-recursively down `xshipping/{runtime_env}/{api_env}/` -> `{binding_id}/`
+    // and ONLY list `{binding_id}/inbox/` recursively so `archive/` & `quarantine/` are NEVER scanned!
+    for api_env in ["test", "live"] {
+        if files.len() >= limit {
+            break;
+        }
+        let env_prefix = format!("xshipping/{}/{api_env}/", runtime_env.as_str());
+        let mut binding_lister = match state.op.lister_with(&env_prefix).await {
+            Ok(l) => l,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
             Err(e) => {
                 return json_error(
                     StatusCode::BAD_GATEWAY,
                     "STORAGE_LIST_FAILED",
-                    format!("error reading inbound listing: {e}"),
+                    format!("failed to list inbound bindings: {e}"),
                 );
             }
         };
 
-        let path = entry.path();
-        if path.ends_with('/') {
-            continue;
-        }
-        let Some(rel) = path.strip_prefix(&prefix) else {
-            continue;
-        };
-        // Expected shape: {api_env}/{binding_id}/inbox/{key}
-        let mut parts = rel.splitn(4, '/');
-        let (Some(api_env), Some(binding_id), Some(stage), Some(key)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if stage != "inbox" || (api_env != "test" && api_env != "live") || key.is_empty() {
-            continue;
-        }
-        if key.starts_with(".staging/") || key.contains("/.staging/") {
-            continue;
-        }
-        let filename = key.rsplit('/').next().unwrap_or(key);
-        if is_ignorable_remote_ack_filename(filename) {
-            continue;
+        let mut binding_ids: BTreeSet<String> = BTreeSet::new();
+        while let Some(entry) = match binding_lister.try_next().await {
+            Ok(v) => v,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => None,
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "STORAGE_LIST_FAILED",
+                    format!("error reading binding listing: {e}"),
+                );
+            }
+        } {
+            let p = entry.path();
+            let Some(rel) = p.strip_prefix(&env_prefix) else {
+                continue;
+            };
+            let trimmed = rel.trim_end_matches('/');
+            if trimmed.is_empty() || trimmed.contains('/') {
+                continue;
+            }
+            binding_ids.insert(trimmed.to_string());
         }
 
-        let meta = match state.op.stat(path).await {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.mode() == EntryMode::DIR || meta.content_length() == 0 {
-            continue;
-        }
-        let age_secs = meta
-            .last_modified()
-            .map(|t| {
-                let st: std::time::SystemTime = t.into();
-                let dt: DateTime<Utc> = st.into();
-                now_secs.saturating_sub(dt.timestamp()).max(0) as u64
-            })
-            .unwrap_or(0);
-        if age_secs < min_age_secs {
-            continue;
-        }
-        let Ok(etag) = resolve_object_etag(&state.op, path, meta.etag()).await else {
-            continue;
-        };
+        for binding_id in binding_ids {
+            if files.len() >= limit {
+                break;
+            }
+            let inbox_prefix = format!("{env_prefix}{binding_id}/inbox/");
+            let mut inbox_lister = match state.op.lister_with(&inbox_prefix).recursive(true).await {
+                Ok(l) => l,
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "STORAGE_LIST_FAILED",
+                        format!("failed to list stale inbound files: {e}"),
+                    );
+                }
+            };
 
-        files.push(StaleInboundFile {
-            binding_id: binding_id.to_string(),
-            env: api_env.to_string(),
-            key: key.to_string(),
-            filename: filename.to_string(),
-            etag,
-            size_bytes: meta.content_length(),
-            age_secs,
-        });
+            while files.len() < limit {
+                let entry = match inbox_lister.try_next().await {
+                    Ok(Some(e)) => e,
+                    Ok(None) => break,
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return json_error(
+                            StatusCode::BAD_GATEWAY,
+                            "STORAGE_LIST_FAILED",
+                            format!("error reading inbound listing: {e}"),
+                        );
+                    }
+                };
+
+                let path = entry.path();
+                if path.ends_with('/') {
+                    continue;
+                }
+                let Some(key) = path.strip_prefix(&inbox_prefix) else {
+                    continue;
+                };
+                if key.is_empty() || key.split('/').any(|seg| seg.starts_with('.')) {
+                    continue;
+                }
+                let filename = key.rsplit('/').next().unwrap_or(key);
+                if is_ignorable_remote_ack_filename(filename) {
+                    continue;
+                }
+
+                let meta = match state.op.stat(path).await {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if meta.mode() == EntryMode::DIR || meta.content_length() == 0 {
+                    continue;
+                }
+                let age_secs = meta
+                    .last_modified()
+                    .map(|t| {
+                        let st: std::time::SystemTime = t.into();
+                        let dt: DateTime<Utc> = st.into();
+                        now_secs.saturating_sub(dt.timestamp()).max(0) as u64
+                    })
+                    .unwrap_or(0);
+                if age_secs < min_age_secs {
+                    continue;
+                }
+                let Ok(etag) = resolve_object_etag(&state.op, path, meta.etag()).await else {
+                    continue;
+                };
+
+                files.push(StaleInboundFile {
+                    binding_id: binding_id.clone(),
+                    env: api_env.to_string(),
+                    key: key.to_string(),
+                    filename: filename.to_string(),
+                    etag,
+                    size_bytes: meta.content_length(),
+                    age_secs,
+                });
+            }
+        }
     }
 
     (
@@ -2200,6 +2245,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ack_conflict.status(), StatusCode::CONFLICT);
+        let conflict_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ack_conflict.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            conflict_body["current_etag"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "409 conflict must expose current_etag"
+        );
         // Verify unread v2 was NOT deleted!
         let still_there = state
             .op
@@ -2318,12 +2375,20 @@ mod tests {
         assert!(q_key.starts_with("xshipping/staging/test/bind_yodel/quarantine/"));
         assert!(state.op.stat(q_key).await.is_ok());
 
-        // 5. Stale files are strictly isolated per runtime_env (staging never sees prod!)
+        // 5. Stale files are strictly isolated per runtime_env and skip hidden dirs / archive / quarantine
         state
             .op
             .write(
                 "xshipping/staging/test/bind_yodel/inbox/stale_ack.csv",
                 "id,status\n1,OK\n",
+            )
+            .await
+            .unwrap();
+        state
+            .op
+            .write(
+                "xshipping/staging/test/bind_yodel/inbox/.work/hidden_ack.csv",
+                "id,status\n2,SKIP\n",
             )
             .await
             .unwrap();
@@ -2493,5 +2558,93 @@ mod tests {
                 .unwrap();
         assert_eq!(j3["ok"], false);
         assert_eq!(j3["error_code"], "ARTIFACT_TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn test_inbound_get_bomb_returns_413_corrupt_returns_422_and_null_host_key_deserializes() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        let app = build_xshipping_router(state.clone());
+
+        // 1. Gzip bomb stored in inbound inbox -> GET with decompress=true returns 413 + ETag
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..17 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let bomb = enc.finish().unwrap();
+        state
+            .op
+            .write("xshipping/staging/test/bind_yodel/inbox/bomb.xml.gz", bomb)
+            .await
+            .unwrap();
+
+        let res_bomb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/bomb.xml.gz?env=test&decompress=true")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bomb.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(res_bomb.headers().get(ETAG).is_some());
+
+        // 2. Corrupt gzip stored in inbound inbox -> GET with decompress=true returns 422 + ETag
+        state
+            .op
+            .write(
+                "xshipping/staging/test/bind_yodel/inbox/corrupt.xml.gz",
+                b"not-a-valid-gzip-stream".to_vec(),
+            )
+            .await
+            .unwrap();
+        let res_corrupt = app
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/corrupt.xml.gz?env=test&decompress=true")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_corrupt.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(res_corrupt.headers().get(ETAG).is_some());
+
+        // 3. Explicit `"host_key_sha256": null` deserializes cleanly on PullAckRequest & AckRemoteRequest
+        let pull_req: PullAckRequest = serde_json::from_value(serde_json::json!({
+            "protocol": "ftps",
+            "host": "150.158.223.201",
+            "port": 21,
+            "remote_dir": "/out",
+            "host_key_sha256": null,
+            "ftps_implicit": false,
+            "username": "u",
+            "password": "p",
+            "seen_files": []
+        }))
+        .unwrap();
+        assert!(pull_req.host_key_sha256.is_none());
+
+        let ack_req: AckRemoteRequest = serde_json::from_value(serde_json::json!({
+            "protocol": "ftps",
+            "host": "150.158.223.201",
+            "port": 21,
+            "host_key_sha256": null,
+            "ftps_implicit": false,
+            "username": "u",
+            "password": "p",
+            "remote_path": "/out/ack.xml",
+            "policy": "delete"
+        }))
+        .unwrap();
+        assert!(ack_req.host_key_sha256.is_none());
     }
 }

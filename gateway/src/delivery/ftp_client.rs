@@ -837,24 +837,38 @@ pub async fn xshipping_pull_ack_ftp(
             Err(_) => continue,
         };
         let mut raw_bytes = Vec::with_capacity((size as usize).min(256 * 1024));
-        let mut read_failed = false;
+        let mut exceeded_download_cap = false;
+        let mut io_error = false;
         loop {
             match stream.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(n) => {
                     if raw_bytes.len().saturating_add(n) > MAX_DECOMPRESSED_BYTES {
-                        read_failed = true;
+                        exceeded_download_cap = true;
                         break;
                     }
                     raw_bytes.extend_from_slice(&chunk[..n]);
                 }
-                Err(_) => {
-                    read_failed = true;
+                Err(e) => {
+                    tracing::warn!(
+                        remote_path = %remote_path,
+                        error = %e,
+                        "transient FTP read error during pull-ack; skipping file so next poll retries"
+                    );
+                    io_error = true;
                     break;
                 }
             }
         }
-        if stream.finish().await.is_err() || read_failed {
+        let finish_err = stream.finish().await.is_err();
+        if io_error || (!exceeded_download_cap && finish_err) {
+            tracing::warn!(
+                remote_path = %remote_path,
+                "transient FTP stream error during pull-ack; skipping file so next poll retries"
+            );
+            continue;
+        }
+        if exceeded_download_cap {
             files.push(PulledAckFile {
                 remote_path,
                 filename: name,

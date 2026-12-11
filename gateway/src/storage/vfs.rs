@@ -194,20 +194,20 @@ pub fn build_xqueued_inbound_envelope(
     })
 }
 
-/// Uniformly skip dotfiles, `/.staging/` paths, 0-byte probe files, and temp upload suffixes
-/// in both `on_file_uploaded` and `rename` hooks (O1).
+/// Uniformly skip dotfiles, hidden directories (including `/.staging/`), 0-byte probe files,
+/// and temp upload suffixes in both `on_file_uploaded` and `rename` hooks (O1).
 pub fn is_ignorable_inbound_file(virtual_path: &str, size_bytes: u64) -> bool {
     if size_bytes == 0 {
         return true;
     }
     let norm = normalize_virtual_path(virtual_path);
     for seg in norm.split('/').filter(|s| !s.is_empty()) {
-        if seg == ".staging" {
+        if seg.starts_with('.') {
             return true;
         }
     }
     let filename = norm.rsplit('/').next().unwrap_or("");
-    if filename.is_empty() || filename.starts_with('.') {
+    if filename.is_empty() {
         return true;
     }
     let lower = filename.to_ascii_lowercase();
@@ -886,6 +886,8 @@ mod tests {
         assert!(is_ignorable_inbound_file("/.hidden.xml", 128));
         assert!(is_ignorable_inbound_file("/.staging/ack.xml", 128));
         assert!(is_ignorable_inbound_file("/sub/.staging/ack.xml", 128));
+        assert!(is_ignorable_inbound_file("/.work/ack.xml", 128));
+        assert!(is_ignorable_inbound_file("/sub/.hidden_dir/ack.xml", 128));
         assert!(is_ignorable_inbound_file("/ack.xml.tmp", 128));
         assert!(is_ignorable_inbound_file("/ack.xml.part", 128));
         assert!(is_ignorable_inbound_file("/ack.xml.filepart", 128));

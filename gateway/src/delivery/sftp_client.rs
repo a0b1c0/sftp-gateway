@@ -920,6 +920,7 @@ pub async fn xshipping_pull_ack_sftp(
         };
         let mut raw_bytes = Vec::with_capacity((size as usize).min(256 * 1024));
         let mut exceeded_download_cap = false;
+        let mut io_error = false;
         loop {
             match f.read(&mut chunk).await {
                 Ok(0) => break,
@@ -930,14 +931,22 @@ pub async fn xshipping_pull_ack_sftp(
                     }
                     raw_bytes.extend_from_slice(&chunk[..n]);
                 }
-                Err(_) => {
-                    exceeded_download_cap = true;
+                Err(e) => {
+                    tracing::warn!(
+                        remote_path = %remote_path,
+                        error = %e,
+                        "transient SFTP read error during pull-ack; skipping file so next poll retries"
+                    );
+                    io_error = true;
                     break;
                 }
             }
         }
         drop(f);
 
+        if io_error {
+            continue;
+        }
         if exceeded_download_cap {
             files.push(PulledAckFile {
                 remote_path,

@@ -1,4 +1,3 @@
-use anyhow::{anyhow, Result};
 use flate2::read::GzDecoder;
 use std::io::{Cursor, Read};
 
@@ -80,19 +79,19 @@ pub fn decompress_zip_first_file_bounded(
 }
 
 /// Optionally decompress `.gz` or `.zip` bytes based on filename extension.
-/// Returns `(effective_filename, plain_bytes)`.
+/// Returns `(effective_filename, plain_bytes)` with typed `DecompressError` so callers
+/// can distinguish 16 MiB bombs (`413`) from corrupt archives (`422`).
 pub fn maybe_decompress_by_filename(
     filename: &str,
     raw: &[u8],
     decompress: bool,
-) -> Result<(String, Vec<u8>)> {
+) -> std::result::Result<(String, Vec<u8>), DecompressError> {
     if !decompress {
         return Ok((filename.to_string(), raw.to_vec()));
     }
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".gz") {
-        let plain = decompress_gzip_bounded(raw, MAX_DECOMPRESSED_BYTES)
-            .map_err(|e| anyhow!("{e}"))?;
+        let plain = decompress_gzip_bounded(raw, MAX_DECOMPRESSED_BYTES)?;
         let inner_name = filename
             .get(..filename.len().saturating_sub(3))
             .filter(|s| !s.is_empty())
@@ -101,8 +100,7 @@ pub fn maybe_decompress_by_filename(
         Ok((inner_name, plain))
     } else if lower.ends_with(".zip") {
         let (inner_name, plain) =
-            decompress_zip_first_file_bounded(raw, MAX_DECOMPRESSED_BYTES)
-                .map_err(|e| anyhow!("{e}"))?;
+            decompress_zip_first_file_bounded(raw, MAX_DECOMPRESSED_BYTES)?;
         Ok((inner_name, plain))
     } else {
         Ok((filename.to_string(), raw.to_vec()))
