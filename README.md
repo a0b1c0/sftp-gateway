@@ -26,7 +26,7 @@ sftp-gateway/
 ├── sql/              # XSQLD / libSQL schema (`schema.sql`) & incremental `migrations/`
 ├── scripts/          # Unified deployment, smoke-test & rollback helper (`deploy.sh`)
 ├── env/              # Sanitized templates (`*.example`); local real configs are gitignored
-├── docs/             # Production deployment runbook & lessons learned (`DEPLOY.md`)
+├── docs/             # API references (`API.md`, `api-gateway.md`, `api-admin.md`) & deployment runbook (`DEPLOY.md`)
 └── AGENTS.md         # Engineering & production redlines for agents and contributors
 ```
 
@@ -58,7 +58,7 @@ cargo run --release -- config.toml
 # Note: if local rustc < 1.95 (opendal@0.60 MSRV), add `--ignore-rust-version`.
 ```
 
-For production rollout on constrained VPS hosts (atomic binary swap, systemd memory limits, zero-impact co-hosted service checks, and instant rollback), see [docs/DEPLOY.md](docs/DEPLOY.md) and [scripts/deploy.sh](scripts/deploy.sh) (plus [gateway/Dockerfile](gateway/Dockerfile) and [gateway/deploy/sftp-gateway.service](gateway/deploy/sftp-gateway.service)).
+For complete API specifications (SFTP/FTPS client guide, `:8443` internal & Xshipping MFT APIs, `xqueued` event envelope, and Admin Worker `/api/*` REST API), see [docs/API.md](docs/API.md). For production rollout on constrained VPS hosts (atomic binary swap, systemd memory limits, zero-impact co-hosted service checks, and instant rollback), see [docs/DEPLOY.md](docs/DEPLOY.md) and [scripts/deploy.sh](scripts/deploy.sh) (plus [gateway/Dockerfile](gateway/Dockerfile) and [gateway/deploy/sftp-gateway.service](gateway/deploy/sftp-gateway.service)).
 
 ## License
 

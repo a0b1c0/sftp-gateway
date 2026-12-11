@@ -1,0 +1,521 @@
+# Rust 网关 `:8443` 内部与 Xshipping MFT API 文档
+
+- **Base URL**：`https://<gateway-host>:8443`（端口锁定 `8443`，TLS 使用网关配置的证书，支持 HTTP/2 与 HTTP/1.1）
+- **源码真身**：`gateway/src/server/reload.rs`、`gateway/src/server/xshipping_api.rs`、`gateway/src/delivery/xshipping_types.rs`、`gateway/src/storage/vfs.rs`
+
+---
+
+## 一、公共连接与安全契约
+
+1. **前置鉴权零读体**：所有 `/internal/*` 与 `/internal/v1/xshipping/*` 路由均挂有前置鉴权中间件，在解析任何请求体之前校验 `Authorization: Bearer <token>`；未通过立即拒绝，**不缓冲 1 字节 Body**，杜绝未认证大包打爆内存。
+2. **绝不污染 `ip_bans`**：`:8443` 接口鉴权失败**绝不写入** SFTP/FTP 共享的 `ip_bans` 表，避免配置错误误封管理后台 Worker 或 Xshipping 出口 IP。
+3. **连接与超时保护**：
+   - 全局并发连接上限：`128`（超限直接拒绝新连接）
+   - TLS 握手超时：`10s`
+   - HTTP/1 请求头读取超时：`10s`
+   - HTTP/2 保活：`20s` 探测间隔 / `10s` 超时
+   - 优雅停机排空窗口：默认 `40s`（环境变量 `XSHIPPING_GRACEFUL_SHUTDOWN_SECS` 可调，范围 `5–40s`）
+4. **双环境 KeyRing 硬隔离（Xshipping API）**：
+   - 网关启动时硬断言 `StagingKeyRing ∩ ProdKeyRing == ∅`（若重叠则拒绝启动 Fail-Closed）。
+   - `runtime_env`（`staging` / `prod`）**完全由命中的 Bearer Token 推导**，严禁信任请求头或 Body 中的任何环境声明。
+   - 支持双槽位无感轮换：`XSHIPPING_{STAGING,PROD}_TOKEN` 与 `XSHIPPING_{STAGING,PROD}_TOKEN_NEXT`（每个 Token 至少 16 字符）。
+5. **出站安全四道门禁**：
+   - **双向 `sandbox_hosts` 隔离**：`staging` Token **只能**连入 `sandbox_hosts` 中的 `host:port`（否则 `403 SANDBOX_HOST_REQUIRED`）；`prod` Token **严禁**连入 `sandbox_hosts`（无论直连域名还是 DNS 解析后命中沙盒 IP，均 `403 SANDBOX_HOST_FORBIDDEN_IN_PROD`；若 `prod` 检查期间沙盒域名解析失败则 Fail-Closed 返回 `403 SANDBOX_POLICY_UNVERIFIED`）。
+   - **严格 SSRF 封锁**：出站 DNS 解析后拒绝回环、私网 RFC1918、CGNAT、链路本地/云元数据、保留地址及非标准数字 IP 写法，且把已验证的 `SocketAddr` 固定（pin）用于建连，防 DNS Rebinding。
+   - **加密协议守卫**：仅允许 `sftp` / `ftps`；明文 `ftp` 默认拒绝（`403 PLAINTEXT_FTP_FORBIDDEN`），除非命中服务端 `XSHIPPING_PLAINTEXT_FTP_ALLOWLIST`。SFTP 强制要求 `host_key_sha256`（零 TOFU）。
+   - **出站代理白名单（Fail-Closed）**：默认 `XSHIPPING_EGRESS_PROXY_ALLOWLIST` 为空，拒绝一切 `egress_proxy_url`（`403 EGRESS_PROXY_FORBIDDEN`）；且 FTPS/FTP 禁止使用代理（`PROXY_UNSUPPORTED_FOR_FTPS`）；SOCKS5h 仅发 IP 字面量（`ATYP=0x01/0x04`）。
+6. **并发限流池**：
+   - 环境并发池：`XSHIPPING_PROD_CONCURRENCY`（默认 `64`，小内存建议 `6`）、`XSHIPPING_STAGING_CONCURRENCY`（默认 `16`，小内存建议 `2`），满载返回 `429 ENV_CONCURRENCY_LIMITED`。
+   - 单账号并发池：`XSHIPPING_PER_ACCOUNT_CONCURRENCY`（默认 `2`，按 `runtime_env + host + port + username` 隔离），满载返回 `429 MANIFEST_ACCOUNT_BUSY`。
+   - CPU 密集任务池：`gzip`/`zip` 解压与 `PBKDF2` 哈希共用 `spawn_blocking` + 并发上限 `2`。
+
+---
+
+## 二、内部控制面 API（Admin Worker 调用）
+
+### 鉴权 Token 派生规则
+`reload_token = lowercase_hex(SHA-256("sftp-gateway-reload-v1:" + trim(APP_MASTER_KEY)))`
+
+### 2.1 立即重载内存认证与封禁缓存
+
+- **Endpoint**：`POST /internal/reload`
+- **鉴权**：`Authorization: Bearer <reload_token>`（失败返回 `404 {"error":"not_found"}`，隐藏端点存在性）
+- **请求体上限**：`4 KiB`（空 Body 即可）
+- **响应**：
+  - `200 OK`：
+    ```json
+    {
+      "ok": true,
+      "users": 12,
+      "bans": 3,
+      "ports": {
+        "sftp_enabled": true,
+        "sftp_port": 2222,
+        "ftp_enabled": true,
+        "ftp_port": 21,
+        "pasv_start": 50000,
+        "pasv_end": 50009,
+        "reload_port": 8443
+      }
+    }
+    ```
+  - `503 Service Unavailable`：`{"error":"service_not_ready"}`（启动未完成或正在优雅排空重启）
+  - `500 Internal Server Error`：`{"error":"reload_failed"}`（查询 XSQLD 失败）
+
+```bash
+TOKEN=$(printf '%s' "sftp-gateway-reload-v1:${APP_MASTER_KEY}" | sha256sum | awk '{print $1}')
+curl -sS -X POST "https://<gateway-host>:8443/internal/reload" \
+  -H "Authorization: Bearer ${TOKEN}"
+```
+
+### 2.2 触发优雅排空并重启进程
+
+- **Endpoint**：`POST /internal/restart`
+- **鉴权**：`Authorization: Bearer <reload_token>`（失败返回 `404`）
+- **行为**：立即将 `ready` 置 `false`（后续 `/internal/reload` 返 `503`），约 `50ms` 后关闭新连接监听并等待在途传输排空（最长 `drain_timeout_secs` 秒），随后退出进程由 `systemd` 自动拉起加载新端口。
+- **响应（`200 OK`）**：
+  ```json
+  {
+    "ok": true,
+    "restarting": true,
+    "draining": false,
+    "active_conns": 1,
+    "drain_timeout_secs": 40
+  }
+  ```
+  - `draining`：`active_conns > 1` 时为 `true`，供管理后台区分「正在排空活跃传输」与「启动失败」。
+
+---
+
+## 三、Xshipping 外发 API（Outbound）
+
+> 以下 3 个接口均为**无状态透传执行**：网关不落盘请求中的凭据，凭据结构体实现 `ZeroizeOnDrop`，传输前即释放多余内存副本。
+
+### 3.1 外发推送文件（`framed-v1` 二进制协议）
+
+- **Endpoint**：`POST /internal/v1/xshipping/outbound/push`
+- **鉴权**：`Authorization: Bearer <xshipping_token>`
+- **必需请求头**：`X-SG-Delivery-Format: framed-v1`
+- **Body 上限**：`8 MiB + 64 KiB + 4B`（约 `8.06 MiB`；明文载荷硬上限 `8 MiB`）
+
+#### `framed-v1` 二进制帧格式
+
+```text
++---------------------------+------------------------------+---------------------------+
+| 4 bytes (Big-Endian u32)  | meta_len bytes (UTF-8 JSON)  | remaining bytes           |
+| meta_len (1..=65536)      | OutboundPushMeta             | artifact (raw 或 gzip)    |
++---------------------------+------------------------------+---------------------------+
+```
+
+#### `OutboundPushMeta` JSON 字段表
+
+| 字段 | 类型 | 必填 | 默认值 | 说明与校验规则 |
+| --- | --- | --- | --- | --- |
+| `manifest_id` | string | 否 | `""` | 业务批次号（仅用于结构化日志追踪） |
+| `attempt_token` | string | 否 | `""` | 单次尝试唯一令牌（取末尾 12 位字母数字拼接临时文件名防冲突） |
+| `attempt_no` | integer | 否 | `0` | 重试序号（拼入临时文件名） |
+| `account_id` | string | 否 | `null` | 保留可选字段 |
+| `protocol` | string | 否 | `"sftp"` | `"sftp"` \| `"ftps"` \| `"ftp"`（明文 `ftp` 需服务端白名单） |
+| `host` | string | **是** | — | 目标主机域名或公网 IP（受 `sandbox_hosts` 与 SSRF 策略校验） |
+| `port` | integer | **是** | — | 目标端口（`1–65535`） |
+| `remote_dir` | string | **是** | — | 远端目录，必须以 `/` 开头，长度 ≤ 512，禁止 `..`、`\`；每段 ≤ 64 且仅 `[a-zA-Z0-9._-]` |
+| `filename` | string | **是** | — | 远端最终文件名，长度 1–128，禁止 `.` 开头、`..`，仅 `[a-zA-Z0-9._-]` |
+| `host_key_sha256` | string | SFTP **必填** | `null` | SSH 主机密钥指纹（如 `SHA256:...`），SFTP 缺省返回 `SSH_HOST_KEY_MISSING` |
+| `ftps_implicit` | boolean | 否 | `false` | `true` 表示隐式 FTPS（通常 990），`false` 为显式 `AUTH TLS` |
+| `tls_max_version` | string | 否 | `null` | 可选限制 FTPS 最大 TLS 版本（如 `"1.2"` 兼容老旧服务器） |
+| `temp_naming_mode` | string | 否 | `"dot_prefix"` | 临时文件命名：`dot_prefix`（`.{fn}.a{n}.{tok}.tmp`）、`tmp_suffix_no_dot`（`{fn}.a{n}.{tok}.tmp`）、`staging_subdir`（`.staging/{fn}.a{n}.{tok}.tmp`） |
+| `atomic_rename` | boolean | 否 | `true` | `true` 先写临时文件再原子重命名为 `filename` |
+| `allow_posix_overwrite` | boolean | 否 | `false` | 是否允许 POSIX 覆盖同名文件（别名 `allow_overwrite`） |
+| `username` | string | **是** | — | 目标账号用户名 |
+| `password` | string | 否 | `null` | 目标密码（SFTP 与 `ssh_private_key_pem` 二选一或共用） |
+| `ssh_private_key_pem` | string | 否 | `null` | OpenSSH / PKCS#8 私钥 PEM |
+| `egress_proxy_url` | string | 否 | `null` | SOCKS5h 出口代理（如 `socks5h://proxy:1080`；仅 SFTP 支持且须命中 `egress_proxy_allowlist`） |
+| `egress_proxy_username` | string | 否 | `null` | 代理用户名 |
+| `egress_proxy_password` | string | 否 | `null` | 代理密码 |
+| `storage_codec` | string | **是** | — | 载荷编码：`"raw"` 或 `"gzip"`（`gzip` 解压硬上限 `8 MiB`） |
+| `raw_sha256` | string | **是** | — | 明文载荷小写十六进制 SHA-256（外发前强校验，不匹配即拒绝连接） |
+| `raw_size_bytes` | integer | **是** | — | 明文载荷精确字节数（≤ `8388608`） |
+| `timeout_ms` | integer | 否 | `35000` | 单次硬超时毫秒数，自动钳位至 `5000..=35000` |
+
+#### 响应结构（`OutboundPushReply`）
+
+> 业务层执行结果（含远端连接失败、超时、校验失败）通常返回 **HTTP `200`** 并在 JSON 中给出 `ok`、`phase`、`retryable`、`error_code`；仅鉴权（`401`）、策略拒绝（`403`）、格式错误（`400`）、超大帧（`413`）或限流（`429`）返回对应非 200 HTTP 状态码。
+
+```json
+{
+  "ok": true,
+  "phase": "completed",
+  "retryable": false,
+  "outcome": "uploaded",
+  "remote_bytes_written": 4096,
+  "latency_ms": 612
+}
+```
+
+**关键重试语义（务必遵守）**：
+- `phase = "before_rename"` 且 `retryable = true`：可安全自动重试（尚未重命名为正式文件名，不会产生重复投递）。
+- `phase = "during_or_after_rename"` 且 `retryable = false`：已进入 `rename` 阶段后发生超时/断连（如 `OUTBOUND_SESSION_TIMEOUT`），**严禁盲目自动重试**，需人工或对账确认远端是否已落地。
+
+#### `framed-v1` 调用示例（Node.js 18+）
+
+```javascript
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+
+const raw = Buffer.from("ORDER_ID,STATUS\n10001,OK\n", "utf8");
+const gz = zlib.gzipSync(raw);
+const meta = {
+  manifest_id: "mf_20261211_001",
+  attempt_token: "0195aabbccdd1234",
+  attempt_no: 1,
+  protocol: "sftp",
+  host: "carrier.example.com",
+  port: 22,
+  remote_dir: "/in",
+  filename: "PAN_20261211.csv",
+  host_key_sha256: "SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  username: "carrier_user",
+  password: "carrier_password",
+  storage_codec: "gzip",
+  raw_sha256: crypto.createHash("sha256").update(raw).digest("hex"),
+  raw_size_bytes: raw.length,
+  timeout_ms: 25000,
+};
+const metaBuf = Buffer.from(JSON.stringify(meta), "utf8");
+const lenBuf = Buffer.alloc(4);
+lenBuf.writeUInt32BE(metaBuf.length, 0);
+const body = Buffer.concat([lenBuf, metaBuf, gz]);
+
+const res = await fetch("https://<gateway-host>:8443/internal/v1/xshipping/outbound/push", {
+  method: "POST",
+  headers: {
+    Authorization: `Bearer ${process.env.XSHIPPING_TOKEN}`,
+    "X-SG-Delivery-Format": "framed-v1",
+    "Content-Type": "application/octet-stream",
+  },
+  body,
+});
+console.log(res.status, await res.json());
+```
+
+#### `framed-v1` 调用示例（Python 3）
+
+```python
+import gzip, hashlib, json, struct, urllib.request
+
+raw = b"ORDER_ID,STATUS\n10001,OK\n"
+gz = gzip.compress(raw)
+meta = {
+    "manifest_id": "mf_20261211_001",
+    "attempt_token": "0195aabbccdd1234",
+    "attempt_no": 1,
+    "protocol": "sftp",
+    "host": "carrier.example.com",
+    "port": 22,
+    "remote_dir": "/in",
+    "filename": "PAN_20261211.csv",
+    "host_key_sha256": "SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "username": "carrier_user",
+    "password": "carrier_password",
+    "storage_codec": "gzip",
+    "raw_sha256": hashlib.sha256(raw).hexdigest(),
+    "raw_size_bytes": len(raw),
+    "timeout_ms": 25000,
+}
+meta_bytes = json.dumps(meta).encode("utf-8")
+frame = struct.pack(">I", len(meta_bytes)) + meta_bytes + gz
+req = urllib.request.Request(
+    "https://<gateway-host>:8443/internal/v1/xshipping/outbound/push",
+    data=frame,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {TOKEN}",
+        "X-SG-Delivery-Format": "framed-v1",
+        "Content-Type": "application/octet-stream",
+    },
+)
+with urllib.request.urlopen(req, timeout=40) as resp:
+    print(resp.status, resp.read().decode("utf-8"))
+```
+
+---
+
+### 3.2 主动拉取远端回执文件（Pull ACK）
+
+- **Endpoint**：`POST /internal/v1/xshipping/outbound/pull-ack`
+- **鉴权**：`Authorization: Bearer <xshipping_token>`
+- **Content-Type**：`application/json`
+
+#### 请求体字段表
+
+除连接公共字段（`protocol`、`host`、`port`、`host_key_sha256`、`ftps_implicit`、`tls_max_version`、`username`、`password`、`ssh_private_key_pem`、`egress_proxy_*`、`timeout_ms` 同 3.1）外，专有字段如下：
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `remote_dir` | string | **是** | — | 远端回执目录（按 `mtime_ms DESC` 最新优先拉取，自动跳过点文件/临时后缀/0 字节文件） |
+| `seen_files` | array | 否 | `[]` | 已处理文件三元组去重列表：`[{"remote_path":"/out/a.xml","size_bytes":120,"mtime_ms":1796900000000}]` |
+| `min_age_secs` | integer | 否 | `30` | 最小静默秒数（下限钳位 `30`），防止拉到承运商正在写入的半截文件 |
+| `max_age_secs` | integer | 否 | `1296000` (15 天) | 忽略早于此秒数的历史文件（钳位 `3600..=7776000`，即 1 小时–90 天） |
+| `max_files` | integer | 否 | `20` | 单次最多拉取文件数（钳位 `1..=50`），且总响应 JSON 预算上限 **10 MiB** |
+| `max_file_bytes` | integer | 否 | `2097152` (2 MiB) | 单文件明文上限（钳位 `1..=2097152`）；自动解压 `.gz`/`.zip`（炸弹上限 16 MiB），超限返回 `too_large: true` 且 `content_base64: null` |
+
+#### 响应示例（`200 OK`）
+
+```json
+{
+  "ok": true,
+  "files": [
+    {
+      "remote_path": "/out/ack_001.xml.gz",
+      "filename": "ack_001.xml",
+      "size_bytes": 512,
+      "mtime_ms": 1796980000000,
+      "content_type": "application/xml",
+      "content_base64": "PGFjaz5PSzwvYWNrPg==",
+      "raw_size_bytes": 13,
+      "raw_sha256": "a1b2c3...",
+      "too_large": false
+    }
+  ],
+  "skipped_seen": 4,
+  "skipped_fresh": 1
+}
+```
+
+---
+
+### 3.3 远端回执文件确认清理（Ack Remote）
+
+- **Endpoint**：`POST /internal/v1/xshipping/outbound/ack-remote`
+- **鉴权**：`Authorization: Bearer <xshipping_token>`
+- **Content-Type**：`application/json`
+
+#### 专有请求字段（连接字段同 3.1）
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `remote_path` | string | **是** | 远端完整文件路径（须以 `/` 开头，≤ 640 字符，禁止 `..` 与点文件） |
+| `policy` | string | **是** | 清理策略：`"none"`（不做远端操作，不建连）、`"delete"`（删除远端文件）、`"move_archive"`（移动到 `archive_dir`） |
+| `archive_dir` | string | `move_archive` 时**必填** | 归档目标目录（须以 `/` 开头，不存在时自动尝试创建） |
+
+#### 响应示例（`200 OK`）
+
+```json
+{
+  "ok": true,
+  "action": "moved_archive"
+}
+```
+（`action` 枚举：`"none"` \| `"deleted"` \| `"moved_archive"`）
+
+---
+
+## 四、Xshipping 入站 API（Inbound）
+
+### 4.1 同步 / 幂等更新托管入站账号
+
+- **Endpoint**：`PUT /internal/v1/xshipping/inbound/accounts/{binding_id}`
+- **路径参数**：`binding_id`（长度 1–128，仅 `[a-zA-Z0-9._-]`，禁止 `..`）
+- **行为**：事务写入 `users` 与锁定 `path_rules` 后，**在请求内立即触发 `AuthService` 内存重载**（0 延迟生效）。`PBKDF2` 哈希在阻塞线程池执行。
+
+#### 请求体字段表
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `env` | string | **是** | — | API 环境：`"test"` 或 `"live"` |
+| `username` | string | **是** | — | 长度 1–64，`[a-zA-Z0-9._-]`；Staging 须以 `xs_stg_` 开头，Prod 须以 `xs_prd_` 开头 |
+| `fencing_revision` | integer | **是** | — | 严格单调递增版本号（`>= 0`）；若小于当前库内版本则返回 `409 STALE_FENCING_REVISION` 防止乱序回写 |
+| `enabled` | boolean | 否 | `true` | 是否启用账号 |
+| `password` | string | 否 | `null` | 传入非空字符串时更新密码；不传或空字符串时保留原密码 |
+| `clear_password` | boolean | 否 | `false` | `true` 时清空密码（仅保留 SSH 公钥登录） |
+| `ssh_public_keys` | string[] \| string | 否 | `[]` | SSH 公钥列表（兼容数组或换行/逗号分隔字符串） |
+| `ip_whitelist` | string[] \| string | 否 | `[]` | 允许登录的 IP/CIDR 列表（兼容数组或换行/逗号分隔字符串） |
+
+#### 响应示例
+
+- `200 OK`：
+  ```json
+  {
+    "ok": true,
+    "binding_id": "bind_yodel",
+    "username": "xs_stg_yodel",
+    "fencing_revision": 3
+  }
+  ```
+- `409 Conflict`（旧版本号）：
+  ```json
+  {
+    "ok": false,
+    "error_code": "STALE_FENCING_REVISION",
+    "error_message": "fencing_revision 2 is older than current 3",
+    "current_fencing_revision": 3
+  }
+  ```
+
+```bash
+curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accounts/bind_yodel" \
+  -H "Authorization: Bearer ${XSHIPPING_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "env": "test",
+    "username": "xs_stg_yodel",
+    "fencing_revision": 1,
+    "enabled": true,
+    "ssh_public_keys": ["ssh-ed25519 AAAA... yodel@partner"],
+    "ip_whitelist": ["203.0.113.10/32"]
+  }'
+```
+
+---
+
+### 4.2 读取入站文件（含可选解压与权威 ETag）
+
+- **Endpoint**：`GET /internal/v1/xshipping/inbound/files/{binding_id}/{*key}?env=<test|live>&decompress=<true|false>`
+- **Query 参数**：
+  - `env`（必填）：`"test"` \| `"live"`
+  - `decompress`（可选，默认 `false`）：`true` 时对 `.gz` 与 `.zip`（提取首个常规文件）在阻塞线程池安全解压（防炸弹上限 16 MiB）
+- **成功响应（`200 OK`）**：
+  - Body：原始或解压后的文件二进制内容（明文上限 `2 MiB`）
+  - 响应头：
+    - `ETag`：权威对象 ETag（底层 S3 无 ETag 时自动流式计算 `sha256-<hex>`），后续 `ack` / `quarantine` 必须原样传回
+    - `Content-Type`：根据有效文件名推断（如 `application/xml`、`text/csv`、`application/octet-stream`）
+    - `X-SG-Filename`：最终有效文件名（如 `.gz` 解压后去掉 `.gz`、`.zip` 返回包内文件名）
+- **重要错误响应（均携带权威 `ETag` 头以便直接调 `quarantine` 隔离）**：
+  - `413 Payload Too Large`：`ACK_FILE_TOO_LARGE`（原始文件 > 16 MiB）、`ACK_DECOMPRESS_BOMB_EXCEEDED`（解压 > 16 MiB）、`ACK_PLAINTEXT_TOO_LARGE`（明文 > 2 MiB）
+  - `422 Unprocessable Entity`：`DECOMPRESS_FAILED`（损坏的 `.gz`/`.zip` 或危险压缩包路径）
+  - `404 Not Found`：`FILE_NOT_FOUND`
+
+---
+
+### 4.3 入站文件确认归档（ETag CAS）
+
+- **Endpoint**：`POST /internal/v1/xshipping/inbound/files/{binding_id}/ack`
+- **行为**：严格执行 **ETag CAS**（复制前后双重比对 ETag）：仅当 `inbox/{key}` 当前 ETag 精确等于 `expected_etag` 时，先复制到 `archive/{YYYYMMDD}/{etag_short}_{filename}` 再删除 `inbox/{key}`；若中途被承运商上传同名新版本覆盖，则返回 `409 ETAG_MISMATCH`，**绝不误删未读新文件**。
+- **请求体**：
+  ```json
+  {
+    "env": "test",
+    "key": "ack_001.xml",
+    "expected_etag": "d41d8cd98f00b204e9800998ecf8427e"
+  }
+  ```
+- **成功响应（`200 OK`）**：
+  ```json
+  {
+    "ok": true,
+    "archive_key": "xshipping/staging/test/bind_yodel/archive/20261211/d41d8cd98f00b204_ack_001.xml"
+  }
+  ```
+- **冲突响应（`409 Conflict`）**：
+  ```json
+  {
+    "ok": false,
+    "error_code": "ETAG_MISMATCH",
+    "error_message": "inbound file was overwritten by a newer upload; refusing to delete unread version",
+    "current_etag": "9988776655443322",
+    "actual_etag": "9988776655443322"
+  }
+  ```
+
+---
+
+### 4.4 毒丸文件隔离（Quarantine）
+
+- **Endpoint**：`POST /internal/v1/xshipping/inbound/files/{binding_id}/quarantine`
+- **请求体**：在 `ack` 基础上增加可选字段 `reason`（string，写入 `audit_logs`）
+  ```json
+  {
+    "env": "test",
+    "key": "corrupt.xml.gz",
+    "expected_etag": "sha256-...",
+    "reason": "xml parse error"
+  }
+  ```
+- **成功响应（`200 OK`）**：
+  ```json
+  {
+    "ok": true,
+    "quarantine_key": "xshipping/staging/test/bind_yodel/quarantine/20261211/sha256-123456789_corrupt.xml.gz"
+  }
+  ```
+
+---
+
+### 4.5 滞留入站文件兜底巡检（Stale Files Sweep）
+
+- **Endpoint**：`GET /internal/v1/xshipping/inbound/stale-files?min_age_secs=900&limit=100`
+- **Query 参数**：
+  - `min_age_secs`（可选，默认 `900` = 15 分钟）
+  - `limit`（可选，默认 `100`，钳位 `1..=500`）
+- **行为**：严格限定在当前 `runtime_env` 下，仅扫描 `{binding_id}/inbox/`（**绝不扫描** `archive/`、`quarantine/` 及隐藏目录），且不下载对象体；若底层 S3 列表未返回 ETag，则 `etag` 为空字符串 `""`（消费方以 `GET` 响应头 `ETag` 为准）。
+- **响应示例（`200 OK`）**：
+  ```json
+  {
+    "ok": true,
+    "files": [
+      {
+        "binding_id": "bind_yodel",
+        "env": "test",
+        "key": "stale_ack.csv",
+        "filename": "stale_ack.csv",
+        "etag": "a1b2c3d4",
+        "size_bytes": 1024,
+        "age_secs": 1820
+      }
+    ]
+  }
+  ```
+
+---
+
+## 五、`xqueued` 异步入站通知事件规范
+
+当承运商通过 SFTP / FTPS 向 Xshipping 托管目录 `xshipping/{runtime_env}/{api_env}/{binding_id}/inbox/` 成功上传（或 `rename` 落地）非空、非隐藏、非临时后缀文件时，网关立即返回 SFTP OK / FTP 226，并经有界队列（`cap=1024`）异步 POST 通知对应环境的 `xqueued`（超时 `2s`，失败仅记日志，由每 15 分钟 `stale-files` 兜底恢复）。
+
+- **目标地址**：`POST {XQUEUED_{STAGING,PROD}_URL}/v1/queues/{XQUEUED_INBOUND_QUEUE}/messages`（默认队列名 `sftp-inbound`）
+- **请求头**：`Authorization: Bearer {XQUEUED_{STAGING,PROD}_TOKEN}`、`Content-Type: application/json`、`Accept: application/json`
+- **推送载荷（JSON）**：
+  ```json
+  {
+    "messages": [
+      {
+        "body": {
+          "kind": "sftp_inbound_ack",
+          "binding_id": "bind_yodel",
+          "env": "test",
+          "key": "ack_001.xml",
+          "filename": "ack_001.xml",
+          "etag": "d41d8cd98f00b204e9800998ecf8427e",
+          "size_bytes": 1024
+        },
+        "headers": {
+          "content-type": "application/json"
+        },
+        "dedup_id": "sftp_in:bind_yodel:8f14e45fceea167a:d41d8cd98f00b204",
+        "rate_key": "test:bind_yodel"
+      }
+    ]
+  }
+  ```
+- **字段说明**：
+  - `etag`：800ms 内 `stat` 取到的对象 ETag；若底层对象存储未提供 ETag 则为 `null`（此时 `dedup_id` 末段退化为 `sz{size_bytes}`），消费方下载文件后以 `GET` 响应头 `ETag` 作为 CAS 依据。
+  - `dedup_id`：`sftp_in:{binding_id}:{sha256(key)[0..16hex]}:{etag_short_or_sz}`，防不同路径同名文件碰撞。
+
+---
+
+## 六、`:8443` 常见错误码速查
+
+| HTTP | `error_code` | 含义与处理建议 |
+| --- | --- | --- |
+| `401` | `UNAUTHORIZED` | Bearer Token 缺失或未命中 Staging/Prod KeyRing（前置拦截，未读 Body） |
+| `403` | `SANDBOX_HOST_REQUIRED` | Staging Token 访问了不在 `sandbox_hosts` 中的目标 |
+| `403` | `SANDBOX_HOST_FORBIDDEN_IN_PROD` | Prod Token 访问了命中 `sandbox_hosts` 的域名或解析后 IP |
+| `403` | `SANDBOX_POLICY_UNVERIFIED` | Prod 后置检查期间，同端口沙盒域名 DNS 解析失败（Fail-Closed 拒绝） |
+| `403` | `PLAINTEXT_FTP_FORBIDDEN` | 试图使用明文 `ftp` 且未命中服务端 `plaintext_ftp_allowlist` |
+| `403` | `EGRESS_PROXY_FORBIDDEN` / `EGRESS_PROXY_INVALID` | `egress_proxy_url` 未命中 `egress_proxy_allowlist` 或格式非法 |
+| `404` | `FILE_NOT_FOUND` | 入站文件不存在（或已被其他并发消费者归档/隔离） |
+| `409` | `STALE_FENCING_REVISION` / `USERNAME_CONFLICT` / `ETAG_MISMATCH` | 版本号过期、用户名冲突，或入站文件已被新上传覆盖（响应含 `current_etag`） |
+| `413` | `PAYLOAD_TOO_LARGE` / `ACK_FILE_TOO_LARGE` / `ACK_DECOMPRESS_BOMB_EXCEEDED` / `ACK_PLAINTEXT_TOO_LARGE` | 请求帧超 8.06 MiB，或入站文件超 16 MiB / 解压炸弹 / 明文超 2 MiB（带 `ETag` 头供隔离） |
+| `422` | `DECOMPRESS_FAILED` | 入站 `.gz` / `.zip` 损坏或含非法穿越条目（带 `ETag` 头供隔离） |
+| `429` | `ENV_CONCURRENCY_LIMITED` / `MANIFEST_ACCOUNT_BUSY` | 环境总并发池或单账号并发上限已满，退避重试 |
+| `200` (`ok:false`) | `SSH_HOST_KEY_MISSING` / `PROXY_UNSUPPORTED_FOR_FTPS` / `SSRF_BLOCKED` / `ARTIFACT_SHA_MISMATCH` / `ARTIFACT_TOO_LARGE` / `OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT` / `OUTBOUND_SESSION_TIMEOUT` | 外发业务校验或传输失败，按响应内 `phase` 与 `retryable` 决定是否重试 |
