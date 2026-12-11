@@ -278,8 +278,8 @@ impl AuthService {
 
 fn public_key_matches(user: &UserAccount, key: &PublicKey) -> bool {
     user.ssh_public_keys.iter().any(|raw| {
-        PublicKey::from_openssh(raw)
-            .map(|parsed| parsed == *key)
+        PublicKey::from_openssh(raw.trim())
+            .map(|parsed| parsed.key_data() == key.key_data())
             .unwrap_or(false)
     })
 }
@@ -458,9 +458,16 @@ mod tests {
         let pub_a = priv_a.public_key().clone();
         let pub_b = priv_b.public_key().clone();
 
-        let mut user = sample_user();
-        user.ssh_public_keys = vec![pub_a.to_openssh().unwrap()];
+        // Standard OpenSSH format with trailing comment and whitespace (e.g. from ssh-keygen)
+        let raw_a_base = pub_a.to_openssh().unwrap();
+        let raw_a_with_comment = format!("  {raw_a_base} carrier@prod\r\n");
 
+        let mut user = sample_user();
+        user.ssh_public_keys = vec![raw_a_with_comment];
+
+        // SSH handshake presents comment-free key -> must still match via key_data()
+        let handshake_a = PublicKey::from_openssh(&raw_a_base).unwrap();
+        assert!(public_key_matches(&user, &handshake_a));
         assert!(public_key_matches(&user, &pub_a));
         assert!(!public_key_matches(&user, &pub_b));
     }

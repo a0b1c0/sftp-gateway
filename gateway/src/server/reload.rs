@@ -2,12 +2,12 @@ use crate::auth::AuthService;
 use crate::server::xshipping_api::{build_xshipping_router, XshippingApiState};
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONNECTION};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify, Semaphore};
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,8 +32,26 @@ const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INTERNAL_HTTPS_CONNS: usize = 128;
+const MAX_OVERLOAD_CONNS: usize = 32;
+const OVERLOAD_TLS_TIMEOUT: Duration = Duration::from_secs(3);
+const OVERLOAD_CONN_TIMEOUT: Duration = Duration::from_secs(5);
+const SOFT_DRAIN_WINDOW: Duration = Duration::from_secs(3);
+const SOFT_DRAIN_CONN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RELOAD_BODY_BYTES: usize = 4 * 1024;
-pub const DEFAULT_GRACEFUL_DRAIN_SECS: u64 = 40;
+pub const DEFAULT_GRACEFUL_DRAIN_SECS: u64 = 55;
+pub const MAX_GRACEFUL_DRAIN_SECS: u64 = 60;
+
+/// Extension injected on connections accepted via the 32-slot overload responder pool
+/// so auth middleware still runs first (404/401 for unauth, pass-through for admin reload/restart,
+/// and retryable 503 GATEWAY_DRAINING for authenticated Xshipping traffic).
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionOverloaded(pub bool);
+
+/// Extension injected on short-lived soft-drain / overload connections so the middleware can
+/// trigger `conn.graceful_shutdown()` right after returning a 503 JSON response (clean H2 GOAWAY
+/// without prematurely cutting off stream 1 before headers are read).
+#[derive(Clone)]
+pub struct CloseAfterReply(pub Arc<Notify>);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimePorts {
@@ -134,6 +152,7 @@ struct ReloadState {
     shutdown_tx: watch::Sender<bool>,
     ports: Arc<RuntimePorts>,
     ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
 }
@@ -177,8 +196,16 @@ async fn handle_reload(State(state): State<ReloadState>, headers: HeaderMap) -> 
         )
             .into_response();
     }
+    if state.draining.load(Ordering::Acquire) {
+        tracing::warn!("rejected /internal/reload because old gateway process is draining");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "gateway_draining" })),
+        )
+            .into_response();
+    }
     if !state.ready.load(Ordering::Acquire) {
-        tracing::warn!("rejected /internal/reload because gateway is not ready or shutting down");
+        tracing::warn!("rejected /internal/reload because gateway is not ready yet");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "service_not_ready" })),
@@ -226,6 +253,7 @@ async fn handle_restart(State(state): State<ReloadState>, headers: HeaderMap) ->
         drain_timeout_secs = state.drain_timeout_secs,
         "accepted graceful restart request via /internal/restart"
     );
+    state.draining.store(true, Ordering::Release);
     state.ready.store(false, Ordering::Release);
     let tx = state.shutdown_tx.clone();
     // Signal graceful drain immediately after response is queued (in-flight requests get up to drain_timeout_secs)
@@ -261,6 +289,7 @@ pub fn build_internal_https_router(
         shutdown_tx,
         runtime_ports,
         ready,
+        Arc::new(AtomicBool::new(false)),
         xshipping_state,
         Arc::new(AtomicUsize::new(0)),
         DEFAULT_GRACEFUL_DRAIN_SECS,
@@ -274,6 +303,7 @@ fn build_internal_https_router_with_metrics(
     shutdown_tx: watch::Sender<bool>,
     runtime_ports: RuntimePorts,
     ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     xshipping_state: Arc<XshippingApiState>,
     active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
@@ -284,6 +314,7 @@ fn build_internal_https_router_with_metrics(
         shutdown_tx,
         ports: Arc::new(runtime_ports),
         ready,
+        draining,
         active_conns,
         drain_timeout_secs,
     };
@@ -340,19 +371,104 @@ async fn wait_for_active_conns_drain(active_conns: &AtomicUsize, drained_notify:
     }
 }
 
+fn wrap_short_lived_router(
+    router: Router,
+    overloaded: bool,
+    close_notify: Arc<Notify>,
+) -> Router {
+    let close_notify_mw = close_notify.clone();
+    router
+        .layer(Extension(ConnectionOverloaded(overloaded)))
+        .layer(Extension(CloseAfterReply(close_notify)))
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let notify = close_notify_mw.clone();
+            async move {
+                let version = req.version();
+                let mut resp = next.run(req).await;
+                // Strict RFC 9113 §8.2.2: NEVER attach `Connection: close` on HTTP/2 responses
+                if version < Version::HTTP_2 {
+                    resp.headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                }
+                notify.notify_one();
+                resp
+            }
+        }))
+}
+
+/// Helper to serve a short-lived overload or soft-drain connection:
+/// - Does NOT call `graceful_shutdown()` before the first request arrives (preventing H2 GOAWAY(0) / EOF);
+/// - Still runs full auth middleware first (404/401 for unauth, pass-through for admin reload/restart);
+/// - Gracefully closes right after ANY reply (200/401/404/503) via outer middleware notification
+///   (or when `conn_timeout` expires).
+async fn serve_short_lived_tls_conn(
+    tcp: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    acceptor: TlsAcceptor,
+    router: Router,
+    overloaded: bool,
+    conn_timeout: Duration,
+) {
+    let close_notify = Arc::new(Notify::new());
+    let tagged_router = wrap_short_lived_router(router, overloaded, close_notify.clone());
+
+    let fut = async move {
+        let tls_stream = match timeout(OVERLOAD_TLS_TIMEOUT, acceptor.accept(tcp)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                tracing::debug!(%peer, error = %e, ":8443 short-lived TLS handshake failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%peer, ":8443 short-lived TLS handshake timed out");
+                return;
+            }
+        };
+
+        let io = TokioIo::new(tls_stream);
+        let service = TowerToHyperService::new(tagged_router);
+        let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+        builder
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(2));
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .keep_alive_interval(None);
+        let conn = builder.serve_connection(io, service);
+        tokio::pin!(conn);
+
+        tokio::select! {
+            _ = conn.as_mut() => {}
+            _ = close_notify.notified() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
+    };
+
+    let _ = timeout(conn_timeout, fut).await;
+}
+
 /// Serves an Axum `Router` over `TcpListener` + `TlsAcceptor` with zero per-IP bans,
-/// global connection cap, HTTP/1 header-read timeout, HTTP/2 keepalive, and a bounded
-/// graceful shutdown drain window (default 40s).
+/// global connection cap (128 main + 32 auth-preserving overload responder slots),
+/// HTTP/1 header-read timeout, HTTP/2 keepalive, a 3s soft-drain 503 window carved OUT of
+/// `drain_timeout`, and a bounded graceful shutdown drain window (default 55s).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_tls_with_graceful_drain(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     router: Router,
     mut shutdown_rx: watch::Receiver<bool>,
     drain_timeout: Duration,
+    ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
 ) -> Result<()> {
     let drained_notify = Arc::new(Notify::new());
     let conn_sem = Arc::new(Semaphore::new(MAX_INTERNAL_HTTPS_CONNS));
+    let overload_sem = Arc::new(Semaphore::new(MAX_OVERLOAD_CONNS));
 
     loop {
         let accepted = tokio::select! {
@@ -375,17 +491,40 @@ pub async fn serve_tls_with_graceful_drain(
             }
         };
 
+        let _ = tcp.set_nodelay(true);
+
         let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
-            tracing::warn!(
-                %peer,
-                max_conns = MAX_INTERNAL_HTTPS_CONNS,
-                ":8443 global connection cap reached; rejecting incoming connection"
-            );
-            drop(tcp);
+            if let Ok(overload_permit) = overload_sem.clone().try_acquire_owned() {
+                tracing::warn!(
+                    %peer,
+                    max_conns = MAX_INTERNAL_HTTPS_CONNS,
+                    ":8443 main connection cap reached; serving auth-preserving 503 via overload slot"
+                );
+                let acceptor_c = acceptor.clone();
+                let router_c = router.clone();
+                tokio::spawn(async move {
+                    let _overload_permit = overload_permit;
+                    serve_short_lived_tls_conn(
+                        tcp,
+                        peer,
+                        acceptor_c,
+                        router_c,
+                        true,
+                        OVERLOAD_CONN_TIMEOUT,
+                    )
+                    .await;
+                });
+            } else {
+                tracing::warn!(
+                    %peer,
+                    max_conns = MAX_INTERNAL_HTTPS_CONNS + MAX_OVERLOAD_CONNS,
+                    ":8443 main + overload connection caps saturated; dropping incoming TCP"
+                );
+                drop(tcp);
+            }
             continue;
         };
 
-        let _ = tcp.set_nodelay(true);
         let acceptor_c = acceptor.clone();
         let router_c = router.clone();
         let mut conn_shutdown = shutdown_rx.clone();
@@ -443,27 +582,84 @@ pub async fn serve_tls_with_graceful_drain(
         });
     }
 
-    // Stop accepting new connections immediately
+    // Single shared drain deadline: 3s soft-drain window is carved OUT of `drain_timeout`
+    let drain_deadline = Instant::now() + drain_timeout;
+    draining.store(true, Ordering::Release);
+    ready.store(false, Ordering::Release);
+
+    let soft_drain_until = (Instant::now() + SOFT_DRAIN_WINDOW).min(drain_deadline);
+    tracing::info!(
+        soft_drain_secs = SOFT_DRAIN_WINDOW.as_secs(),
+        total_drain_secs = drain_timeout.as_secs(),
+        ":8443 entering soft-drain window (returning retryable 503 JSON to new Xshipping requests)"
+    );
+    let mut soft_drain_tasks = tokio::task::JoinSet::new();
+    loop {
+        while soft_drain_tasks.try_join_next().is_some() {}
+        let accepted = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(soft_drain_until) => break,
+            res = listener.accept() => res,
+        };
+        let (tcp, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let _ = tcp.set_nodelay(true);
+        if let Ok(overload_permit) = overload_sem.clone().try_acquire_owned() {
+            let acceptor_c = acceptor.clone();
+            let router_c = router.clone();
+            soft_drain_tasks.spawn(async move {
+                let _overload_permit = overload_permit;
+                serve_short_lived_tls_conn(
+                    tcp,
+                    peer,
+                    acceptor_c,
+                    router_c,
+                    false,
+                    SOFT_DRAIN_CONN_TIMEOUT,
+                )
+                .await;
+            });
+        } else {
+            drop(tcp);
+        }
+    }
+
+    // Stop accepting new connections after soft-drain window
     drop(listener);
 
     let remaining = active_conns.load(Ordering::Acquire);
-    if remaining > 0 {
-        tracing::info!(
-            active_conns = remaining,
-            drain_secs = drain_timeout.as_secs(),
-            "draining active :8443 connections before shutdown"
-        );
-        let drain_wait = wait_for_active_conns_drain(&active_conns, &drained_notify);
-        if timeout(drain_timeout, drain_wait).await.is_err() {
-            tracing::warn!(
-                remaining = active_conns.load(Ordering::Acquire),
-                drain_secs = drain_timeout.as_secs(),
-                ":8443 graceful drain window elapsed; forcing exit"
-            );
-        } else {
-            tracing::info!(":8443 graceful drain completed cleanly");
+    let remaining_wait = drain_deadline.saturating_duration_since(Instant::now());
+    let soft_drain_wait = remaining_wait.min(SOFT_DRAIN_CONN_TIMEOUT);
+    let drain_soft = async {
+        if !soft_drain_tasks.is_empty() {
+            let _ = timeout(soft_drain_wait, async {
+                while soft_drain_tasks.join_next().await.is_some() {}
+            })
+            .await;
         }
-    }
+    };
+    let drain_active = async {
+        if remaining > 0 {
+            tracing::info!(
+                active_conns = remaining,
+                remaining_drain_secs = remaining_wait.as_secs(),
+                "draining active :8443 connections before shutdown"
+            );
+            let drain_wait = wait_for_active_conns_drain(&active_conns, &drained_notify);
+            if timeout(remaining_wait, drain_wait).await.is_err() {
+                tracing::warn!(
+                    remaining = active_conns.load(Ordering::Acquire),
+                    drain_secs = drain_timeout.as_secs(),
+                    ":8443 graceful drain window elapsed; forcing exit"
+                );
+            } else {
+                tracing::info!(":8443 graceful drain completed cleanly");
+            }
+        }
+    };
+    tokio::join!(drain_soft, drain_active);
 
     Ok(())
 }
@@ -488,12 +684,14 @@ pub async fn run_reload_server(
         .with_context(|| format!("failed to bind :8443 HTTPS server on {listen_addr}"))?;
 
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let draining = Arc::new(AtomicBool::new(false));
     let router = build_internal_https_router_with_metrics(
         expected_token,
         auth,
         shutdown_tx,
         runtime_ports,
-        ready,
+        ready.clone(),
+        draining.clone(),
         xshipping_state,
         active_conns.clone(),
         drain_timeout.as_secs(),
@@ -503,6 +701,7 @@ pub async fn run_reload_server(
         addr = %listen_addr,
         drain_secs = drain_timeout.as_secs(),
         max_conns = MAX_INTERNAL_HTTPS_CONNS,
+        overload_conns = MAX_OVERLOAD_CONNS,
         "internal Axum HTTPS server (:8443 reload + /internal/v1/xshipping/*) listening"
     );
 
@@ -512,6 +711,8 @@ pub async fn run_reload_server(
         router,
         shutdown_rx,
         drain_timeout,
+        ready,
+        draining,
         active_conns,
     )
     .await
@@ -616,7 +817,7 @@ mod tests {
             .unwrap();
         assert!(*shutdown_rx.borrow());
 
-        // Subsequent /internal/reload returns 503 service_not_ready
+        // Subsequent /internal/reload returns 503 gateway_draining (distinct from startup service_not_ready!)
         let res2 = app
             .clone()
             .oneshot(
@@ -630,6 +831,117 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res2.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body2["error"], "gateway_draining");
+
+        // Distinct check: a newly started (non-draining) process with ready=false MUST return service_not_ready
+        let (stx2, _srx2) = watch::channel(false);
+        let not_ready = Arc::new(AtomicBool::new(false));
+        let xs2 = Arc::new(
+            XshippingApiState::from_config(
+                &XshippingConfig::default(),
+                XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap(),
+                auth.clone(),
+                opendal::Operator::new(opendal::services::Memory::default()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let app_starting = build_internal_https_router(
+            "expected-secret-token".into(),
+            auth.clone(),
+            stx2,
+            RuntimePorts {
+                sftp_enabled: true,
+                sftp_port: 2222,
+                ftp_enabled: true,
+                ftp_port: 21,
+                pasv_start: 50000,
+                pasv_end: 50009,
+                reload_port: 8443,
+            },
+            not_ready,
+            xs2,
+        );
+        let res_starting = app_starting
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/reload")
+                    .header(AUTHORIZATION, "Bearer expected-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_starting.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_starting: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res_starting.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_starting["error"], "service_not_ready");
+
+        // ConnectionOverloaded(true) MUST still enforce auth (404 when unauth) on /internal/reload
+        let mut overload_unauth_req = Request::builder()
+            .method("POST")
+            .uri("/internal/reload")
+            .header(AUTHORIZATION, "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        overload_unauth_req
+            .extensions_mut()
+            .insert(ConnectionOverloaded(true));
+        let res_ov_unauth = app_starting.clone().oneshot(overload_unauth_req).await.unwrap();
+        assert_eq!(res_ov_unauth.status(), StatusCode::NOT_FOUND);
+
+        // Short-lived wrapper MUST notify close AND set Connection: close on HTTP/1.1 (never HTTP/2)
+        // for fallback 404, unauth 404, and admin /internal/reload alike!
+        let close_notify = Arc::new(Notify::new());
+        let wrapped = wrap_short_lived_router(app_starting, true, close_notify.clone());
+
+        let r_fallback_h1 = wrapped
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/unknown-scanner-probe")
+                    .version(Version::HTTP_11)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fallback_h1.status(), StatusCode::NOT_FOUND);
+        assert_eq!(r_fallback_h1.headers().get(CONNECTION).unwrap(), "close");
+        tokio::time::timeout(Duration::from_millis(100), close_notify.notified())
+            .await
+            .expect("fallback 404 on short-lived conn must immediately trigger close_notify");
+
+        let r_reload_h2 = wrapped
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/reload")
+                    .version(Version::HTTP_2)
+                    .header(AUTHORIZATION, "Bearer expected-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_reload_h2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            r_reload_h2.headers().get(CONNECTION).is_none(),
+            "HTTP/2 short-lived response must NEVER attach Connection: close (RFC 9113)"
+        );
+        tokio::time::timeout(Duration::from_millis(100), close_notify.notified())
+            .await
+            .expect("/internal/reload on short-lived conn must immediately trigger close_notify");
 
         // Pre-body auth guard: unauthenticated oversized POST must return 404/401
         // BEFORE reading a single byte from the body stream.

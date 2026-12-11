@@ -20,25 +20,28 @@ use crate::delivery::xshipping_types::{
     validate_manifest_remote_dir, OutboundAckRemoteReply, OutboundConnCreds, OutboundPullAckReply,
     OutboundPushOptions, OutboundPushReply, SeenRemoteFile, DEFAULT_PULL_ACK_MAX_AGE_SECS,
     MAX_ACK_PLAINTEXT_BYTES, MAX_HARD_OUTBOUND_TIMEOUT_MS, MAX_OUTBOUND_PLAINTEXT_BYTES,
-    MAX_PULL_ACK_MAX_AGE_SECS, MIN_PULL_ACK_MAX_AGE_SECS, XSHIPPING_CONNECT_STEP_TIMEOUT,
+    MAX_PULL_ACK_MAX_AGE_SECS, MAX_PULL_ACK_RESPONSE_BYTES, MIN_PULL_ACK_MAX_AGE_SECS,
+    XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
+use crate::server::reload::{CloseAfterReply, ConnectionOverloaded};
 use anyhow::{anyhow, Result};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use opendal::{EntryMode, Operator};
+use russh::keys::PublicKey;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -49,8 +52,16 @@ use zeroize::Zeroize;
 const MIN_RING_TOKEN_LEN: usize = 16;
 const MAX_META_BYTES: usize = 64 * 1024;
 const MAX_FRAMED_BODY_BYTES: usize = MAX_OUTBOUND_PLAINTEXT_BYTES + MAX_META_BYTES + 4;
+const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INBOUND_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CPU_HEAVY_CONCURRENCY: usize = 2;
+const CPU_SEM_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const MIN_OUTBOUND_TRANSFER_BUDGET: Duration = Duration::from_secs(3);
+const STREAMING_ETAG_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_STREAMING_ETAG_BYTES: u64 = 64 * 1024 * 1024;
+const CONTROL_PLANE_PROD_CONCURRENCY: usize = 16;
+const CONTROL_PLANE_STAGING_CONCURRENCY: usize = 8;
 const SANDBOX_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,15 +149,91 @@ impl KeyRing {
     }
 }
 
+/// Lock-free RAII working-set memory budget protecting constrained small-RAM hosts
+/// (e.g. 848 MiB RAM with systemd `MemoryHigh=300M / MemoryMax=384M`).
+pub struct GlobalMemoryBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+pub struct MemoryBudgetGuard {
+    budget: Arc<GlobalMemoryBudget>,
+    bytes: usize,
+}
+
+impl Drop for MemoryBudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+impl GlobalMemoryBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit: limit_bytes.max(1024 * 1024),
+        }
+    }
+
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<MemoryBudgetGuard> {
+        if bytes == 0 {
+            return Some(MemoryBudgetGuard {
+                budget: self.clone(),
+                bytes: 0,
+            });
+        }
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.limit {
+                return None;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(MemoryBudgetGuard {
+                        budget: self.clone(),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct XshippingAdmissionContext {
+    runtime_env: RuntimeEnv,
+    t0: Instant,
+}
+
 pub struct XshippingApiState {
     staging_ring: KeyRing,
     prod_ring: KeyRing,
     sandbox_hosts: BTreeSet<(String, u16)>,
     plaintext_ftp_allowlist: BTreeSet<(String, u16)>,
     egress_proxy_allowlist: BTreeSet<(String, u16)>,
+    /// Heavy data-plane pools (`outbound/push`, `outbound/pull-ack`, `inbound/files GET`).
     prod_sem: Arc<Semaphore>,
     staging_sem: Arc<Semaphore>,
+    /// Lightweight control-plane pools (`inbound/accounts`, `ack`, `quarantine`, `stale-files`, `ack-remote`)
+    /// isolated from slow 35s outbound transfers so control & ACK traffic is never starved.
+    prod_ctrl_sem: Arc<Semaphore>,
+    staging_ctrl_sem: Arc<Semaphore>,
     cpu_sem: Arc<Semaphore>,
+    cpu_sem_timeout: Duration,
+    memory_budget: Arc<GlobalMemoryBudget>,
+    ready: Arc<AtomicBool>,
     max_concurrency_per_account: usize,
     account_sems: Mutex<HashMap<[u8; 32], Arc<Semaphore>>>,
     sandbox_ip_cache: Mutex<HashMap<(String, u16), (Instant, Vec<IpAddr>)>>,
@@ -187,6 +274,7 @@ impl XshippingApiState {
         let prod_cap = cfg.prod_concurrency.clamp(1, 256);
         let staging_cap = cfg.staging_concurrency.clamp(1, 128);
         let acct_cap = cfg.per_account_concurrency.clamp(1, 16);
+        let mem_budget_bytes = cfg.memory_budget_mib.clamp(32, 512) * 1024 * 1024;
 
         Ok(Self {
             staging_ring,
@@ -196,7 +284,12 @@ impl XshippingApiState {
             egress_proxy_allowlist,
             prod_sem: Arc::new(Semaphore::new(prod_cap)),
             staging_sem: Arc::new(Semaphore::new(staging_cap)),
+            prod_ctrl_sem: Arc::new(Semaphore::new(CONTROL_PLANE_PROD_CONCURRENCY)),
+            staging_ctrl_sem: Arc::new(Semaphore::new(CONTROL_PLANE_STAGING_CONCURRENCY)),
             cpu_sem: Arc::new(Semaphore::new(MAX_CPU_HEAVY_CONCURRENCY)),
+            cpu_sem_timeout: CPU_SEM_ACQUIRE_TIMEOUT,
+            memory_budget: Arc::new(GlobalMemoryBudget::new(mem_budget_bytes)),
+            ready: Arc::new(AtomicBool::new(true)),
             max_concurrency_per_account: acct_cap,
             account_sems: Mutex::new(HashMap::new()),
             sandbox_ip_cache: Mutex::new(HashMap::new()),
@@ -204,6 +297,47 @@ impl XshippingApiState {
             auth,
             op,
         })
+    }
+
+    pub fn with_ready_flag(mut self, ready: Arc<AtomicBool>) -> Self {
+        self.ready = ready;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_cpu_sem_timeout(mut self, timeout: Duration) -> Self {
+        self.cpu_sem_timeout = timeout;
+        self
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn try_reserve_memory(&self, bytes: usize) -> Option<MemoryBudgetGuard> {
+        self.memory_budget.try_reserve(bytes)
+    }
+
+    fn is_heavy_data_route(method: &Method, path: &str) -> bool {
+        path == "/internal/v1/xshipping/outbound/push"
+            || path == "/internal/v1/xshipping/outbound/pull-ack"
+            || (*method == Method::GET
+                && path.starts_with("/internal/v1/xshipping/inbound/files/"))
+    }
+
+    fn try_acquire_env_slot_for_path(
+        &self,
+        env: RuntimeEnv,
+        method: &Method,
+        path: &str,
+    ) -> Option<OwnedSemaphorePermit> {
+        let heavy = Self::is_heavy_data_route(method, path);
+        match (env, heavy) {
+            (RuntimeEnv::Prod, true) => self.prod_sem.clone().try_acquire_owned().ok(),
+            (RuntimeEnv::Staging, true) => self.staging_sem.clone().try_acquire_owned().ok(),
+            (RuntimeEnv::Prod, false) => self.prod_ctrl_sem.clone().try_acquire_owned().ok(),
+            (RuntimeEnv::Staging, false) => self.staging_ctrl_sem.clone().try_acquire_owned().ok(),
+        }
     }
 
     /// Derive `RuntimeEnv` strictly from the matched KeyRing (NEVER trust headers/body).
@@ -220,13 +354,6 @@ impl XshippingApiState {
             (true, false) => Some(RuntimeEnv::Prod),
             (false, true) => Some(RuntimeEnv::Staging),
             _ => None,
-        }
-    }
-
-    fn try_acquire_env_slot(&self, env: RuntimeEnv) -> Option<OwnedSemaphorePermit> {
-        match env {
-            RuntimeEnv::Prod => self.prod_sem.clone().try_acquire_owned().ok(),
-            RuntimeEnv::Staging => self.staging_sem.clone().try_acquire_owned().ok(),
         }
     }
 
@@ -453,16 +580,103 @@ impl XshippingApiState {
     }
 }
 
-/// Pre-body authentication middleware for all `/internal/v1/xshipping/*` routes.
-/// Rejects unauthenticated requests at header stage before `Bytes` or `Json` extractors
-/// buffer any request body (prevents unauthenticated 8 MiB OOM floods on small-RAM hosts).
-async fn require_xshipping_bearer_pre_body(
+fn route_body_cap(path: &str) -> usize {
+    if path == "/internal/v1/xshipping/outbound/push" {
+        MAX_FRAMED_BODY_BYTES
+    } else {
+        MAX_JSON_BODY_BYTES
+    }
+}
+
+fn upfront_memory_reserve(path: &str, method: &Method, content_length: Option<usize>) -> usize {
+    if path == "/internal/v1/xshipping/outbound/push" {
+        content_length.unwrap_or(MAX_FRAMED_BODY_BYTES)
+    } else if path == "/internal/v1/xshipping/outbound/pull-ack" {
+        // Reserve working set for remote ACK download + base64 JSON response
+        MAX_PULL_ACK_RESPONSE_BYTES
+    } else if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        content_length.unwrap_or(64 * 1024).min(MAX_JSON_BODY_BYTES)
+    } else {
+        // GET /inbound/files reserves exact raw + decompress working set after `stat`
+        0
+    }
+}
+
+fn build_retryable_503(
+    path: &str,
+    version: Version,
+    code: &str,
+    outcome: &str,
+    message: &str,
+    t0: Instant,
+    close_conn: bool,
+    close_after: Option<&CloseAfterReply>,
+) -> Response {
+    let mut resp = if path == "/internal/v1/xshipping/outbound/push" {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                true,
+                Some(outcome),
+                code,
+                message,
+                t0,
+            )),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "phase": "before_rename",
+                "retryable": true,
+                "error_code": code,
+                "error_message": message,
+            })),
+        )
+            .into_response()
+    };
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    // Strict RFC 9113 §8.2.2 compliance: NEVER attach `Connection: close` on HTTP/2 responses
+    if (close_conn || close_after.is_some()) && version < Version::HTTP_2 {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    if let Some(c) = close_after {
+        c.0.notify_one();
+    }
+    resp
+}
+
+/// Pre-body admission control middleware for all `/internal/v1/xshipping/*` routes.
+/// Enforces in strict order BEFORE reading a single byte of the request body:
+/// 1. Bearer KeyRing authentication (`401 UNAUTHORIZED`);
+/// 2. Draining / connection-overload guard (`503 GATEWAY_DRAINING` + `Retry-After: 5`);
+/// 3. Pre-body `Content-Length` cap (`413 PAYLOAD_TOO_LARGE`);
+/// 4. Dual-pool per-env concurrency permit (`503 GATEWAY_OVERLOADED` + `Retry-After: 5`);
+/// 5. Lock-free RAII working-set memory budget reservation (`503 GATEWAY_OVERLOADED` + `Retry-After: 5`).
+async fn xshipping_pre_body_admission(
     State(state): State<Arc<XshippingApiState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    if state.authenticate_runtime_env(req.headers()).is_none() {
-        if req.uri().path() == "/internal/v1/xshipping/outbound/push" {
+    let t0 = Instant::now();
+    let path = req.uri().path().to_string();
+    let version = req.version();
+    let close_after = req.extensions().get::<CloseAfterReply>().cloned();
+    let conn_overloaded = req
+        .extensions()
+        .get::<ConnectionOverloaded>()
+        .is_some_and(|v| v.0);
+
+    let Some(runtime_env) = state.authenticate_runtime_env(req.headers()) else {
+        if let Some(c) = close_after.as_ref() {
+            c.0.notify_one();
+        }
+        if path == "/internal/v1/xshipping/outbound/push" {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(OutboundPushReply::err(
@@ -471,7 +685,7 @@ async fn require_xshipping_bearer_pre_body(
                     Some("unauthorized"),
                     "UNAUTHORIZED",
                     "invalid or missing xshipping bearer token",
-                    Instant::now(),
+                    t0,
                 )),
             )
                 .into_response();
@@ -481,7 +695,81 @@ async fn require_xshipping_bearer_pre_body(
             "UNAUTHORIZED",
             "invalid or missing xshipping bearer token",
         );
+    };
+
+    if !state.is_ready() || conn_overloaded {
+        return build_retryable_503(
+            &path,
+            version,
+            "GATEWAY_DRAINING",
+            "gateway_draining",
+            "sftp-gateway is draining or at capacity; safe to retry",
+            t0,
+            true,
+            close_after.as_ref(),
+        );
     }
+
+    let content_length = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let body_cap = route_body_cap(&path);
+    if content_length.is_some_and(|cl| cl > body_cap) {
+        if path == "/internal/v1/xshipping/outbound/push" {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    false,
+                    None,
+                    "PAYLOAD_TOO_LARGE",
+                    "request frame exceeds maximum allowed size",
+                    t0,
+                )),
+            )
+                .into_response();
+        }
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "request body exceeds maximum allowed size",
+        );
+    }
+
+    let Some(_env_permit) = state.try_acquire_env_slot_for_path(runtime_env, req.method(), &path) else {
+        return build_retryable_503(
+            &path,
+            version,
+            "GATEWAY_OVERLOADED",
+            "gateway_overloaded",
+            &format!(
+                "{} concurrency cap reached; safe to retry",
+                runtime_env.as_str()
+            ),
+            t0,
+            false,
+            close_after.as_ref(),
+        );
+    };
+
+    let reserve_bytes = upfront_memory_reserve(&path, req.method(), content_length);
+    let Some(_mem_guard) = state.try_reserve_memory(reserve_bytes) else {
+        return build_retryable_503(
+            &path,
+            version,
+            "GATEWAY_OVERLOADED",
+            "gateway_overloaded",
+            "sftp-gateway memory budget exhausted; safe to retry",
+            t0,
+            false,
+            close_after.as_ref(),
+        );
+    };
+
+    req.extensions_mut()
+        .insert(XshippingAdmissionContext { runtime_env, t0 });
     next.run(req).await
 }
 
@@ -521,7 +809,7 @@ pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_xshipping_bearer_pre_body,
+            xshipping_pre_body_admission,
         ))
         .with_state(state)
 }
@@ -743,6 +1031,34 @@ where
     })
 }
 
+/// Newline-only deserializer for `ssh_public_keys` so valid OpenSSH comments containing commas
+/// (e.g. `ssh-ed25519 AAAA... ops,carrier`) are never corrupted.
+fn deserialize_ssh_keys_lines<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<String>),
+        One(String),
+    }
+    let opt = Option::<OneOrMany>::deserialize(deserializer)?;
+    Ok(match opt {
+        None => Vec::new(),
+        Some(OneOrMany::Many(v)) => v
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(OneOrMany::One(s)) => s
+            .lines()
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+    })
+}
+
 #[derive(Deserialize)]
 struct UpsertInboundAccountRequest {
     env: String,
@@ -754,7 +1070,7 @@ struct UpsertInboundAccountRequest {
     password: Option<String>,
     #[serde(default)]
     clear_password: bool,
-    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    #[serde(default, deserialize_with = "deserialize_ssh_keys_lines")]
     ssh_public_keys: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     ip_whitelist: Vec<String>,
@@ -773,6 +1089,8 @@ struct InboundGetQuery {
     env: String,
     #[serde(default)]
     decompress: bool,
+    #[serde(default)]
+    max_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -902,24 +1220,45 @@ async fn compute_streaming_sha256_etag(
     s3_key: &str,
     content_length: u64,
 ) -> std::result::Result<String, opendal::Error> {
-    let reader = op.reader(s3_key).await?;
-    let mut stream = reader
-        .into_futures_async_read(0..content_length)
-        .await?
-        .compat();
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = stream.read(&mut buf).await.map_err(|e| {
-            opendal::Error::new(opendal::ErrorKind::Unexpected, "streaming etag read failed")
-                .set_source(e)
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+    if content_length > MAX_STREAMING_ETAG_BYTES {
+        return Err(opendal::Error::new(
+            opendal::ErrorKind::RangeNotSatisfied,
+            format!(
+                "object size {} exceeds {} byte streaming ETag cap",
+                content_length, MAX_STREAMING_ETAG_BYTES
+            ),
+        ));
     }
-    Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
+    let work = async {
+        let reader = op.reader(s3_key).await?;
+        let mut stream = reader
+            .into_futures_async_read(0..content_length)
+            .await?
+            .compat();
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = stream.read(&mut buf).await.map_err(|e| {
+                opendal::Error::new(opendal::ErrorKind::Unexpected, "streaming etag read failed")
+                    .set_source(e)
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
+    };
+    match tokio::time::timeout(STREAMING_ETAG_TIMEOUT, work).await {
+        Ok(res) => res,
+        Err(_) => Err(opendal::Error::new(
+            opendal::ErrorKind::Unexpected,
+            format!(
+                "streaming ETag computation exceeded {}s timeout",
+                STREAMING_ETAG_TIMEOUT.as_secs()
+            ),
+        )),
+    }
 }
 
 async fn resolve_object_etag(
@@ -999,6 +1338,48 @@ fn build_outbound_timeout_reply(
     }
 }
 
+fn remaining_budget(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+fn build_retryable_handler_503(
+    is_push: bool,
+    code: &str,
+    outcome: &str,
+    message: &str,
+    t0: Instant,
+) -> Response {
+    let mut resp = if is_push {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                true,
+                Some(outcome),
+                code,
+                message,
+                t0,
+            )),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "phase": "before_rename",
+                "retryable": true,
+                "error_code": code,
+                "error_message": message,
+            })),
+        )
+            .into_response()
+    };
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    resp
+}
+
 fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
@@ -1015,51 +1396,12 @@ fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Res
 
 async fn handle_outbound_push(
     State(state): State<Arc<XshippingApiState>>,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     headers: HeaderMap,
-    body: Bytes,
-) -> (StatusCode, Json<OutboundPushReply>) {
-    let t0 = Instant::now();
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(OutboundPushReply::err(
-                "before_rename",
-                true,
-                Some("unauthorized"),
-                "UNAUTHORIZED",
-                "invalid or missing xshipping bearer token",
-                t0,
-            )),
-        );
-    };
-
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(OutboundPushReply::err(
-                "before_rename",
-                true,
-                Some("env_concurrency_limited"),
-                "ENV_CONCURRENCY_LIMITED",
-                format!("{} outbound concurrency cap reached", runtime_env.as_str()),
-                t0,
-            )),
-        );
-    };
-
-    if body.len() > MAX_FRAMED_BODY_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(OutboundPushReply::err(
-                "before_rename",
-                false,
-                None,
-                "PAYLOAD_TOO_LARGE",
-                "request frame exceeds maximum allowed size",
-                t0,
-            )),
-        );
-    }
+    body: Body,
+) -> Response {
+    let runtime_env = ctx.runtime_env;
+    let t0 = ctx.t0;
 
     let is_framed = headers
         .get("x-sg-delivery-format")
@@ -1076,7 +1418,69 @@ async fn handle_outbound_push(
                 "X-SG-Delivery-Format: framed-v1 is required",
                 t0,
             )),
-        );
+        )
+            .into_response();
+    }
+
+    let body = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_FRAMED_BODY_BYTES + 1024),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            if e.to_string().contains("length limit exceeded") {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(OutboundPushReply::err(
+                        "before_rename",
+                        false,
+                        None,
+                        "PAYLOAD_TOO_LARGE",
+                        "request frame exceeds maximum allowed size",
+                        t0,
+                    )),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    true,
+                    Some("body_read_error"),
+                    "BODY_READ_ERROR",
+                    "failed to read request body",
+                    t0,
+                )),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return build_retryable_handler_503(
+                true,
+                "BODY_READ_TIMEOUT",
+                "body_read_timeout",
+                "request body read exceeded 15s timeout; safe to retry",
+                t0,
+            );
+        }
+    };
+
+    if body.len() > MAX_FRAMED_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                false,
+                None,
+                "PAYLOAD_TOO_LARGE",
+                "request frame exceeds maximum allowed size",
+                t0,
+            )),
+        )
+            .into_response();
     }
     if body.len() < 4 {
         return (
@@ -1089,7 +1493,8 @@ async fn handle_outbound_push(
                 "framed-v1 body shorter than 4-byte length prefix",
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
     let meta_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
     if meta_len == 0 || meta_len > MAX_META_BYTES || 4 + meta_len > body.len() {
@@ -1103,7 +1508,8 @@ async fn handle_outbound_push(
                 "framed-v1 metadata length out of bounds",
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
     let mut meta_buf = body[4..4 + meta_len].to_vec();
     let parsed = serde_json::from_slice::<OutboundPushMeta>(&meta_buf);
@@ -1121,12 +1527,17 @@ async fn handle_outbound_push(
                     "failed to parse delivery metadata JSON",
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
     };
     let artifact = body.slice(4 + meta_len..);
     // Drop outer Bytes handle immediately; backing allocation is freed once artifact is consumed below.
     drop(body);
+
+    let hard_timeout =
+        Duration::from_millis(meta.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
+    let deadline = t0 + hard_timeout;
 
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &meta.host, meta.port) {
         return (
@@ -1139,7 +1550,8 @@ async fn handle_outbound_push(
                 msg,
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
 
     let proto = match state.check_outbound_protocol(&meta.protocol, &meta.host, meta.port) {
@@ -1155,7 +1567,8 @@ async fn handle_outbound_push(
                     msg,
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
     };
 
@@ -1170,7 +1583,8 @@ async fn handle_outbound_push(
                 msg,
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
 
     let filename = match validate_manifest_filename(&meta.filename) {
@@ -1186,7 +1600,8 @@ async fn handle_outbound_push(
                     msg,
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
     };
     let remote_dir = match validate_manifest_remote_dir(&meta.remote_dir) {
@@ -1202,31 +1617,127 @@ async fn handle_outbound_push(
                     msg,
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
     };
 
-    let plain_bytes = match meta.storage_codec.as_str() {
+    // Extra working-set reservation for gzip decompression buffer (stays alive until plain_bytes drops).
+    let mut _decompress_mem_guard: Option<MemoryBudgetGuard> = None;
+    let plain_bytes: Bytes = match meta.storage_codec.as_str() {
         "gzip" => {
-            let _cpu_permit = match state.cpu_sem.acquire().await {
-                Ok(p) => p,
+            if meta.raw_size_bytes > MAX_OUTBOUND_PLAINTEXT_BYTES {
+                return (
+                    StatusCode::OK,
+                    Json(OutboundPushReply::err(
+                        "before_rename",
+                        false,
+                        None,
+                        "ARTIFACT_TOO_LARGE",
+                        "declared raw_size_bytes exceeds 8 MiB cap",
+                        t0,
+                    )),
+                )
+                    .into_response();
+            }
+            let extra_reserve = meta
+                .raw_size_bytes
+                .max(artifact.len())
+                .min(MAX_OUTBOUND_PLAINTEXT_BYTES);
+            let Some(guard) = state.try_reserve_memory(extra_reserve) else {
+                return build_retryable_handler_503(
+                    true,
+                    "GATEWAY_OVERLOADED",
+                    "gateway_overloaded",
+                    "sftp-gateway memory budget exhausted during gzip decompress; safe to retry",
+                    t0,
+                );
+            };
+            _decompress_mem_guard = Some(guard);
+
+            let rem_cpu = remaining_budget(deadline);
+            if rem_cpu.is_zero() {
+                return (
+                    StatusCode::OK,
+                    Json(OutboundPushReply::err(
+                        "before_rename",
+                        true,
+                        Some("connect_or_upload_timeout"),
+                        "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                        format!(
+                            "outbound request exceeded {}ms total timeout before gzip decompress; safe to retry",
+                            hard_timeout.as_millis()
+                        ),
+                        t0,
+                    )),
+                )
+                    .into_response();
+            }
+            let cpu_wait = rem_cpu.min(state.cpu_sem_timeout);
+            let _cpu_permit = match tokio::time::timeout(cpu_wait, state.cpu_sem.acquire()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    return build_retryable_handler_503(
+                        true,
+                        "CPU_POOL_CLOSED",
+                        "cpu_pool_closed",
+                        "gateway shutting down",
+                        t0,
+                    );
+                }
                 Err(_) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(OutboundPushReply::err(
-                            "before_rename",
-                            true,
-                            None,
-                            "CPU_POOL_CLOSED",
-                            "gateway shutting down",
-                            t0,
-                        )),
+                    if remaining_budget(deadline).is_zero() {
+                        return (
+                            StatusCode::OK,
+                            Json(OutboundPushReply::err(
+                                "before_rename",
+                                true,
+                                Some("connect_or_upload_timeout"),
+                                "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                                format!(
+                                    "outbound request exceeded {}ms total timeout waiting for CPU pool; safe to retry",
+                                    hard_timeout.as_millis()
+                                ),
+                                t0,
+                            )),
+                        )
+                            .into_response();
+                    }
+                    return build_retryable_handler_503(
+                        true,
+                        "CPU_POOL_BUSY",
+                        "cpu_pool_busy",
+                        "gateway CPU pool busy; safe to retry",
+                        t0,
                     );
                 }
             };
-            match decompress_gzip_bounded_async(artifact, MAX_OUTBOUND_PLAINTEXT_BYTES).await {
-                Ok(out) => out,
-                Err(DecompressError::BombExceeded) => {
+            let rem_decomp = remaining_budget(deadline);
+            if rem_decomp.is_zero() {
+                return (
+                    StatusCode::OK,
+                    Json(OutboundPushReply::err(
+                        "before_rename",
+                        true,
+                        Some("connect_or_upload_timeout"),
+                        "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                        format!(
+                            "outbound request exceeded {}ms total timeout before gzip decompress; safe to retry",
+                            hard_timeout.as_millis()
+                        ),
+                        t0,
+                    )),
+                )
+                    .into_response();
+            }
+            match tokio::time::timeout(
+                rem_decomp,
+                decompress_gzip_bounded_async(artifact, MAX_OUTBOUND_PLAINTEXT_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(out)) => Bytes::from(out),
+                Ok(Err(DecompressError::BombExceeded)) => {
                     return (
                         StatusCode::OK,
                         Json(OutboundPushReply::err(
@@ -1237,9 +1748,10 @@ async fn handle_outbound_push(
                             "decompressed artifact exceeds 8 MiB cap",
                             t0,
                         )),
-                    );
+                    )
+                        .into_response();
                 }
-                Err(DecompressError::InvalidArchive(e)) => {
+                Ok(Err(DecompressError::InvalidArchive(e))) => {
                     return (
                         StatusCode::OK,
                         Json(OutboundPushReply::err(
@@ -1250,15 +1762,30 @@ async fn handle_outbound_push(
                             e,
                             t0,
                         )),
-                    );
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::OK,
+                        Json(OutboundPushReply::err(
+                            "before_rename",
+                            true,
+                            Some("connect_or_upload_timeout"),
+                            "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                            format!(
+                                "gzip decompression exceeded {}ms total request timeout; safe to retry",
+                                hard_timeout.as_millis()
+                            ),
+                            t0,
+                        )),
+                    )
+                        .into_response();
                 }
             }
         }
-        "raw" => {
-            let v = artifact.to_vec();
-            drop(artifact);
-            v
-        }
+        // Zero-copy raw artifact pass-through (avoids 8 MiB double allocation)
+        "raw" => artifact,
         other => {
             return (
                 StatusCode::OK,
@@ -1270,7 +1797,8 @@ async fn handle_outbound_push(
                     format!("unsupported storage_codec '{other}'"),
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
     };
 
@@ -1285,7 +1813,8 @@ async fn handle_outbound_push(
                 "plaintext upload exceeds 8 MiB cap",
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
     if plain_bytes.len() != meta.raw_size_bytes {
         return (
@@ -1302,7 +1831,8 @@ async fn handle_outbound_push(
                 ),
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
     let actual_sha = hex::encode(Sha256::digest(&plain_bytes));
     if actual_sha != meta.raw_sha256 {
@@ -1316,7 +1846,8 @@ async fn handle_outbound_push(
                 "raw SHA-256 verification failed before outbound connect",
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
 
     let Some(_account_permit) =
@@ -1332,7 +1863,8 @@ async fn handle_outbound_push(
                 "per-account concurrent outbound session cap reached; retry after backoff",
                 t0,
             )),
-        );
+        )
+            .into_response();
     };
 
     if proto != "sftp"
@@ -1351,7 +1883,8 @@ async fn handle_outbound_push(
                 "egress_proxy_url is not supported for FTPS/FTP (fail-closed; refusing silent direct bypass)",
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
     if proto == "sftp"
         && meta
@@ -1369,12 +1902,31 @@ async fn handle_outbound_push(
                 "host_key_sha256 is required for SFTP (zero TOFU)",
                 t0,
             )),
-        );
+        )
+            .into_response();
     }
 
-    // Resolve target DNS once (strict SSRF + post-DNS prod sandbox_hosts guard) and pin SocketAddrs
+    // Resolve target DNS once (strict SSRF + post-DNS prod sandbox_hosts guard) under global t0 deadline
+    let dns_wait = remaining_budget(deadline).min(XSHIPPING_CONNECT_STEP_TIMEOUT);
+    if dns_wait.is_zero() {
+        return (
+            StatusCode::OK,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                true,
+                Some("connect_or_upload_timeout"),
+                "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                format!(
+                    "outbound request exceeded {}ms total timeout before DNS resolve; safe to retry",
+                    hard_timeout.as_millis()
+                ),
+                t0,
+            )),
+        )
+            .into_response();
+    }
     let resolved_target_addrs = match tokio::time::timeout(
-        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        dns_wait,
         resolve_and_validate_strict_ssrf(&meta.host, meta.port, "target"),
     )
     .await
@@ -1391,7 +1943,8 @@ async fn handle_outbound_push(
                     e.message,
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
         Err(_) => {
             return (
@@ -1402,30 +1955,89 @@ async fn handle_outbound_push(
                     Some("connect_or_upload_timeout"),
                     "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
                     format!(
-                        "target DNS resolve exceeded {}s timeout before connect",
-                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                        "target DNS resolve exceeded {}ms timeout before connect",
+                        dns_wait.as_millis()
                     ),
                     t0,
                 )),
-            );
+            )
+                .into_response();
         }
     };
 
-    if let Err((code, msg)) = state
-        .check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs)
-        .await
-    {
+    let sb_wait = remaining_budget(deadline);
+    if sb_wait.is_zero() {
         return (
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
             Json(OutboundPushReply::err(
                 "before_rename",
-                false,
-                Some("sandbox_policy_rejected"),
-                code,
-                msg,
+                true,
+                Some("connect_or_upload_timeout"),
+                "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                format!(
+                    "outbound request exceeded {}ms total timeout before sandbox verification; safe to retry",
+                    hard_timeout.as_millis()
+                ),
                 t0,
             )),
-        );
+        )
+            .into_response();
+    }
+    match tokio::time::timeout(
+        sb_wait,
+        state.check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err((code, msg))) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    false,
+                    Some("sandbox_policy_rejected"),
+                    code,
+                    msg,
+                    t0,
+                )),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    true,
+                    Some("connect_or_upload_timeout"),
+                    "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                    "sandbox DNS policy verification exceeded remaining outbound timeout; safe to retry",
+                    t0,
+                )),
+            )
+                .into_response();
+        }
+    }
+
+    let transfer_budget = remaining_budget(deadline);
+    if transfer_budget < MIN_OUTBOUND_TRANSFER_BUDGET {
+        return (
+            StatusCode::OK,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                true,
+                Some("connect_or_upload_timeout"),
+                "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                format!(
+                    "remaining outbound budget ({}ms) below minimum {}ms before upstream connect; safe to retry",
+                    transfer_budget.as_millis(),
+                    MIN_OUTBOUND_TRANSFER_BUDGET.as_millis()
+                ),
+                t0,
+            )),
+        )
+            .into_response();
     }
 
     let creds = OutboundConnCreds {
@@ -1455,7 +2067,6 @@ async fn handle_outbound_push(
     let manifest_id_log = meta.manifest_id.clone();
     let host_log = meta.host.clone();
     let port_log = meta.port;
-    let hard_timeout = Duration::from_millis(meta.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
     // Zeroize & drop metadata copy (with plaintext password/key) before the up-to-35s network transfer.
     drop(meta);
 
@@ -1483,7 +2094,7 @@ async fn handle_outbound_push(
         }
     };
 
-    let reply = match tokio::time::timeout(hard_timeout, fut).await {
+    let reply = match tokio::time::timeout(transfer_budget, fut).await {
         Ok(res) => res,
         Err(_) => build_outbound_timeout_reply(&entered_uncertain_phase, hard_timeout, t0),
     };
@@ -1501,37 +2112,78 @@ async fn handle_outbound_push(
         "xshipping outbound push finished"
     );
 
-    (StatusCode::OK, Json(reply))
+    (StatusCode::OK, Json(reply)).into_response()
 }
 
 async fn handle_outbound_pull_ack(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
-    Json(req): Json<PullAckRequest>,
-) -> (StatusCode, Json<OutboundPullAckReply>) {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(OutboundPullAckReply::err(
-                "UNAUTHORIZED",
-                "invalid or missing xshipping bearer token",
-            )),
-        );
+    Extension(ctx): Extension<XshippingAdmissionContext>,
+    body: Body,
+) -> Response {
+    let runtime_env = ctx.runtime_env;
+    let t0 = ctx.t0;
+    let raw_body = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_JSON_BODY_BYTES + 1024),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            if e.to_string().contains("length limit exceeded") {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(OutboundPullAckReply::err(
+                        "PAYLOAD_TOO_LARGE",
+                        "pull-ack request body exceeds maximum allowed size",
+                    )),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OutboundPullAckReply::err(
+                    "BODY_READ_ERROR",
+                    "failed to read pull-ack request body",
+                )),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return build_retryable_handler_503(
+                false,
+                "BODY_READ_TIMEOUT",
+                "body_read_timeout",
+                "pull-ack request body read exceeded 15s timeout; safe to retry",
+                t0,
+            );
+        }
     };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(OutboundPullAckReply::err(
-                "ENV_CONCURRENCY_LIMITED",
-                format!("{} outbound concurrency cap reached", runtime_env.as_str()),
-            )),
-        );
+    let req: PullAckRequest = match serde_json::from_slice(&raw_body) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OutboundPullAckReply::err(
+                    "INVALID_REQUEST_JSON",
+                    "failed to parse pull-ack request JSON",
+                )),
+            )
+                .into_response();
+        }
     };
+    drop(raw_body);
+
+    let hard_timeout =
+        Duration::from_millis(req.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
+    let deadline = t0 + hard_timeout;
+
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &req.host, req.port) {
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPullAckReply::err(code, msg)),
-        );
+        )
+            .into_response();
     }
     let proto = match state.check_outbound_protocol(&req.protocol, &req.host, req.port) {
         Ok(p) => p,
@@ -1539,14 +2191,16 @@ async fn handle_outbound_pull_ack(
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundPullAckReply::err(code, msg)),
-            );
+            )
+                .into_response();
         }
     };
     if let Err((code, msg)) = state.check_egress_proxy_allowlist(req.egress_proxy_url.as_deref()) {
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPullAckReply::err(code, msg)),
-        );
+        )
+            .into_response();
     }
     let Some(_account_permit) =
         state.try_acquire_account_slot(runtime_env, &req.host, req.port, &req.username)
@@ -1557,7 +2211,8 @@ async fn handle_outbound_pull_ack(
                 "MANIFEST_ACCOUNT_BUSY",
                 "per-account concurrent outbound session cap reached",
             )),
-        );
+        )
+            .into_response();
     };
 
     if proto != "sftp"
@@ -1572,11 +2227,23 @@ async fn handle_outbound_pull_ack(
                 "PROXY_UNSUPPORTED_FOR_FTPS",
                 "egress_proxy_url is not supported for FTPS/FTP (fail-closed; refusing silent direct bypass)",
             )),
-        );
+        )
+            .into_response();
     }
 
+    let dns_wait = remaining_budget(deadline).min(XSHIPPING_CONNECT_STEP_TIMEOUT);
+    if dns_wait.is_zero() {
+        return (
+            StatusCode::OK,
+            Json(OutboundPullAckReply::err(
+                "OUTBOUND_SESSION_TIMEOUT",
+                format!("pull-ack exceeded {}ms timeout before DNS", hard_timeout.as_millis()),
+            )),
+        )
+            .into_response();
+    }
     let resolved_target_addrs = match tokio::time::timeout(
-        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        dns_wait,
         resolve_and_validate_strict_ssrf(&req.host, req.port, "target"),
     )
     .await
@@ -1586,7 +2253,8 @@ async fn handle_outbound_pull_ack(
             return (
                 StatusCode::OK,
                 Json(OutboundPullAckReply::err(e.code, e.message)),
-            );
+            )
+                .into_response();
         }
         Err(_) => {
             return (
@@ -1594,21 +2262,64 @@ async fn handle_outbound_pull_ack(
                 Json(OutboundPullAckReply::err(
                     "DNS_RESOLVE_TIMEOUT",
                     format!(
-                        "target DNS resolve exceeded {}s timeout",
-                        XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                        "target DNS resolve exceeded {}ms timeout",
+                        dns_wait.as_millis()
                     ),
                 )),
-            );
+            )
+                .into_response();
         }
     };
-    if let Err((code, msg)) = state
-        .check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs)
-        .await
-    {
+    let sb_wait = remaining_budget(deadline);
+    if sb_wait.is_zero() {
         return (
-            StatusCode::FORBIDDEN,
-            Json(OutboundPullAckReply::err(code, msg)),
-        );
+            StatusCode::OK,
+            Json(OutboundPullAckReply::err(
+                "OUTBOUND_SESSION_TIMEOUT",
+                format!("pull-ack exceeded {}ms timeout before sandbox check", hard_timeout.as_millis()),
+            )),
+        )
+            .into_response();
+    }
+    match tokio::time::timeout(
+        sb_wait,
+        state.check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err((code, msg))) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(OutboundPullAckReply::err(code, msg)),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(OutboundPullAckReply::err(
+                    "OUTBOUND_SESSION_TIMEOUT",
+                    "sandbox DNS policy verification exceeded remaining pull-ack timeout",
+                )),
+            )
+                .into_response();
+        }
+    }
+
+    let transfer_budget = remaining_budget(deadline);
+    if transfer_budget < Duration::from_secs(2) {
+        return (
+            StatusCode::OK,
+            Json(OutboundPullAckReply::err(
+                "OUTBOUND_SESSION_TIMEOUT",
+                format!(
+                    "remaining pull-ack budget ({}ms) insufficient before upstream connect",
+                    transfer_budget.as_millis()
+                ),
+            )),
+        )
+            .into_response();
     }
 
     let creds = OutboundConnCreds {
@@ -1635,7 +2346,6 @@ async fn handle_outbound_pull_ack(
         .max_file_bytes
         .unwrap_or(MAX_ACK_PLAINTEXT_BYTES)
         .clamp(1, MAX_ACK_PLAINTEXT_BYTES);
-    let hard_timeout = Duration::from_millis(req.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
 
     let fut = async {
         match proto {
@@ -1648,6 +2358,7 @@ async fn handle_outbound_pull_ack(
                     max_age_secs,
                     max_files,
                     max_file_bytes,
+                    &state.cpu_sem,
                 )
                 .await
             }
@@ -1661,6 +2372,7 @@ async fn handle_outbound_pull_ack(
                     max_age_secs,
                     max_files,
                     max_file_bytes,
+                    &state.cpu_sem,
                 )
                 .await
             }
@@ -1674,6 +2386,7 @@ async fn handle_outbound_pull_ack(
                     max_age_secs,
                     max_files,
                     max_file_bytes,
+                    &state.cpu_sem,
                 )
                 .await
             }
@@ -1681,39 +2394,27 @@ async fn handle_outbound_pull_ack(
         }
     };
 
-    let reply = match tokio::time::timeout(hard_timeout, fut).await {
+    let reply = match tokio::time::timeout(transfer_budget, fut).await {
         Ok(r) => r,
         Err(_) => OutboundPullAckReply::err(
             "OUTBOUND_SESSION_TIMEOUT",
             format!("pull-ack exceeded {}ms timeout", hard_timeout.as_millis()),
         ),
     };
-    (StatusCode::OK, Json(reply))
+    (StatusCode::OK, Json(reply)).into_response()
 }
 
 async fn handle_outbound_ack_remote(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     Json(req): Json<AckRemoteRequest>,
 ) -> (StatusCode, Json<OutboundAckRemoteReply>) {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(OutboundAckRemoteReply::err(
-                "UNAUTHORIZED",
-                "invalid or missing xshipping bearer token",
-            )),
-        );
-    };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(OutboundAckRemoteReply::err(
-                "ENV_CONCURRENCY_LIMITED",
-                format!("{} outbound concurrency cap reached", runtime_env.as_str()),
-            )),
-        );
-    };
+    let runtime_env = ctx.runtime_env;
+    let t0 = ctx.t0;
+    let hard_timeout =
+        Duration::from_millis(req.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
+    let deadline = t0 + hard_timeout;
+
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &req.host, req.port) {
         return (
             StatusCode::FORBIDDEN,
@@ -1765,8 +2466,21 @@ async fn handle_outbound_ack_remote(
                 )),
             );
         }
+        let dns_wait = remaining_budget(deadline).min(XSHIPPING_CONNECT_STEP_TIMEOUT);
+        if dns_wait.is_zero() {
+            return (
+                StatusCode::OK,
+                Json(OutboundAckRemoteReply::err(
+                    "OUTBOUND_SESSION_TIMEOUT",
+                    format!(
+                        "ack-remote exceeded {}ms timeout before DNS",
+                        hard_timeout.as_millis()
+                    ),
+                )),
+            );
+        }
         let addrs = match tokio::time::timeout(
-            XSHIPPING_CONNECT_STEP_TIMEOUT,
+            dns_wait,
             resolve_and_validate_strict_ssrf(&req.host, req.port, "target"),
         )
         .await
@@ -1784,24 +2498,65 @@ async fn handle_outbound_ack_remote(
                     Json(OutboundAckRemoteReply::err(
                         "DNS_RESOLVE_TIMEOUT",
                         format!(
-                            "target DNS resolve exceeded {}s timeout",
-                            XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+                            "target DNS resolve exceeded {}ms timeout",
+                            dns_wait.as_millis()
                         ),
                     )),
                 );
             }
         };
-        if let Err((code, msg)) = state
-            .check_resolved_sandbox_policy(runtime_env, &addrs)
-            .await
-        {
+        let sb_wait = remaining_budget(deadline);
+        if sb_wait.is_zero() {
             return (
-                StatusCode::FORBIDDEN,
-                Json(OutboundAckRemoteReply::err(code, msg)),
+                StatusCode::OK,
+                Json(OutboundAckRemoteReply::err(
+                    "OUTBOUND_SESSION_TIMEOUT",
+                    format!(
+                        "ack-remote exceeded {}ms timeout before sandbox check",
+                        hard_timeout.as_millis()
+                    ),
+                )),
             );
+        }
+        match tokio::time::timeout(
+            sb_wait,
+            state.check_resolved_sandbox_policy(runtime_env, &addrs),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err((code, msg))) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(OutboundAckRemoteReply::err(code, msg)),
+                );
+            }
+            Err(_) => {
+                return (
+                    StatusCode::OK,
+                    Json(OutboundAckRemoteReply::err(
+                        "OUTBOUND_SESSION_TIMEOUT",
+                        "sandbox DNS policy verification exceeded remaining ack-remote timeout",
+                    )),
+                );
+            }
         }
         Some(addrs)
     };
+
+    let transfer_budget = remaining_budget(deadline);
+    if policy_str != "none" && transfer_budget < Duration::from_secs(2) {
+        return (
+            StatusCode::OK,
+            Json(OutboundAckRemoteReply::err(
+                "OUTBOUND_SESSION_TIMEOUT",
+                format!(
+                    "remaining ack-remote budget ({}ms) insufficient before upstream connect",
+                    transfer_budget.as_millis()
+                ),
+            )),
+        );
+    }
 
     let creds = OutboundConnCreds {
         host: req.host.clone(),
@@ -1817,7 +2572,6 @@ async fn handle_outbound_ack_remote(
         egress_proxy_username: req.egress_proxy_username.clone(),
         egress_proxy_password: req.egress_proxy_password.clone(),
     };
-    let hard_timeout = Duration::from_millis(req.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
 
     let fut = async {
         match proto {
@@ -1854,7 +2608,7 @@ async fn handle_outbound_ack_remote(
         }
     };
 
-    let reply = match tokio::time::timeout(hard_timeout, fut).await {
+    let reply = match tokio::time::timeout(transfer_budget, fut).await {
         Ok(r) => r,
         Err(_) => OutboundAckRemoteReply::err(
             "OUTBOUND_SESSION_TIMEOUT",
@@ -1866,24 +2620,11 @@ async fn handle_outbound_ack_remote(
 
 async fn handle_upsert_inbound_account(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     Path(binding_id): Path<String>,
     Json(req): Json<UpsertInboundAccountRequest>,
 ) -> Response {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "invalid or missing xshipping bearer token",
-        );
-    };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "ENV_CONCURRENCY_LIMITED",
-            "concurrency cap reached",
-        );
-    };
+    let runtime_env = ctx.runtime_env;
 
     let binding_id = match validate_binding_id(&binding_id) {
         Ok(b) => b.to_string(),
@@ -1919,6 +2660,17 @@ async fn handle_upsert_inbound_account(
         );
     }
 
+    // Validate OpenSSH public keys upfront (S-1 hygiene: rejects malformed keys with 400 while allowing comments/commas)
+    for (idx, raw_key) in req.ssh_public_keys.iter().enumerate() {
+        if PublicKey::from_openssh(raw_key.trim()).is_err() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_SSH_PUBLIC_KEY",
+                format!("ssh_public_keys[{idx}] is not a valid OpenSSH public key"),
+            );
+        }
+    }
+
     let password_hash = if req.clear_password {
         None
     } else if let Some(raw_pw) = req
@@ -1928,17 +2680,30 @@ async fn handle_upsert_inbound_account(
         .filter(|s| !s.is_empty())
     {
         let mut pw_owned = raw_pw.to_string();
-        let _cpu_permit = match state.cpu_sem.acquire().await {
-            Ok(p) => p,
-            Err(_) => {
-                pw_owned.zeroize();
-                return json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "CPU_POOL_CLOSED",
-                    "gateway shutting down",
-                );
-            }
-        };
+        let _cpu_permit =
+            match tokio::time::timeout(state.cpu_sem_timeout, state.cpu_sem.acquire()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    pw_owned.zeroize();
+                    return build_retryable_handler_503(
+                        false,
+                        "CPU_POOL_CLOSED",
+                        "cpu_pool_closed",
+                        "gateway shutting down",
+                        ctx.t0,
+                    );
+                }
+                Err(_) => {
+                    pw_owned.zeroize();
+                    return build_retryable_handler_503(
+                        false,
+                        "CPU_POOL_BUSY",
+                        "cpu_pool_busy",
+                        "gateway CPU pool busy; safe to retry",
+                        ctx.t0,
+                    );
+                }
+            };
         let hashed = match tokio::task::spawn_blocking(move || {
             let h = hash_password_pbkdf2(&pw_owned);
             pw_owned.zeroize();
@@ -2042,24 +2807,11 @@ async fn handle_upsert_inbound_account(
 
 async fn handle_inbound_get_file(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     Path((binding_id, raw_key)): Path<(String, String)>,
     Query(query): Query<InboundGetQuery>,
 ) -> Response {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "invalid or missing xshipping bearer token",
-        );
-    };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "ENV_CONCURRENCY_LIMITED",
-            "concurrency cap reached",
-        );
-    };
+    let runtime_env = ctx.runtime_env;
 
     let binding_id = match validate_binding_id(&binding_id) {
         Ok(b) => b,
@@ -2073,6 +2825,15 @@ async fn handle_inbound_get_file(
         Ok(k) => k,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "INVALID_KEY", msg),
     };
+
+    let max_plain_bytes = query
+        .max_bytes
+        .map(|n| n.clamp(1, MAX_ACK_PLAINTEXT_BYTES))
+        .unwrap_or(MAX_ACK_PLAINTEXT_BYTES);
+    let base_filename = key.rsplit('/').next().unwrap_or(&key);
+    let lower_name = base_filename.to_ascii_lowercase();
+    let needs_cpu_decompress =
+        query.decompress && (lower_name.ends_with(".gz") || lower_name.ends_with(".zip"));
 
     let s3_key = inbox_s3_key(runtime_env, api_env, binding_id, &key);
     let meta = match state.op.stat(&s3_key).await {
@@ -2090,21 +2851,30 @@ async fn handle_inbound_get_file(
     };
 
     let meta_etag = meta.etag().map(normalize_etag).filter(|s| !s.is_empty());
+    let raw_len = meta.content_length() as usize;
 
-    // Check 16 MiB cap BEFORE buffering object into RAM (M1)
-    if meta.content_length() as usize > MAX_INBOUND_RAW_READ_BYTES {
-        let etag_hdr = match meta_etag {
-            Some(et) => et,
+    // Early stat-based size rejection BEFORE buffering object into RAM:
+    // 1) Raw object exceeds 16 MiB cap; OR
+    // 2) No decompression will occur (plain file or `decompress=false`) and raw object exceeds `max_bytes`.
+    let oversized_raw = raw_len > MAX_INBOUND_RAW_READ_BYTES;
+    let oversized_plain_pre_read = !needs_cpu_decompress && raw_len > max_plain_bytes;
+    if oversized_raw || oversized_plain_pre_read {
+        let etag_opt = match meta_etag {
+            Some(et) => Some(et),
             None => match compute_streaming_sha256_etag(&state.op, &s3_key, meta.content_length())
                 .await
             {
-                Ok(et) => et,
+                Ok(et) => Some(et),
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
                     return json_error(
                         StatusCode::NOT_FOUND,
                         "FILE_NOT_FOUND",
                         "inbound file not found",
                     );
+                }
+                Err(e) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                    // Object > 64 MiB and storage returned no ETag: still fail fast with 413 instead of hanging.
+                    None
                 }
                 Err(e) => {
                     return json_error(
@@ -2115,16 +2885,42 @@ async fn handle_inbound_get_file(
                 }
             },
         };
-        let mut resp = json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "ACK_FILE_TOO_LARGE",
-            "inbound file exceeds maximum readable size",
-        );
-        if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
-            resp.headers_mut().insert(ETAG, v);
+        let mut resp = if oversized_raw {
+            json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "ACK_FILE_TOO_LARGE",
+                "inbound file exceeds maximum readable size",
+            )
+        } else {
+            json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "ACK_PLAINTEXT_TOO_LARGE",
+                format!(
+                    "inbound file exceeds requested {} byte limit (got {} bytes)",
+                    max_plain_bytes, raw_len
+                ),
+            )
+        };
+        if let Some(etag_hdr) = etag_opt {
+            if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
+                resp.headers_mut().insert(ETAG, v);
+            }
         }
         return resp;
     }
+
+    // Reserve working-set RAM (raw object + bounded decompression output if applicable) BEFORE `op.read()`
+    let working_set_bytes =
+        raw_len.saturating_add(if needs_cpu_decompress { max_plain_bytes } else { 0 });
+    let Some(_mem_guard) = state.try_reserve_memory(working_set_bytes) else {
+        return build_retryable_handler_503(
+            false,
+            "GATEWAY_OVERLOADED",
+            "gateway_overloaded",
+            "sftp-gateway memory budget exhausted; safe to retry",
+            ctx.t0,
+        );
+    };
 
     // Single S3 read for <= 16 MiB objects; reuse read bytes if meta.etag() is absent (zero double read!)
     let raw_bytes = match state.op.read(&s3_key).await {
@@ -2155,19 +2951,41 @@ async fn handle_inbound_get_file(
         }
         return resp;
     }
+    if !needs_cpu_decompress && raw_bytes.len() > max_plain_bytes {
+        let mut resp = json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ACK_PLAINTEXT_TOO_LARGE",
+            format!(
+                "inbound file exceeds requested {} byte limit (got {} bytes)",
+                max_plain_bytes,
+                raw_bytes.len()
+            ),
+        );
+        if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
+            resp.headers_mut().insert(ETAG, v);
+        }
+        return resp;
+    }
 
-    let base_filename = key.rsplit('/').next().unwrap_or(&key);
-    let lower_name = base_filename.to_ascii_lowercase();
-    let needs_cpu_decompress =
-        query.decompress && (lower_name.ends_with(".gz") || lower_name.ends_with(".zip"));
     let _cpu_permit = if needs_cpu_decompress {
-        match state.cpu_sem.acquire().await {
-            Ok(p) => Some(p),
-            Err(_) => {
-                return json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
+        match tokio::time::timeout(state.cpu_sem_timeout, state.cpu_sem.acquire()).await {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(_)) => {
+                return build_retryable_handler_503(
+                    false,
                     "CPU_POOL_CLOSED",
+                    "cpu_pool_closed",
                     "gateway shutting down",
+                    ctx.t0,
+                );
+            }
+            Err(_) => {
+                return build_retryable_handler_503(
+                    false,
+                    "CPU_POOL_BUSY",
+                    "cpu_pool_busy",
+                    "gateway CPU pool busy; safe to retry",
+                    ctx.t0,
                 );
             }
         }
@@ -2178,6 +2996,7 @@ async fn handle_inbound_get_file(
         base_filename.to_string(),
         raw_bytes,
         query.decompress,
+        max_plain_bytes,
     )
     .await
     {
@@ -2185,8 +3004,11 @@ async fn handle_inbound_get_file(
         Err(DecompressError::BombExceeded) => {
             let mut resp = json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "ACK_DECOMPRESS_BOMB_EXCEEDED",
-                "decompressed ACK exceeds 16 MiB cap",
+                "ACK_PLAINTEXT_TOO_LARGE",
+                format!(
+                    "decompressed ACK exceeds {} byte limit",
+                    max_plain_bytes
+                ),
             );
             if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
                 resp.headers_mut().insert(ETAG, v);
@@ -2207,13 +3029,13 @@ async fn handle_inbound_get_file(
     };
     drop(_cpu_permit);
 
-    if plain.len() > MAX_ACK_PLAINTEXT_BYTES {
+    if plain.len() > max_plain_bytes {
         let mut resp = json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "ACK_PLAINTEXT_TOO_LARGE",
             format!(
                 "plaintext ACK exceeds {} byte limit (got {} bytes)",
-                MAX_ACK_PLAINTEXT_BYTES,
+                max_plain_bytes,
                 plain.len()
             ),
         );
@@ -2412,24 +3234,11 @@ async fn move_inbound_with_etag_cas(
 
 async fn handle_inbound_ack(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     Path(binding_id): Path<String>,
     Json(req): Json<InboundAckRequest>,
 ) -> Response {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "invalid or missing xshipping bearer token",
-        );
-    };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "ENV_CONCURRENCY_LIMITED",
-            "concurrency cap reached",
-        );
-    };
+    let runtime_env = ctx.runtime_env;
     let binding_id = match validate_binding_id(&binding_id) {
         Ok(b) => b,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "INVALID_BINDING_ID", msg),
@@ -2468,24 +3277,11 @@ async fn handle_inbound_ack(
 
 async fn handle_inbound_quarantine(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     Path(binding_id): Path<String>,
     Json(req): Json<InboundQuarantineRequest>,
 ) -> Response {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "invalid or missing xshipping bearer token",
-        );
-    };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "ENV_CONCURRENCY_LIMITED",
-            "concurrency cap reached",
-        );
-    };
+    let runtime_env = ctx.runtime_env;
     let binding_id = match validate_binding_id(&binding_id) {
         Ok(b) => b,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "INVALID_BINDING_ID", msg),
@@ -2543,23 +3339,10 @@ async fn handle_inbound_quarantine(
 
 async fn handle_inbound_stale_files(
     State(state): State<Arc<XshippingApiState>>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<XshippingAdmissionContext>,
     Query(query): Query<StaleFilesQuery>,
 ) -> Response {
-    let Some(runtime_env) = state.authenticate_runtime_env(&headers) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "invalid or missing xshipping bearer token",
-        );
-    };
-    let Some(_env_permit) = state.try_acquire_env_slot(runtime_env) else {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "ENV_CONCURRENCY_LIMITED",
-            "concurrency cap reached",
-        );
-    };
+    let runtime_env = ctx.runtime_env;
 
     let limit = query.limit.clamp(1, 500);
     let min_age_secs = query.min_age_secs;
@@ -3613,5 +4396,451 @@ mod tests {
             .check_resolved_sandbox_policy(RuntimeEnv::Prod, &[unrelated_port_addr])
             .await
             .is_ok());
+    }
+
+    #[test]
+    fn test_hardened_xshipping_config_defaults() {
+        let cfg = XshippingConfig::default();
+        assert_eq!(cfg.prod_concurrency, 6);
+        assert_eq!(cfg.staging_concurrency, 2);
+        assert_eq!(cfg.memory_budget_mib, 96);
+        assert_eq!(cfg.graceful_shutdown_secs, 55);
+    }
+
+    #[tokio::test]
+    async fn test_s2_pre_body_draining_overload_zero_body_poll_and_http2_rfc9113() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let db = XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let state = Arc::new(
+            XshippingApiState::from_config(&base_cfg(), db, auth, op)
+                .unwrap()
+                .with_ready_flag(ready.clone()),
+        );
+        let app = build_xshipping_router(state);
+
+        let mk_unpolled = |uri: &str, auth_hdr: Option<&str>, ver: Version, cl: Option<&str>| {
+            let polled = Arc::new(AtomicBool::new(false));
+            let polled_c = polled.clone();
+            let stream = futures::stream::poll_fn(move |_cx| {
+                polled_c.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                    b"must-not-be-read",
+                ))))
+            });
+            let mut b = Request::builder().method("POST").uri(uri).version(ver);
+            if let Some(a) = auth_hdr {
+                b = b.header(AUTHORIZATION, a);
+            }
+            if let Some(c) = cl {
+                b = b.header(CONTENT_LENGTH, c);
+            }
+            (b.body(Body::from_stream(stream)).unwrap(), polled)
+        };
+
+        // 1. Draining (!ready) on HTTP/1.1 -> 503 GATEWAY_DRAINING + Retry-After: 5 + Connection: close, zero body poll
+        let (req1, p1) = mk_unpolled(
+            "/internal/v1/xshipping/outbound/push",
+            Some("Bearer stg_token_aaaaaaaaaaaaaaaa"),
+            Version::HTTP_11,
+            None,
+        );
+        let res1 = app.clone().oneshot(req1).await.unwrap();
+        assert_eq!(res1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res1.headers().get(RETRY_AFTER).unwrap(), "5");
+        assert_eq!(res1.headers().get(CONNECTION).unwrap(), "close");
+        assert!(!p1.load(Ordering::SeqCst));
+        let j1: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res1.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(j1["error_code"], "GATEWAY_DRAINING");
+        assert_eq!(j1["phase"], "before_rename");
+        assert_eq!(j1["retryable"], true);
+
+        // 2. Draining on HTTP/2 -> MUST NOT attach `Connection` header (RFC 9113 §8.2.2)
+        let (req2, p2) = mk_unpolled(
+            "/internal/v1/xshipping/outbound/push",
+            Some("Bearer stg_token_aaaaaaaaaaaaaaaa"),
+            Version::HTTP_2,
+            None,
+        );
+        let res2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res2.headers().get(RETRY_AFTER).unwrap(), "5");
+        assert!(res2.headers().get(CONNECTION).is_none());
+        assert!(!p2.load(Ordering::SeqCst));
+
+        // 3. Ready=true + ConnectionOverloaded(true): unauth STILL returns 401, authed returns 503 GATEWAY_DRAINING
+        ready.store(true, Ordering::Release);
+        let (mut req_ov_unauth, p3) = mk_unpolled(
+            "/internal/v1/xshipping/outbound/push",
+            None,
+            Version::HTTP_11,
+            None,
+        );
+        req_ov_unauth
+            .extensions_mut()
+            .insert(ConnectionOverloaded(true));
+        let res3 = app.clone().oneshot(req_ov_unauth).await.unwrap();
+        assert_eq!(res3.status(), StatusCode::UNAUTHORIZED);
+        assert!(!p3.load(Ordering::SeqCst));
+
+        let (mut req_ov_auth, p4) = mk_unpolled(
+            "/internal/v1/xshipping/outbound/push",
+            Some("Bearer stg_token_aaaaaaaaaaaaaaaa"),
+            Version::HTTP_11,
+            None,
+        );
+        req_ov_auth
+            .extensions_mut()
+            .insert(ConnectionOverloaded(true));
+        let res4 = app.clone().oneshot(req_ov_auth).await.unwrap();
+        assert_eq!(res4.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res4.headers().get(RETRY_AFTER).unwrap(), "5");
+        assert!(!p4.load(Ordering::SeqCst));
+
+        // 4. Pre-body Content-Length > MAX_FRAMED_BODY_BYTES returns 413 without polling body
+        let huge_cl = (MAX_FRAMED_BODY_BYTES + 4096).to_string();
+        let (req_cl, p5) = mk_unpolled(
+            "/internal/v1/xshipping/outbound/push",
+            Some("Bearer stg_token_aaaaaaaaaaaaaaaa"),
+            Version::HTTP_11,
+            Some(&huge_cl),
+        );
+        let res5 = app.oneshot(req_cl).await.unwrap();
+        assert_eq!(res5.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!p5.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_s4_dual_pool_isolation_memory_budget_and_inbound_max_bytes() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut cfg = base_cfg();
+        cfg.staging_concurrency = 1;
+        cfg.memory_budget_mib = 32;
+        let state = test_state_with_cfg(cfg).unwrap();
+        let app = build_xshipping_router(state.clone());
+
+        // 1. Saturate staging heavy pool: /outbound/push returns 503 GATEWAY_OVERLOADED,
+        //    while control-plane /inbound/stale-files STILL succeeds (200 OK)!
+        let _heavy_permit = state.staging_sem.clone().try_acquire_owned().unwrap();
+        let push_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/v1/xshipping/outbound/push")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(push_res.headers().get(RETRY_AFTER).unwrap(), "5");
+        let push_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(push_res.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(push_j["error_code"], "GATEWAY_OVERLOADED");
+        assert_eq!(push_j["phase"], "before_rename");
+        assert_eq!(push_j["retryable"], true);
+
+        let stale_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/stale-files?min_age_secs=0&limit=10")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_res.status(), StatusCode::OK);
+        drop(_heavy_permit);
+
+        // 2. Exhaust GlobalMemoryBudget (32 MiB) -> /outbound/push returns 503 GATEWAY_OVERLOADED
+        let mem_guard = state.try_reserve_memory(31 * 1024 * 1024).unwrap();
+        let mem_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/v1/xshipping/outbound/push")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .header(CONTENT_LENGTH, (2 * 1024 * 1024).to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mem_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mem_res.headers().get(RETRY_AFTER).unwrap(), "5");
+        drop(mem_guard);
+        assert_eq!(state.memory_budget.used_bytes(), 0);
+
+        // 3. GET /inbound/files?...&max_bytes=16 enforces bound for plain, gzip+decompress=true, and gzip+decompress=false
+        state
+            .op
+            .write(
+                "xshipping/staging/test/bind_yodel/inbox/plain.xml",
+                b"0123456789abcdef0123456789".to_vec(),
+            )
+            .await
+            .unwrap();
+        let r_plain = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/plain.xml?env=test&max_bytes=16")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_plain.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(r_plain.headers().get(ETAG).is_some());
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&vec![b'A'; 4096]).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+        state
+            .op
+            .write("xshipping/staging/test/bind_yodel/inbox/ack.xml.gz", gz_bytes)
+            .await
+            .unwrap();
+
+        let r_gz_decomp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/ack.xml.gz?env=test&decompress=true&max_bytes=1024")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gz_decomp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(r_gz_decomp.headers().get(ETAG).is_some());
+
+        // decompress=false with max_bytes smaller than raw gzip size -> early stat 413 + ETag
+        let r_gz_raw = app
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/ack.xml.gz?env=test&decompress=false&max_bytes=8")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gz_raw.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(r_gz_raw.headers().get(ETAG).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_s3_cpu_sem_timeout_and_s1_ssh_key_validation() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let db = XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let state = Arc::new(
+            XshippingApiState::from_config(&base_cfg(), db, auth, op)
+                .unwrap()
+                .with_cpu_sem_timeout(Duration::from_millis(50)),
+        );
+        let app = build_xshipping_router(state.clone());
+
+        // 1. S-1: newline-only SSH key parsing preserves comma in comment; invalid key returns 400
+        let parsed_keys: UpsertInboundAccountRequest = serde_json::from_value(serde_json::json!({
+            "env": "test",
+            "username": "xs_stg_yodel",
+            "fencing_revision": 1,
+            "ssh_public_keys": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock ops,carrier@prod\n"
+        }))
+        .unwrap();
+        assert_eq!(parsed_keys.ssh_public_keys.len(), 1);
+        assert!(parsed_keys.ssh_public_keys[0].contains("ops,carrier@prod"));
+
+        let bad_key_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/internal/v1/xshipping/inbound/accounts/bind_yodel")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "env": "test",
+                            "username": "xs_stg_yodel",
+                            "fencing_revision": 1,
+                            "ssh_public_keys": ["not-a-valid-openssh-key"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_key_res.status(), StatusCode::BAD_REQUEST);
+        let bad_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_key_res.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_j["error_code"], "INVALID_SSH_PUBLIC_KEY");
+
+        // 2. S-3: Exhaust cpu_sem -> gzip outbound/push, .gz inbound/files, and password upsert return 503 CPU_POOL_BUSY
+        let _c1 = state.cpu_sem.clone().acquire_owned().await.unwrap();
+        let _c2 = state.cpu_sem.clone().acquire_owned().await.unwrap();
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"hello").unwrap();
+        let gz = enc.finish().unwrap();
+        let meta = serde_json::json!({
+            "manifest_id": "m_cpu",
+            "attempt_token": "tok_cpu",
+            "attempt_no": 1,
+            "protocol": "sftp",
+            "host": "150.158.223.201",
+            "port": 50122,
+            "remote_dir": "/in",
+            "filename": "PAN.txt",
+            "host_key_sha256": "SHA256:test",
+            "username": "u",
+            "storage_codec": "gzip",
+            "raw_sha256": hex::encode(Sha256::digest(b"hello")),
+            "raw_size_bytes": 5,
+            "timeout_ms": 15000
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let mut frame = Vec::with_capacity(4 + meta_bytes.len() + gz.len());
+        frame.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&meta_bytes);
+        frame.extend_from_slice(&gz);
+
+        let push_cpu = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/v1/xshipping/outbound/push")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .header("x-sg-delivery-format", "framed-v1")
+                    .body(Body::from(frame))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_cpu.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(push_cpu.headers().get(RETRY_AFTER).unwrap(), "5");
+        let push_cpu_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(push_cpu.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(push_cpu_j["error_code"], "CPU_POOL_BUSY");
+        assert_eq!(push_cpu_j["phase"], "before_rename");
+        assert_eq!(push_cpu_j["retryable"], true);
+
+        state
+            .op
+            .write("xshipping/staging/test/bind_yodel/inbox/cpu.xml.gz", gz)
+            .await
+            .unwrap();
+        let get_cpu = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/v1/xshipping/inbound/files/bind_yodel/cpu.xml.gz?env=test&decompress=true")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_cpu.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(get_cpu.headers().get(RETRY_AFTER).unwrap(), "5");
+
+        let pw_cpu = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/internal/v1/xshipping/inbound/accounts/bind_yodel")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "env": "test",
+                            "username": "xs_stg_yodel",
+                            "fencing_revision": 1,
+                            "password": "secret-password-123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_cpu.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(pw_cpu.headers().get(RETRY_AFTER).unwrap(), "5");
+    }
+
+    #[tokio::test]
+    async fn test_s3_pre_expired_t0_budget_rejects_before_upstream_connect() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        let meta = serde_json::json!({
+            "manifest_id": "m_exp",
+            "attempt_token": "tok_exp",
+            "attempt_no": 1,
+            "protocol": "sftp",
+            "host": "150.158.223.201",
+            "port": 50122,
+            "remote_dir": "/in",
+            "filename": "PAN.txt",
+            "host_key_sha256": "SHA256:test",
+            "username": "u",
+            "storage_codec": "raw",
+            "raw_sha256": hex::encode(Sha256::digest(b"abc")),
+            "raw_size_bytes": 3,
+            "timeout_ms": 5000
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let mut frame = Vec::with_capacity(4 + meta_bytes.len() + 3);
+        frame.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&meta_bytes);
+        frame.extend_from_slice(b"abc");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-sg-delivery-format", HeaderValue::from_static("framed-v1"));
+        // Simulate t0 aged 4 seconds into a 5s timeout -> remaining 1s < MIN_OUTBOUND_TRANSFER_BUDGET (3s)
+        let ctx = XshippingAdmissionContext {
+            runtime_env: RuntimeEnv::Staging,
+            t0: Instant::now() - Duration::from_secs(4),
+        };
+        let resp = handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["phase"], "before_rename");
+        assert_eq!(j["retryable"], true);
+        assert_eq!(j["error_code"], "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT");
     }
 }

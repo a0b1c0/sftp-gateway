@@ -855,6 +855,7 @@ pub async fn xshipping_pull_ack_ftp(
     max_age_secs: u64,
     max_files: usize,
     max_file_bytes: usize,
+    cpu_sem: &tokio::sync::Semaphore,
 ) -> OutboundPullAckReply {
     let dir = match validate_manifest_remote_dir(remote_dir) {
         Ok(d) => d,
@@ -952,7 +953,15 @@ pub async fn xshipping_pull_ack_ftp(
             mtime_ms,
         } = cand;
 
-        if size as usize > MAX_DECOMPRESSED_BYTES {
+        let lower_name = name.to_ascii_lowercase();
+        let is_archive = lower_name.ends_with(".gz") || lower_name.ends_with(".zip");
+        let download_cap = if is_archive {
+            MAX_DECOMPRESSED_BYTES
+        } else {
+            max_file_bytes.min(MAX_DECOMPRESSED_BYTES)
+        };
+
+        if size as usize > download_cap {
             let item = PulledAckFile {
                 remote_path,
                 filename: name,
@@ -987,7 +996,7 @@ pub async fn xshipping_pull_ack_ftp(
             match stream.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    if raw_bytes.len().saturating_add(n) > MAX_DECOMPRESSED_BYTES {
+                    if raw_bytes.len().saturating_add(n) > download_cap {
                         exceeded_download_cap = true;
                         break;
                     }
@@ -1025,7 +1034,23 @@ pub async fn xshipping_pull_ack_ftp(
                 too_large: true,
             }
         } else {
-            match maybe_decompress_by_filename_async(name.clone(), raw_bytes, true).await {
+            let _cpu_permit = if is_archive {
+                match tokio::time::timeout(Duration::from_secs(5), cpu_sem.acquire()).await {
+                    Ok(Ok(p)) => Some(p),
+                    _ => {
+                        tracing::warn!(
+                            remote_path = %remote_path,
+                            "cpu_sem busy/closed during FTP pull-ack decompress; skipping file for next poll"
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            match maybe_decompress_by_filename_async(name.clone(), raw_bytes, true, max_file_bytes)
+                .await
+            {
                 Ok((effective_name, plain)) => {
                     let raw_size_bytes = plain.len() as u64;
                     let raw_sha256 = hex::encode(Sha256::digest(&plain));

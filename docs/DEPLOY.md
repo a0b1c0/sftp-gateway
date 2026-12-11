@@ -60,15 +60,16 @@ chmod 600 env/deploy.env env/secrets.env
 ## 四、小内存主机推荐宿主机配置（已落地基线，核实于 2026-12-11）
 
 - **systemd 内存与优雅退出护栏**（[gateway/deploy/sftp-gateway.service](../gateway/deploy/sftp-gateway.service)）：
-  - `RestartSec=1`、`TimeoutStopSec=45s`（略大于网关 40 秒优雅排空窗口，避免被 systemd 提前 `SIGKILL`）
+  - `RestartSec=1`、`TimeoutStopSec=65s`（略大于网关 55 秒优雅排空窗口，避免被 systemd 提前 `SIGKILL`）
   - `MemoryHigh=300M`、`MemoryMax=384M`、`MemorySwapMax=256M`（防止单进程突发峰值拖垮同机 Valkey 哨兵或 Cloudflare Tunnel）
-- **宿主机 `/opt/sftp-gateway/.env` 推荐低内存并发限额**：
+- **宿主机 `/opt/sftp-gateway/.env` 推荐低内存并发限额**（现已直接成为代码内置默认值）：
   ```ini
   FTP_MAX_CONNECTIONS=32
   XSHIPPING_PROD_CONCURRENCY=6
   XSHIPPING_STAGING_CONCURRENCY=2
   XSHIPPING_PER_ACCOUNT_CONCURRENCY=2
-  XSHIPPING_GRACEFUL_SHUTDOWN_SECS=40
+  XSHIPPING_MEMORY_BUDGET_MIB=96
+  XSHIPPING_GRACEFUL_SHUTDOWN_SECS=55
   ```
 - **停用空转 Docker/containerd**：在二次确认 `docker ps -aq` 与 `docker images -q` 均为 0 后停用，实测立省 ~75 MiB 常驻内存、Swap 减半。
 - **TLS 证书自动续签同步**：当 `config.toml` 直接指向 `/etc/letsencrypt/live/<domain>/fullchain.pem` 与 `privkey.pem` 时，在 `/etc/letsencrypt/renewal-hooks/deploy/sftp-gateway.sh` 仅写 `systemctl restart sftp-gateway`（`chmod 0755`），避免 90 天证书续签后 FTPS / `:8443` 仍持旧证书。

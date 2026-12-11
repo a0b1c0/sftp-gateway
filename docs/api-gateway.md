@@ -7,14 +7,17 @@
 
 ## 一、公共连接与安全契约
 
-1. **前置鉴权零读体**：所有 `/internal/*` 与 `/internal/v1/xshipping/*` 路由均挂有前置鉴权中间件，在解析任何请求体之前校验 `Authorization: Bearer <token>`；未通过立即拒绝，**不缓冲 1 字节 Body**，杜绝未认证大包打爆内存。
+1. **前置准入与零读体拦截**：所有 `/internal/*` 与 `/internal/v1/xshipping/*` 路由均挂有前置准入中间件，在读取请求体任何字节之前按顺序校验：
+   1. `Authorization: Bearer <token>`（未通过立即返回 `404`/`401`，**不缓冲 1 字节 Body**）；
+   2. 排空或连接满载门禁（返回可安全重试的 `503 GATEWAY_DRAINING` + `Retry-After: 5` + `{"ok":false,"phase":"before_rename","retryable":true}`）；
+   3. `Content-Length` 超限拦截（`413 PAYLOAD_TOO_LARGE`）；
+   4. 双池环境并发信号量与全局工作集内存预算（满载返回 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`）。
 2. **绝不污染 `ip_bans`**：`:8443` 接口鉴权失败**绝不写入** SFTP/FTP 共享的 `ip_bans` 表，避免配置错误误封管理后台 Worker 或 Xshipping 出口 IP。
-3. **连接与超时保护**：
-   - 全局并发连接上限：`128`（超限直接拒绝新连接）
-   - TLS 握手超时：`10s`
-   - HTTP/1 请求头读取超时：`10s`
-   - HTTP/2 保活：`20s` 探测间隔 / `10s` 超时
-   - 优雅停机排空窗口：默认 `40s`（环境变量 `XSHIPPING_GRACEFUL_SHUTDOWN_SECS` 可调，范围 `5–40s`）
+3. **连接、软排水与超时保护**：
+   - 全局并发连接上限：`128` 主槽位 + `32` 鉴权前置过载快返槽位（超主上限时仍保留完整鉴权，未认证返 `404`/`401`，管理接口 `/internal/reload`、`/internal/restart` 正常放行，已认证 Xshipping 请求返回可重试 `503 GATEWAY_DRAINING` 后关闭连接）
+   - TLS 握手超时：`10s`；HTTP/1 请求头读取超时：`10s`；HTTP/2 保活：`20s` 探测 / `10s` 超时
+   - 优雅停机排空窗口：默认 `55s`（`XSHIPPING_GRACEFUL_SHUTDOWN_SECS` 可调，范围 `5–60s`，对应 systemd `TimeoutStopSec=65s`）；其中前 `3s` 为软排水窗口（从总排空窗口内切出，已认证 Xshipping 新请求返回 `503 GATEWAY_DRAINING`，HTTP/1.1 附带 `Connection: close`，HTTP/2 严格遵循 RFC 9113 不发 `Connection` 头而由 `GOAWAY` 优雅收口）
+   - 外发全链路 `t0` 总超时：从收到请求即计时，覆盖 Body 读取（`15s` 独立超时）、`cpu_sem` 等待（`5s` 超时返 `503 CPU_POOL_BUSY`）、gzip 解压、DNS 解析、沙盒校验与远端传输；建连前若剩余预算 `< 3s` 直接以 `before_rename` + `retryable: true` 快速失败
 4. **双环境 KeyRing 硬隔离（Xshipping API）**：
    - 网关启动时硬断言 `StagingKeyRing ∩ ProdKeyRing == ∅`（若重叠则拒绝启动 Fail-Closed）。
    - `runtime_env`（`staging` / `prod`）**完全由命中的 Bearer Token 推导**，严禁信任请求头或 Body 中的任何环境声明。
@@ -24,10 +27,12 @@
    - **严格 SSRF 封锁**：出站 DNS 解析后拒绝回环、私网 RFC1918、CGNAT、链路本地/云元数据、保留地址及非标准数字 IP 写法，且把已验证的 `SocketAddr` 固定（pin）用于建连，防 DNS Rebinding。
    - **加密协议守卫**：仅允许 `sftp` / `ftps`；明文 `ftp` 默认拒绝（`403 PLAINTEXT_FTP_FORBIDDEN`），除非命中服务端 `XSHIPPING_PLAINTEXT_FTP_ALLOWLIST`。SFTP 强制要求 `host_key_sha256`（零 TOFU）。
    - **出站代理白名单（Fail-Closed）**：默认 `XSHIPPING_EGRESS_PROXY_ALLOWLIST` 为空，拒绝一切 `egress_proxy_url`（`403 EGRESS_PROXY_FORBIDDEN`）；且 FTPS/FTP 禁止使用代理（`PROXY_UNSUPPORTED_FOR_FTPS`）；SOCKS5h 仅发 IP 字面量（`ATYP=0x01/0x04`）。
-6. **并发限流池**：
-   - 环境并发池：`XSHIPPING_PROD_CONCURRENCY`（默认 `64`，小内存建议 `6`）、`XSHIPPING_STAGING_CONCURRENCY`（默认 `16`，小内存建议 `2`），满载返回 `429 ENV_CONCURRENCY_LIMITED`。
-   - 单账号并发池：`XSHIPPING_PER_ACCOUNT_CONCURRENCY`（默认 `2`，按 `runtime_env + host + port + username` 隔离），满载返回 `429 MANIFEST_ACCOUNT_BUSY`。
-   - CPU 密集任务池：`gzip`/`zip` 解压与 `PBKDF2` 哈希共用 `spawn_blocking` + 并发上限 `2`。
+6. **双并发限流池与工作集内存预算**：
+   - **重数据面并发池**（`outbound/push`、`outbound/pull-ack`、`GET inbound/files`）：`XSHIPPING_PROD_CONCURRENCY`（默认 `6`）、`XSHIPPING_STAGING_CONCURRENCY`（默认 `2`），满载在前置层即返 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`。
+   - **轻控制面独立并发池**（`PUT inbound/accounts`、`ack`、`quarantine`、`stale-files`、`ack-remote`）：固定 Prod `16` / Staging `8`，与 35s 慢外发隔离，永不饿死管理与确认请求。
+   - **全局工作集内存预算**：`XSHIPPING_MEMORY_BUDGET_MIB`（默认 `96 MiB`，范围 `32–512 MiB`），覆盖入参缓冲、gzip 解压工作集、`pull-ack` 与 `GET inbound/files` 解压缓冲区，无锁 RAII 自动归还，耗尽时返 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`。
+   - **单账号并发池**：`XSHIPPING_PER_ACCOUNT_CONCURRENCY`（默认 `2`，按 `runtime_env + host + port + username` 隔离），满载返回 `429 MANIFEST_ACCOUNT_BUSY`。
+   - **CPU 密集任务池**：`gzip`/`zip` 解压与 `PBKDF2` 哈希共用 `spawn_blocking` + 并发上限 `2`，排队超 `5s` 快速返回 `503 CPU_POOL_BUSY` + `Retry-After: 5`。
 
 ---
 
@@ -59,7 +64,9 @@
       }
     }
     ```
-  - `503 Service Unavailable`：`{"error":"service_not_ready"}`（启动未完成或正在优雅排空重启）
+  - `503 Service Unavailable`：
+    - `{"error":"service_not_ready"}`：新进程启动加载尚未完成；
+    - `{"error":"gateway_draining"}`：旧进程正在优雅排空退出（与新进程启动中明确区分，避免误抑制管理后台的异常回滚）。
   - `500 Internal Server Error`：`{"error":"reload_failed"}`（查询 XSQLD 失败）
 
 ```bash
@@ -72,7 +79,7 @@ curl -sS -X POST "https://<gateway-host>:8443/internal/reload" \
 
 - **Endpoint**：`POST /internal/restart`
 - **鉴权**：`Authorization: Bearer <reload_token>`（失败返回 `404`）
-- **行为**：立即将 `ready` 置 `false`（后续 `/internal/reload` 返 `503`），约 `50ms` 后关闭新连接监听并等待在途传输排空（最长 `drain_timeout_secs` 秒），随后退出进程由 `systemd` 自动拉起加载新端口。
+- **行为**：立即将 `draining` 置 `true`、`ready` 置 `false`（后续 `/internal/reload` 返 `503 gateway_draining`），约 `50ms` 后进入 `3s` 软排水窗口（从总排空超时内切出，Xshipping 新请求获可重试 `503 GATEWAY_DRAINING`），随后关闭监听并等待在途传输排空（总计最长 `drain_timeout_secs` 秒），最后退出进程由 `systemd` 自动拉起加载新端口。
 - **响应（`200 OK`）**：
   ```json
   {
@@ -80,7 +87,7 @@ curl -sS -X POST "https://<gateway-host>:8443/internal/reload" \
     "restarting": true,
     "draining": false,
     "active_conns": 1,
-    "drain_timeout_secs": 40
+    "drain_timeout_secs": 55
   }
   ```
   - `draining`：`active_conns > 1` 时为 `true`，供管理后台区分「正在排空活跃传输」与「启动失败」。
@@ -328,7 +335,7 @@ with urllib.request.urlopen(req, timeout=40) as resp:
 | `enabled` | boolean | 否 | `true` | 是否启用账号 |
 | `password` | string | 否 | `null` | 传入非空字符串时更新密码；不传或空字符串时保留原密码 |
 | `clear_password` | boolean | 否 | `false` | `true` 时清空密码（仅保留 SSH 公钥登录） |
-| `ssh_public_keys` | string[] \| string | 否 | `[]` | SSH 公钥列表（兼容数组或换行/逗号分隔字符串） |
+| `ssh_public_keys` | string[] \| string | 否 | `[]` | SSH 公钥列表（数组或按行分隔字符串，保留注释中逗号；每条严格经 OpenSSH 解析校验，非法返 `400 INVALID_SSH_PUBLIC_KEY`） |
 | `ip_whitelist` | string[] \| string | 否 | `[]` | 允许登录的 IP/CIDR 列表（兼容数组或换行/逗号分隔字符串） |
 
 #### 响应示例
@@ -370,10 +377,11 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
 
 ### 4.2 读取入站文件（含可选解压与权威 ETag）
 
-- **Endpoint**：`GET /internal/v1/xshipping/inbound/files/{binding_id}/{*key}?env=<test|live>&decompress=<true|false>`
+- **Endpoint**：`GET /internal/v1/xshipping/inbound/files/{binding_id}/{*key}?env=<test|live>&decompress=<true|false>&max_bytes=<usize>`
 - **Query 参数**：
   - `env`（必填）：`"test"` \| `"live"`
-  - `decompress`（可选，默认 `false`）：`true` 时对 `.gz` 与 `.zip`（提取首个常规文件）在阻塞线程池安全解压（防炸弹上限 16 MiB）
+  - `decompress`（可选，默认 `false`）：`true` 时对 `.gz` 与 `.zip`（提取首个常规文件）在阻塞线程池安全解压（受 `max_bytes` 实时早停保护，硬上限 `2 MiB` / 防炸弹上限 `16 MiB`）
+  - `max_bytes`（可选，默认 `2097152`，钳位 `1..=2097152`）：单文件明文字节上限；未压缩或 `decompress=false` 时在 `stat` 阶段即零缓冲返 `413` + `ETag`，压缩文件则在流式解压超限时立即早停返 `413` + `ETag`
 - **成功响应（`200 OK`）**：
   - Body：原始或解压后的文件二进制内容（明文上限 `2 MiB`）
   - 响应头：
@@ -507,6 +515,7 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
 
 | HTTP | `error_code` | 含义与处理建议 |
 | --- | --- | --- |
+| `400` | `INVALID_SSH_PUBLIC_KEY` / `INVALID_FRAME` / `INVALID_DELIVERY_META_JSON` | OpenSSH 公钥格式非法、帧头损坏或元数据 JSON 解析失败 |
 | `401` | `UNAUTHORIZED` | Bearer Token 缺失或未命中 Staging/Prod KeyRing（前置拦截，未读 Body） |
 | `403` | `SANDBOX_HOST_REQUIRED` | Staging Token 访问了不在 `sandbox_hosts` 中的目标 |
 | `403` | `SANDBOX_HOST_FORBIDDEN_IN_PROD` | Prod Token 访问了命中 `sandbox_hosts` 的域名或解析后 IP |
@@ -515,7 +524,8 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
 | `403` | `EGRESS_PROXY_FORBIDDEN` / `EGRESS_PROXY_INVALID` | `egress_proxy_url` 未命中 `egress_proxy_allowlist` 或格式非法 |
 | `404` | `FILE_NOT_FOUND` | 入站文件不存在（或已被其他并发消费者归档/隔离） |
 | `409` | `STALE_FENCING_REVISION` / `USERNAME_CONFLICT` / `ETAG_MISMATCH` | 版本号过期、用户名冲突，或入站文件已被新上传覆盖（响应含 `current_etag`） |
-| `413` | `PAYLOAD_TOO_LARGE` / `ACK_FILE_TOO_LARGE` / `ACK_DECOMPRESS_BOMB_EXCEEDED` / `ACK_PLAINTEXT_TOO_LARGE` | 请求帧超 8.06 MiB，或入站文件超 16 MiB / 解压炸弹 / 明文超 2 MiB（带 `ETag` 头供隔离） |
+| `413` | `PAYLOAD_TOO_LARGE` / `ACK_FILE_TOO_LARGE` / `ACK_DECOMPRESS_BOMB_EXCEEDED` / `ACK_PLAINTEXT_TOO_LARGE` | 请求帧超 8.06 MiB（前置 `Content-Length` 零读体拦截），或入站文件超 16 MiB / 解压炸弹 / 明文超 `max_bytes`（带 `ETag` 头供隔离） |
 | `422` | `DECOMPRESS_FAILED` | 入站 `.gz` / `.zip` 损坏或含非法穿越条目（带 `ETag` 头供隔离） |
-| `429` | `ENV_CONCURRENCY_LIMITED` / `MANIFEST_ACCOUNT_BUSY` | 环境总并发池或单账号并发上限已满，退避重试 |
+| `429` | `MANIFEST_ACCOUNT_BUSY` | 单账号并发上限已满，退避重试 |
+| `503` | `GATEWAY_DRAINING` / `GATEWAY_OVERLOADED` / `CPU_POOL_BUSY` / `BODY_READ_TIMEOUT` | 网关软排空/连接满载、并发池或工作集内存预算满载、CPU 解压/哈希池排队超 5s 或读体超 15s；均带 `Retry-After: 5` 与 `phase="before_rename", retryable=true`，可安全自动重试 |
 | `200` (`ok:false`) | `SSH_HOST_KEY_MISSING` / `PROXY_UNSUPPORTED_FOR_FTPS` / `SSRF_BLOCKED` / `ARTIFACT_SHA_MISMATCH` / `ARTIFACT_TOO_LARGE` / `OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT` / `OUTBOUND_SESSION_TIMEOUT` | 外发业务校验或传输失败，按响应内 `phase` 与 `retryable` 决定是否重试 |

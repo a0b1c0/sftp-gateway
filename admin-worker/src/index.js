@@ -1790,7 +1790,7 @@ export default {
         // 3. Trigger graceful gateway restart via old reload port
         let restarted = false;
         let restartDraining = false;
-        let drainTimeoutSecs = 40;
+        let drainTimeoutSecs = 55;
         try {
           const r = await callGatewayWebhook(env, oldPorts.reload_port, "/internal/restart");
           restarted = Boolean(r.ok && r.data?.restarting);
@@ -1816,6 +1816,8 @@ export default {
                 verified = true;
                 break;
               }
+              // Only treat NEW process startup (`service_not_ready`) as pending; ignore old-process
+              // soft-drain (`gateway_draining`) so a crashed new process still triggers DB rollback!
               if (r.status === 503 && r.data?.error === "service_not_ready") {
                 sawServiceNotReady = true;
               } else if (r.ok && r.data?.ports && !portsMatch(r.data.ports, nextPorts)) {
@@ -1827,7 +1829,7 @@ export default {
           }
         }
 
-        // 4b. If gateway accepted restart while actively draining in-flight connections (up to 40s),
+        // 4b. If gateway accepted restart while actively draining in-flight connections (up to 55s),
         // DO NOT roll back DB or prune newly added firewall rules — return 202 pending instead.
         if (restarted && !verified && (restartDraining || sawServiceNotReady) && !sawWrongPortsLive) {
           const pendingMsg = `网关正在优雅排空活跃连接后重启（最长 ${drainTimeoutSecs} 秒），新端口与防火墙规则已就绪，请稍后刷新页面核验`;

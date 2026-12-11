@@ -102,20 +102,21 @@ pub fn decompress_zip_first_file_bounded(
     ))
 }
 
-/// Optionally decompress `.gz` or `.zip` bytes based on filename extension.
-/// Returns `(effective_filename, plain_bytes)` with typed `DecompressError` so callers
-/// can distinguish 16 MiB bombs (`413`) from corrupt archives (`422`).
-pub fn maybe_decompress_by_filename(
+/// Optionally decompress `.gz` or `.zip` bytes based on filename extension with a caller-provided
+/// plaintext ceiling (clamped to `MAX_DECOMPRESSED_BYTES` = 16 MiB).
+pub fn maybe_decompress_by_filename_bounded(
     filename: &str,
     raw: &[u8],
     decompress: bool,
+    max_bytes: usize,
 ) -> std::result::Result<(String, Vec<u8>), DecompressError> {
     if !decompress {
         return Ok((filename.to_string(), raw.to_vec()));
     }
+    let cap = max_bytes.clamp(1, MAX_DECOMPRESSED_BYTES);
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".gz") {
-        let plain = decompress_gzip_bounded(raw, MAX_DECOMPRESSED_BYTES)?;
+        let plain = decompress_gzip_bounded(raw, cap)?;
         let inner_name = filename
             .get(..filename.len().saturating_sub(3))
             .filter(|s| !s.is_empty())
@@ -123,8 +124,7 @@ pub fn maybe_decompress_by_filename(
             .to_string();
         Ok((inner_name, plain))
     } else if lower.ends_with(".zip") {
-        let (inner_name, plain) =
-            decompress_zip_first_file_bounded(raw, MAX_DECOMPRESSED_BYTES)?;
+        let (inner_name, plain) = decompress_zip_first_file_bounded(raw, cap)?;
         Ok((inner_name, plain))
     } else {
         Ok((filename.to_string(), raw.to_vec()))
@@ -133,11 +133,13 @@ pub fn maybe_decompress_by_filename(
 
 /// Async wrapper that offloads CPU-bound gzip/zip decompression to Tokio's blocking pool
 /// so slow or malicious archives never starve async worker threads.
-/// Accepts `impl Into<Bytes>` so uncompressed payloads pass through with zero copy.
+/// Accepts `impl Into<Bytes>` so uncompressed payloads pass through with zero copy,
+/// and enforces `max_bytes` directly inside the bounded decompressor.
 pub async fn maybe_decompress_by_filename_async(
     filename: String,
     raw: impl Into<Bytes>,
     decompress: bool,
+    max_bytes: usize,
 ) -> std::result::Result<(String, Bytes), DecompressError> {
     let raw: Bytes = raw.into();
     if !decompress {
@@ -147,10 +149,12 @@ pub async fn maybe_decompress_by_filename_async(
     if !lower.ends_with(".gz") && !lower.ends_with(".zip") {
         return Ok((filename, raw));
     }
-    let (inner_name, plain) =
-        tokio::task::spawn_blocking(move || maybe_decompress_by_filename(&filename, &raw, true))
-            .await
-            .map_err(|e| DecompressError::InvalidArchive(format!("decompression task failed: {e}")))??;
+    let cap = max_bytes.clamp(1, MAX_DECOMPRESSED_BYTES);
+    let (inner_name, plain) = tokio::task::spawn_blocking(move || {
+        maybe_decompress_by_filename_bounded(&filename, &raw, true, cap)
+    })
+    .await
+    .map_err(|e| DecompressError::InvalidArchive(format!("decompression task failed: {e}")))??;
     Ok((inner_name, Bytes::from(plain)))
 }
 
@@ -268,6 +272,7 @@ mod tests {
             "bundle.zip".into(),
             ok_buf.into_inner(),
             true,
+            MAX_DECOMPRESSED_BYTES,
         )
         .await
         .unwrap();

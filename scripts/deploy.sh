@@ -170,7 +170,12 @@ fi
 mv -f "$REMOTE_DIR/sftp-gateway.new" "$REMOTE_DIR/sftp-gateway"
 systemctl daemon-reload
 systemctl restart "$SVC"
-sleep 2
+for _ in $(seq 1 20); do
+  if systemctl is-active --quiet "$SVC" && curl -sk --max-time 2 -o /dev/null https://127.0.0.1:8443/internal/reload; then
+    break
+  fi
+  sleep 0.5
+done
 systemctl is-active "$SVC"
 EOF
 
@@ -275,7 +280,12 @@ SVC="$2"
 test -f "$REMOTE_DIR/sftp-gateway.bak"
 mv -f "$REMOTE_DIR/sftp-gateway.bak" "$REMOTE_DIR/sftp-gateway"
 systemctl restart "$SVC"
-sleep 2
+for _ in $(seq 1 20); do
+  if systemctl is-active --quiet "$SVC" && curl -sk --max-time 2 -o /dev/null https://127.0.0.1:8443/internal/reload; then
+    break
+  fi
+  sleep 0.5
+done
 systemctl is-active "$SVC"
 EOF
 }

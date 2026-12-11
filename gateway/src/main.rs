@@ -9,7 +9,7 @@ mod storage;
 use crate::auth::AuthService;
 use crate::config::AppConfig;
 use crate::db::XsqldClient;
-use crate::server::reload::DEFAULT_GRACEFUL_DRAIN_SECS;
+use crate::server::reload::MAX_GRACEFUL_DRAIN_SECS;
 use crate::server::xshipping_api::XshippingApiState;
 use crate::storage::build_s3_operator;
 use crate::storage::vfs::{VirtualFs, XqueuedInboundNotifier};
@@ -165,12 +165,10 @@ async fn main() -> Result<()> {
     let auth = AuthService::new(db.clone());
 
     // Fail-Closed startup validation of disjoint StagingKeyRing & ProdKeyRing (F3)
-    let xshipping_state = Arc::new(XshippingApiState::from_config(
-        &cfg.xshipping,
-        db.clone(),
-        auth.clone(),
-        op.clone(),
-    )?);
+    let xshipping_state = Arc::new(
+        XshippingApiState::from_config(&cfg.xshipping, db.clone(), auth.clone(), op.clone())?
+            .with_ready_flag(startup_ready.clone()),
+    );
 
     let xqueued_notifier = XqueuedInboundNotifier::spawn(&cfg.xshipping, op.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone())
@@ -273,11 +271,11 @@ async fn main() -> Result<()> {
     let drain_secs = cfg
         .xshipping
         .graceful_shutdown_secs
-        .clamp(5, DEFAULT_GRACEFUL_DRAIN_SECS);
+        .clamp(5, MAX_GRACEFUL_DRAIN_SECS);
     let drain_timeout = Duration::from_secs(drain_secs);
 
     // Optional internal HTTPS server (:8443 locked) hosting /internal/reload, /internal/restart,
-    // and /internal/v1/xshipping/* with 40s graceful drain.
+    // and /internal/v1/xshipping/* with 55s default (60s max) graceful drain.
     let mut reload_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
     if cfg.reload.enabled {
         let cert_path = if !cfg.reload.tls_cert_path.is_empty() {

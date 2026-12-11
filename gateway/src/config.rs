@@ -237,6 +237,8 @@ pub struct XshippingConfig {
     pub staging_concurrency: usize,
     #[serde(default = "default_per_account_concurrency")]
     pub per_account_concurrency: usize,
+    #[serde(default = "default_memory_budget_mib")]
+    pub memory_budget_mib: usize,
     #[serde(default = "default_graceful_shutdown_secs")]
     pub graceful_shutdown_secs: u64,
     #[serde(default)]
@@ -264,6 +266,7 @@ impl Default for XshippingConfig {
             prod_concurrency: default_prod_concurrency(),
             staging_concurrency: default_staging_concurrency(),
             per_account_concurrency: default_per_account_concurrency(),
+            memory_budget_mib: default_memory_budget_mib(),
             graceful_shutdown_secs: default_graceful_shutdown_secs(),
             xqueued_staging_url: None,
             xqueued_staging_token: None,
@@ -275,16 +278,19 @@ impl Default for XshippingConfig {
 }
 
 fn default_prod_concurrency() -> usize {
-    64
+    6
 }
 fn default_staging_concurrency() -> usize {
-    16
+    2
 }
 fn default_per_account_concurrency() -> usize {
     2
 }
+fn default_memory_budget_mib() -> usize {
+    96
+}
 fn default_graceful_shutdown_secs() -> u64 {
-    40
+    55
 }
 fn default_xqueued_inbound_queue() -> String {
     "sftp-inbound".to_string()
@@ -449,6 +455,13 @@ impl AppConfig {
             if let Ok(n) = v.trim().parse::<usize>() {
                 if n > 0 {
                     cfg.xshipping.per_account_concurrency = n;
+                }
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_MEMORY_BUDGET_MIB") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    cfg.xshipping.memory_budget_mib = n;
                 }
             }
         }
