@@ -551,7 +551,9 @@ async function loadUpcloudFirewallCred(env) {
 
 async function callGatewayWebhook(env, port, path = "/internal/reload") {
   const host = env.GATEWAY_HOST;
-  if (!host || host === "your-gateway-host" || !env.APP_MASTER_KEY) return { ok: false, data: null };
+  if (!host || host === "your-gateway-host" || !env.APP_MASTER_KEY) {
+    return { ok: false, status: 0, data: null };
+  }
   const url = env.GATEWAY_RELOAD_URL && path === "/internal/reload" && port === DEFAULT_PORTS.reload_port
     ? env.GATEWAY_RELOAD_URL
     : `https://${host}:${port}${path}`;
@@ -562,7 +564,7 @@ async function callGatewayWebhook(env, port, path = "/internal/reload") {
     signal: AbortSignal.timeout(5000),
   });
   const data = await res.json().catch(() => null);
-  return { ok: res.ok, data };
+  return { ok: res.ok, status: res.status, data };
 }
 
 function portsMatch(actual, expected) {
@@ -1787,18 +1789,26 @@ export default {
 
         // 3. Trigger graceful gateway restart via old reload port
         let restarted = false;
+        let restartDraining = false;
+        let drainTimeoutSecs = 40;
         try {
           const r = await callGatewayWebhook(env, oldPorts.reload_port, "/internal/restart");
           restarted = Boolean(r.ok && r.data?.restarting);
+          restartDraining = Boolean(r.data?.draining);
+          if (Number.isFinite(Number(r.data?.drain_timeout_secs)) && Number(r.data.drain_timeout_secs) > 0) {
+            drainTimeoutSecs = Number(r.data.drain_timeout_secs);
+          }
         } catch {
           restarted = false;
         }
 
         // 4. Verify NEW gateway process came back up with EXACT matching runtime ports
-        // 8 attempts x 1500ms = ~12s total to accommodate systemd restart + XSQLD boot preload + startup gate
+        // 10 attempts x 1500ms = ~15s fast-path polling (within CF Worker wall-clock budget)
         let verified = false;
+        let sawServiceNotReady = false;
+        let sawWrongPortsLive = false;
         if (restarted) {
-          for (let i = 0; i < 8; i++) {
+          for (let i = 0; i < 10; i++) {
             await new Promise((r) => setTimeout(r, 1500));
             try {
               const r = await callGatewayWebhook(env, nextPorts.reload_port, "/internal/reload");
@@ -1806,10 +1816,41 @@ export default {
                 verified = true;
                 break;
               }
+              if (r.status === 503 && r.data?.error === "service_not_ready") {
+                sawServiceNotReady = true;
+              } else if (r.ok && r.data?.ports && !portsMatch(r.data.ports, nextPorts)) {
+                sawWrongPortsLive = true;
+              }
             } catch {
-              // Retry while systemd restarts gateway
+              // Retry while systemd restarts gateway or drains active connections
             }
           }
+        }
+
+        // 4b. If gateway accepted restart while actively draining in-flight connections (up to 40s),
+        // DO NOT roll back DB or prune newly added firewall rules — return 202 pending instead.
+        if (restarted && !verified && (restartDraining || sawServiceNotReady) && !sawWrongPortsLive) {
+          const pendingMsg = `网关正在优雅排空活跃连接后重启（最长 ${drainTimeoutSecs} 秒），新端口与防火墙规则已就绪，请稍后刷新页面核验`;
+          await writeAdminAudit(env, request, {
+            action: "ports_update",
+            path: `sftp:${nextPorts.sftp_enabled ? nextPorts.sftp_port : "off"},ftp:${nextPorts.ftp_enabled ? nextPorts.ftp_port : "off"}`,
+            status: "ok",
+            detail: `pasv=${nextPorts.pasv_start}-${nextPorts.pasv_end}, reload=${nextPorts.reload_port}, fw_synced=${Boolean(cred)}, restarted=true, verified=false, pending_drain=true, drain_timeout_secs=${drainTimeoutSecs}`,
+          });
+          return json(
+            {
+              ok: true,
+              pending: true,
+              restarted: true,
+              verified: false,
+              firewall_synced: Boolean(cred),
+              firewall_pruned: false,
+              drain_timeout_secs: drainTimeoutSecs,
+              ports: nextPorts,
+              message: pendingMsg,
+            },
+            202
+          );
         }
 
         // 5. Roll back gateway_settings['ports'], late-starting gateway, and newly added firewall rules

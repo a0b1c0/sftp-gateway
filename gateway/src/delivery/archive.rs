@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use flate2::read::GzDecoder;
 use std::io::{Cursor, Read};
 
@@ -132,11 +133,13 @@ pub fn maybe_decompress_by_filename(
 
 /// Async wrapper that offloads CPU-bound gzip/zip decompression to Tokio's blocking pool
 /// so slow or malicious archives never starve async worker threads.
+/// Accepts `impl Into<Bytes>` so uncompressed payloads pass through with zero copy.
 pub async fn maybe_decompress_by_filename_async(
     filename: String,
-    raw: Vec<u8>,
+    raw: impl Into<Bytes>,
     decompress: bool,
-) -> std::result::Result<(String, Vec<u8>), DecompressError> {
+) -> std::result::Result<(String, Bytes), DecompressError> {
+    let raw: Bytes = raw.into();
     if !decompress {
         return Ok((filename, raw));
     }
@@ -144,16 +147,19 @@ pub async fn maybe_decompress_by_filename_async(
     if !lower.ends_with(".gz") && !lower.ends_with(".zip") {
         return Ok((filename, raw));
     }
-    tokio::task::spawn_blocking(move || maybe_decompress_by_filename(&filename, &raw, true))
-        .await
-        .map_err(|e| DecompressError::InvalidArchive(format!("decompression task failed: {e}")))?
+    let (inner_name, plain) =
+        tokio::task::spawn_blocking(move || maybe_decompress_by_filename(&filename, &raw, true))
+            .await
+            .map_err(|e| DecompressError::InvalidArchive(format!("decompression task failed: {e}")))??;
+    Ok((inner_name, Bytes::from(plain)))
 }
 
-/// Async wrapper that offloads gzip decompression to Tokio's blocking pool.
+/// Async wrapper that offloads gzip decompression to Tokio's blocking pool without extra input copy.
 pub async fn decompress_gzip_bounded_async(
-    raw: Vec<u8>,
+    raw: impl Into<Bytes>,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, DecompressError> {
+    let raw: Bytes = raw.into();
     tokio::task::spawn_blocking(move || decompress_gzip_bounded(&raw, max_bytes))
         .await
         .map_err(|e| DecompressError::InvalidArchive(format!("gzip task failed: {e}")))?
@@ -266,6 +272,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(name, "ack_002.xml");
-        assert_eq!(plain, b"<ack>ASYNC</ack>");
+        assert_eq!(plain.as_ref(), b"<ack>ASYNC</ack>");
     }
 }

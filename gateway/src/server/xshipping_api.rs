@@ -4,13 +4,12 @@ use crate::db::models::AuditEvent;
 use crate::db::{ManagedUserUpsertInput, UpsertManagedUserOutcome, XsqldClient};
 use crate::delivery::archive::{
     decompress_gzip_bounded_async, maybe_decompress_by_filename_async, DecompressError,
-    MAX_DECOMPRESSED_BYTES,
 };
 use crate::delivery::ftp_client::{
     xshipping_ack_remote_ftp, xshipping_pull_ack_ftp, xshipping_push_ftp,
 };
 use crate::delivery::net_guard::{
-    canonical_ip, normalize_host_for_allowlist, parse_host_port_allowlist,
+    canonical_ip, normalize_host_for_allowlist, parse_host_port_allowlist, parse_proxy_host_port,
     resolve_and_validate_strict_ssrf,
 };
 use crate::delivery::sftp_client::{
@@ -25,9 +24,10 @@ use crate::delivery::xshipping_types::{
 };
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -50,6 +50,8 @@ const MIN_RING_TOKEN_LEN: usize = 16;
 const MAX_META_BYTES: usize = 64 * 1024;
 const MAX_FRAMED_BODY_BYTES: usize = MAX_OUTBOUND_PLAINTEXT_BYTES + MAX_META_BYTES + 4;
 const MAX_INBOUND_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CPU_HEAVY_CONCURRENCY: usize = 2;
+const SANDBOX_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuntimeEnv {
@@ -141,10 +143,13 @@ pub struct XshippingApiState {
     prod_ring: KeyRing,
     sandbox_hosts: BTreeSet<(String, u16)>,
     plaintext_ftp_allowlist: BTreeSet<(String, u16)>,
+    egress_proxy_allowlist: BTreeSet<(String, u16)>,
     prod_sem: Arc<Semaphore>,
     staging_sem: Arc<Semaphore>,
+    cpu_sem: Arc<Semaphore>,
     max_concurrency_per_account: usize,
     account_sems: Mutex<HashMap<[u8; 32], Arc<Semaphore>>>,
+    sandbox_ip_cache: Mutex<HashMap<(String, u16), (Instant, Vec<IpAddr>)>>,
     db: XsqldClient,
     auth: AuthService,
     op: Operator,
@@ -177,6 +182,7 @@ impl XshippingApiState {
 
         let sandbox_hosts = parse_host_port_allowlist(&cfg.sandbox_hosts, 22);
         let plaintext_ftp_allowlist = parse_host_port_allowlist(&cfg.plaintext_ftp_allowlist, 21);
+        let egress_proxy_allowlist = parse_host_port_allowlist(&cfg.egress_proxy_allowlist, 1080);
 
         let prod_cap = cfg.prod_concurrency.clamp(1, 256);
         let staging_cap = cfg.staging_concurrency.clamp(1, 128);
@@ -187,10 +193,13 @@ impl XshippingApiState {
             prod_ring,
             sandbox_hosts,
             plaintext_ftp_allowlist,
+            egress_proxy_allowlist,
             prod_sem: Arc::new(Semaphore::new(prod_cap)),
             staging_sem: Arc::new(Semaphore::new(staging_cap)),
+            cpu_sem: Arc::new(Semaphore::new(MAX_CPU_HEAVY_CONCURRENCY)),
             max_concurrency_per_account: acct_cap,
             account_sems: Mutex::new(HashMap::new()),
+            sandbox_ip_cache: Mutex::new(HashMap::new()),
             db,
             auth,
             op,
@@ -289,6 +298,8 @@ impl XshippingApiState {
 
     /// Post-DNS sandbox_hosts enforcement for `RuntimeEnv::Prod` (M4):
     /// blocks hostname aliases that resolve to any IP literal or resolved IP in `sandbox_hosts`.
+    /// Caches resolved sandbox IPs for 60s and fails closed in `prod` if a matching-port
+    /// sandbox hostname cannot be resolved.
     pub async fn check_resolved_sandbox_policy(
         &self,
         env: RuntimeEnv,
@@ -307,6 +318,27 @@ impl XshippingApiState {
             if let Ok(ip) = sb_host.parse::<IpAddr>() {
                 sandbox_endpoints.insert((canonical_ip(ip), *sb_port));
             } else {
+                let cache_key = (sb_host.clone(), *sb_port);
+                let cached = {
+                    let guard = self
+                        .sandbox_ip_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard.get(&cache_key).and_then(|(ts, ips)| {
+                        if ts.elapsed() < SANDBOX_DNS_CACHE_TTL && !ips.is_empty() {
+                            Some(ips.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(ips) = cached {
+                    for ip in ips {
+                        sandbox_endpoints.insert((ip, *sb_port));
+                    }
+                    continue;
+                }
+
                 match tokio::time::timeout(
                     Duration::from_secs(3),
                     tokio::net::lookup_host((sb_host.as_str(), *sb_port)),
@@ -314,30 +346,81 @@ impl XshippingApiState {
                 .await
                 {
                     Ok(Ok(addrs)) => {
-                        for sa in addrs {
-                            sandbox_endpoints.insert((canonical_ip(sa.ip()), *sb_port));
+                        let resolved: Vec<IpAddr> =
+                            addrs.map(|sa| canonical_ip(sa.ip())).collect();
+                        if resolved.is_empty() {
+                            return Err((
+                                "SANDBOX_POLICY_UNVERIFIED",
+                                format!(
+                                    "sandbox_hosts hostname '{sb_host}:{sb_port}' resolved to empty set during prod safety check (fail-closed)"
+                                ),
+                            ));
                         }
+                        for ip in &resolved {
+                            sandbox_endpoints.insert((*ip, *sb_port));
+                        }
+                        let mut guard = self
+                            .sandbox_ip_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        guard.insert(cache_key, (Instant::now(), resolved));
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(
                             sandbox_host = %sb_host,
                             sandbox_port = sb_port,
                             error = %e,
-                            "failed to resolve sandbox_hosts hostname during prod post-DNS check"
+                            "failed to resolve sandbox_hosts hostname during prod post-DNS check; failing closed"
                         );
+                        return Err((
+                            "SANDBOX_POLICY_UNVERIFIED",
+                            format!(
+                                "failed to resolve sandbox_hosts hostname '{sb_host}:{sb_port}' during prod safety check (fail-closed)"
+                            ),
+                        ));
                     }
                     Err(_) => {
                         tracing::warn!(
                             sandbox_host = %sb_host,
                             sandbox_port = sb_port,
-                            "timed out resolving sandbox_hosts hostname during prod post-DNS check"
+                            "timed out resolving sandbox_hosts hostname during prod post-DNS check; failing closed"
                         );
+                        return Err((
+                            "SANDBOX_POLICY_UNVERIFIED",
+                            format!(
+                                "timed out resolving sandbox_hosts hostname '{sb_host}:{sb_port}' during prod safety check (fail-closed)"
+                            ),
+                        ));
                     }
                 }
             }
         }
 
         check_resolved_addrs_against_sandbox_endpoints(env, resolved_addrs, &sandbox_endpoints)
+    }
+
+    /// Server-side SOCKS5 egress proxy allowlist (Fail-Closed).
+    /// Rejects any `egress_proxy_url` unless its normalized `host:port` is explicitly listed
+    /// in `XSHIPPING_EGRESS_PROXY_ALLOWLIST` / `xshipping.egress_proxy_allowlist`.
+    pub fn check_egress_proxy_allowlist(
+        &self,
+        proxy_url: Option<&str>,
+    ) -> std::result::Result<(), (&'static str, String)> {
+        let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let (host, port) =
+            parse_proxy_host_port(raw).map_err(|msg| ("EGRESS_PROXY_INVALID", msg))?;
+        let norm = normalize_host_for_allowlist(&host);
+        if self.egress_proxy_allowlist.contains(&(norm, port)) {
+            Ok(())
+        } else {
+            Err((
+                "EGRESS_PROXY_FORBIDDEN",
+                "egress_proxy_url is not in server egress_proxy_allowlist (fail-closed)"
+                    .to_string(),
+            ))
+        }
     }
 
     /// Protocol guard (F7): only encrypted `sftp` / `ftps` allowed unless plaintext `ftp`
@@ -368,6 +451,38 @@ impl XshippingApiState {
             )),
         }
     }
+}
+
+/// Pre-body authentication middleware for all `/internal/v1/xshipping/*` routes.
+/// Rejects unauthenticated requests at header stage before `Bytes` or `Json` extractors
+/// buffer any request body (prevents unauthenticated 8 MiB OOM floods on small-RAM hosts).
+async fn require_xshipping_bearer_pre_body(
+    State(state): State<Arc<XshippingApiState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.authenticate_runtime_env(req.headers()).is_none() {
+        if req.uri().path() == "/internal/v1/xshipping/outbound/push" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(OutboundPushReply::err(
+                    "before_rename",
+                    true,
+                    Some("unauthorized"),
+                    "UNAUTHORIZED",
+                    "invalid or missing xshipping bearer token",
+                    Instant::now(),
+                )),
+            )
+                .into_response();
+        }
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "invalid or missing xshipping bearer token",
+        );
+    }
+    next.run(req).await
 }
 
 pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
@@ -404,6 +519,10 @@ pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
             "/internal/v1/xshipping/inbound/stale-files",
             get(handle_inbound_stale_files),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_xshipping_bearer_pre_body,
+        ))
         .with_state(state)
 }
 
@@ -1005,7 +1124,9 @@ async fn handle_outbound_push(
             );
         }
     };
-    let artifact_slice = &body[4 + meta_len..];
+    let artifact = body.slice(4 + meta_len..);
+    // Drop outer Bytes handle immediately; backing allocation is freed once artifact is consumed below.
+    drop(body);
 
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &meta.host, meta.port) {
         return (
@@ -1037,6 +1158,20 @@ async fn handle_outbound_push(
             );
         }
     };
+
+    if let Err((code, msg)) = state.check_egress_proxy_allowlist(meta.egress_proxy_url.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                false,
+                None,
+                code,
+                msg,
+                t0,
+            )),
+        );
+    }
 
     let filename = match validate_manifest_filename(&meta.filename) {
         Ok(f) => f.to_string(),
@@ -1073,9 +1208,23 @@ async fn handle_outbound_push(
 
     let plain_bytes = match meta.storage_codec.as_str() {
         "gzip" => {
-            match decompress_gzip_bounded_async(artifact_slice.to_vec(), MAX_DECOMPRESSED_BYTES)
-                .await
-            {
+            let _cpu_permit = match state.cpu_sem.acquire().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(OutboundPushReply::err(
+                            "before_rename",
+                            true,
+                            None,
+                            "CPU_POOL_CLOSED",
+                            "gateway shutting down",
+                            t0,
+                        )),
+                    );
+                }
+            };
+            match decompress_gzip_bounded_async(artifact, MAX_OUTBOUND_PLAINTEXT_BYTES).await {
                 Ok(out) => out,
                 Err(DecompressError::BombExceeded) => {
                     return (
@@ -1085,7 +1234,7 @@ async fn handle_outbound_push(
                             false,
                             None,
                             "ARTIFACT_TOO_LARGE",
-                            "decompressed artifact exceeds 16 MiB cap",
+                            "decompressed artifact exceeds 8 MiB cap",
                             t0,
                         )),
                     );
@@ -1105,7 +1254,11 @@ async fn handle_outbound_push(
                 }
             }
         }
-        "raw" => artifact_slice.to_vec(),
+        "raw" => {
+            let v = artifact.to_vec();
+            drop(artifact);
+            v
+        }
         other => {
             return (
                 StatusCode::OK,
@@ -1299,7 +1452,13 @@ async fn handle_outbound_push(
         attempt_no: meta.attempt_no,
     };
 
+    let manifest_id_log = meta.manifest_id.clone();
+    let host_log = meta.host.clone();
+    let port_log = meta.port;
     let hard_timeout = Duration::from_millis(meta.timeout_ms.clamp(5_000, MAX_HARD_OUTBOUND_TIMEOUT_MS));
+    // Zeroize & drop metadata copy (with plaintext password/key) before the up-to-35s network transfer.
+    drop(meta);
+
     let entered_uncertain_phase = Arc::new(AtomicBool::new(false));
     let uncertain_flag = entered_uncertain_phase.clone();
     let fut = async move {
@@ -1331,10 +1490,10 @@ async fn handle_outbound_push(
 
     tracing::info!(
         runtime_env = runtime_env.as_str(),
-        manifest_id = %meta.manifest_id,
+        manifest_id = %manifest_id_log,
         protocol = proto,
-        host = %meta.host,
-        port = meta.port,
+        host = %host_log,
+        port = port_log,
         ok = reply.ok,
         phase = %reply.phase,
         error_code = ?reply.error_code,
@@ -1383,6 +1542,12 @@ async fn handle_outbound_pull_ack(
             );
         }
     };
+    if let Err((code, msg)) = state.check_egress_proxy_allowlist(req.egress_proxy_url.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundPullAckReply::err(code, msg)),
+        );
+    }
     let Some(_account_permit) =
         state.try_acquire_account_slot(runtime_env, &req.host, req.port, &req.username)
     else {
@@ -1564,6 +1729,12 @@ async fn handle_outbound_ack_remote(
             );
         }
     };
+    if let Err((code, msg)) = state.check_egress_proxy_allowlist(req.egress_proxy_url.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundAckRemoteReply::err(code, msg)),
+        );
+    }
     let Some(_account_permit) =
         state.try_acquire_account_slot(runtime_env, &req.host, req.port, &req.username)
     else {
@@ -1750,12 +1921,43 @@ async fn handle_upsert_inbound_account(
 
     let password_hash = if req.clear_password {
         None
+    } else if let Some(raw_pw) = req
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut pw_owned = raw_pw.to_string();
+        let _cpu_permit = match state.cpu_sem.acquire().await {
+            Ok(p) => p,
+            Err(_) => {
+                pw_owned.zeroize();
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "CPU_POOL_CLOSED",
+                    "gateway shutting down",
+                );
+            }
+        };
+        let hashed = match tokio::task::spawn_blocking(move || {
+            let h = hash_password_pbkdf2(&pw_owned);
+            pw_owned.zeroize();
+            h
+        })
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "PASSWORD_HASH_FAILED",
+                    format!("failed to hash password: {e}"),
+                );
+            }
+        };
+        Some(hashed)
     } else {
-        req.password
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(hash_password_pbkdf2)
+        None
     };
 
     let input = ManagedUserUpsertInput {
@@ -1955,9 +2157,26 @@ async fn handle_inbound_get_file(
     }
 
     let base_filename = key.rsplit('/').next().unwrap_or(&key);
+    let lower_name = base_filename.to_ascii_lowercase();
+    let needs_cpu_decompress =
+        query.decompress && (lower_name.ends_with(".gz") || lower_name.ends_with(".zip"));
+    let _cpu_permit = if needs_cpu_decompress {
+        match state.cpu_sem.acquire().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "CPU_POOL_CLOSED",
+                    "gateway shutting down",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let (effective_filename, plain) = match maybe_decompress_by_filename_async(
         base_filename.to_string(),
-        raw_bytes.to_vec(),
+        raw_bytes,
         query.decompress,
     )
     .await
@@ -1986,6 +2205,7 @@ async fn handle_inbound_get_file(
             return resp;
         }
     };
+    drop(_cpu_permit);
 
     if plain.len() > MAX_ACK_PLAINTEXT_BYTES {
         let mut resp = json_error(
@@ -2003,7 +2223,7 @@ async fn handle_inbound_get_file(
         return resp;
     }
 
-    let mut resp = (StatusCode::OK, Bytes::from(plain)).into_response();
+    let mut resp = (StatusCode::OK, plain).into_response();
     if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
         resp.headers_mut().insert(ETAG, v);
     }
@@ -3341,5 +3561,57 @@ mod tests {
         // Subsequent ACK on already-moved file returns 404 FILE_NOT_FOUND
         let r3 = app.oneshot(mk_req()).await.unwrap();
         assert_eq!(r3.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_egress_proxy_allowlist_and_prod_sandbox_dns_fail_closed() {
+        // 1. Default empty egress_proxy_allowlist rejects any proxy URL (Fail-Closed)
+        let state_default = test_state_with_cfg(base_cfg()).unwrap();
+        assert!(state_default.check_egress_proxy_allowlist(None).is_ok());
+        assert_eq!(
+            state_default
+                .check_egress_proxy_allowlist(Some("socks5h://proxy.example.com:1080"))
+                .unwrap_err()
+                .0,
+            "EGRESS_PROXY_FORBIDDEN"
+        );
+
+        // 2. Explicit allowlist permits exact host:port match and rejects unlisted host or port
+        let mut cfg = base_cfg();
+        cfg.egress_proxy_allowlist = vec!["egress.internal.example:1080".into()];
+        cfg.sandbox_hosts = vec!["nonexistent-sandbox-host.invalid:50122".into()];
+        let state = test_state_with_cfg(cfg).unwrap();
+        assert!(state
+            .check_egress_proxy_allowlist(Some("socks5h://egress.internal.example:1080"))
+            .is_ok());
+        assert_eq!(
+            state
+                .check_egress_proxy_allowlist(Some("socks5h://egress.internal.example:1081"))
+                .unwrap_err()
+                .0,
+            "EGRESS_PROXY_FORBIDDEN"
+        );
+        assert_eq!(
+            state
+                .check_egress_proxy_allowlist(Some("http://egress.internal.example:1080"))
+                .unwrap_err()
+                .0,
+            "EGRESS_PROXY_INVALID"
+        );
+
+        // 3. Prod post-DNS sandbox check fails closed when matching-port sandbox hostname fails DNS
+        let matching_port_addr: SocketAddr = "93.184.216.34:50122".parse().unwrap();
+        let err = state
+            .check_resolved_sandbox_policy(RuntimeEnv::Prod, &[matching_port_addr])
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, "SANDBOX_POLICY_UNVERIFIED");
+
+        // Different port does not touch unrelated sandbox_hosts entry
+        let unrelated_port_addr: SocketAddr = "93.184.216.34:22".parse().unwrap();
+        assert!(state
+            .check_resolved_sandbox_policy(RuntimeEnv::Prod, &[unrelated_port_addr])
+            .await
+            .is_ok());
     }
 }

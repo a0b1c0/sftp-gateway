@@ -83,11 +83,17 @@ sandbox_hosts = []
 # Emergency server-side plaintext FTP host:port allowlist (never exposed in UI).
 # Env override: XSHIPPING_PLAINTEXT_FTP_ALLOWLIST
 plaintext_ftp_allowlist = []
+# Server-side SOCKS5 egress proxy host:port allowlist (fail-closed: empty rejects all egress_proxy_url).
+# Env override: XSHIPPING_EGRESS_PROXY_ALLOWLIST (comma-separated host:port list)
+egress_proxy_allowlist = []
 # Independent :8443 concurrency pools per runtime_env
+# Env overrides: XSHIPPING_PROD_CONCURRENCY, XSHIPPING_STAGING_CONCURRENCY,
+#                XSHIPPING_PER_ACCOUNT_CONCURRENCY
 prod_concurrency = 64
 staging_concurrency = 16
 per_account_concurrency = 2
 # Graceful shutdown drain window on /internal/restart or SIGTERM (seconds)
+# Env override: XSHIPPING_GRACEFUL_SHUTDOWN_SECS
 graceful_shutdown_secs = 40
 # Optional xqueued inbound notification targets (per runtime_env)
 # Env overrides: XQUEUED_STAGING_URL, XQUEUED_STAGING_TOKEN,

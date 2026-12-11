@@ -1,14 +1,15 @@
 use crate::auth::AuthService;
 use crate::server::xshipping_api::{build_xshipping_router, XshippingApiState};
 use anyhow::{anyhow, Context, Result};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
 use rustls::pki_types::{
@@ -22,11 +23,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INTERNAL_HTTPS_CONNS: usize = 128;
+const MAX_RELOAD_BODY_BYTES: usize = 4 * 1024;
 pub const DEFAULT_GRACEFUL_DRAIN_SECS: u64 = 40;
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,6 +134,8 @@ struct ReloadState {
     shutdown_tx: watch::Sender<bool>,
     ports: Arc<RuntimePorts>,
     ready: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+    drain_timeout_secs: u64,
 }
 
 impl ReloadState {
@@ -140,6 +148,24 @@ impl ReloadState {
             .unwrap_or("");
         !token.is_empty() && constant_time_eq(token.as_bytes(), self.expected_token.as_bytes())
     }
+}
+
+/// Pre-body authentication middleware for `/internal/reload` and `/internal/restart`.
+/// Rejects unauthenticated requests at header stage without reading any body bytes
+/// and without ever mutating `ip_bans`.
+async fn require_reload_bearer_pre_body(
+    State(state): State<ReloadState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.verify_bearer(req.headers()) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn handle_reload(State(state): State<ReloadState>, headers: HeaderMap) -> Response {
@@ -192,21 +218,35 @@ async fn handle_restart(State(state): State<ReloadState>, headers: HeaderMap) ->
         )
             .into_response();
     }
-    tracing::info!("accepted graceful restart request via /internal/restart (starting 40s drain)");
+    let active = state.active_conns.load(Ordering::Acquire);
+    let draining = active > 1;
+    tracing::info!(
+        active_conns = active,
+        draining,
+        drain_timeout_secs = state.drain_timeout_secs,
+        "accepted graceful restart request via /internal/restart"
+    );
     state.ready.store(false, Ordering::Release);
     let tx = state.shutdown_tx.clone();
-    // Signal graceful drain immediately after response is queued (in-flight requests get up to 40s)
+    // Signal graceful drain immediately after response is queued (in-flight requests get up to drain_timeout_secs)
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = tx.send(true);
     });
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "restarting": true })),
+        Json(serde_json::json!({
+            "ok": true,
+            "restarting": true,
+            "draining": draining,
+            "active_conns": active,
+            "drain_timeout_secs": state.drain_timeout_secs,
+        })),
     )
         .into_response()
 }
 
+#[cfg(test)]
 pub fn build_internal_https_router(
     expected_token: String,
     auth: AuthService,
@@ -215,18 +255,50 @@ pub fn build_internal_https_router(
     ready: Arc<AtomicBool>,
     xshipping_state: Arc<XshippingApiState>,
 ) -> Router {
+    build_internal_https_router_with_metrics(
+        expected_token,
+        auth,
+        shutdown_tx,
+        runtime_ports,
+        ready,
+        xshipping_state,
+        Arc::new(AtomicUsize::new(0)),
+        DEFAULT_GRACEFUL_DRAIN_SECS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_internal_https_router_with_metrics(
+    expected_token: String,
+    auth: AuthService,
+    shutdown_tx: watch::Sender<bool>,
+    runtime_ports: RuntimePorts,
+    ready: Arc<AtomicBool>,
+    xshipping_state: Arc<XshippingApiState>,
+    active_conns: Arc<AtomicUsize>,
+    drain_timeout_secs: u64,
+) -> Router {
     let reload_state = ReloadState {
         expected_token: Arc::new(expected_token),
         auth,
         shutdown_tx,
         ports: Arc::new(runtime_ports),
         ready,
+        active_conns,
+        drain_timeout_secs,
     };
 
-    Router::new()
+    let reload_router = Router::new()
         .route("/internal/reload", post(handle_reload))
         .route("/internal/restart", post(handle_restart))
-        .with_state(reload_state)
+        .layer(DefaultBodyLimit::max(MAX_RELOAD_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            reload_state.clone(),
+            require_reload_bearer_pre_body,
+        ))
+        .with_state(reload_state);
+
+    reload_router
         .merge(build_xshipping_router(xshipping_state))
         .fallback(|| async {
             (
@@ -269,16 +341,18 @@ async fn wait_for_active_conns_drain(active_conns: &AtomicUsize, drained_notify:
 }
 
 /// Serves an Axum `Router` over `TcpListener` + `TlsAcceptor` with zero per-IP bans,
-/// zero 10s read timeout, and a bounded graceful shutdown drain window (default 40s).
+/// global connection cap, HTTP/1 header-read timeout, HTTP/2 keepalive, and a bounded
+/// graceful shutdown drain window (default 40s).
 pub async fn serve_tls_with_graceful_drain(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     router: Router,
     mut shutdown_rx: watch::Receiver<bool>,
     drain_timeout: Duration,
+    active_conns: Arc<AtomicUsize>,
 ) -> Result<()> {
-    let active_conns = Arc::new(AtomicUsize::new(0));
     let drained_notify = Arc::new(Notify::new());
+    let conn_sem = Arc::new(Semaphore::new(MAX_INTERNAL_HTTPS_CONNS));
 
     loop {
         let accepted = tokio::select! {
@@ -301,6 +375,16 @@ pub async fn serve_tls_with_graceful_drain(
             }
         };
 
+        let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+            tracing::warn!(
+                %peer,
+                max_conns = MAX_INTERNAL_HTTPS_CONNS,
+                ":8443 global connection cap reached; rejecting incoming connection"
+            );
+            drop(tcp);
+            continue;
+        };
+
         let _ = tcp.set_nodelay(true);
         let acceptor_c = acceptor.clone();
         let router_c = router.clone();
@@ -308,6 +392,7 @@ pub async fn serve_tls_with_graceful_drain(
         let guard = ActiveConnGuard::new(active_conns.clone(), drained_notify.clone());
 
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
             let _guard = guard;
             let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor_c.accept(tcp)).await {
                 Ok(Ok(s)) => s,
@@ -323,7 +408,16 @@ pub async fn serve_tls_with_graceful_drain(
 
             let io = TokioIo::new(tls_stream);
             let service = TowerToHyperService::new(router_c);
-            let builder = AutoConnBuilder::new(TokioExecutor::new());
+            let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+                .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
             let conn = builder.serve_connection(io, service);
             tokio::pin!(conn);
 
@@ -393,22 +487,34 @@ pub async fn run_reload_server(
         .await
         .with_context(|| format!("failed to bind :8443 HTTPS server on {listen_addr}"))?;
 
-    let router = build_internal_https_router(
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let router = build_internal_https_router_with_metrics(
         expected_token,
         auth,
         shutdown_tx,
         runtime_ports,
         ready,
         xshipping_state,
+        active_conns.clone(),
+        drain_timeout.as_secs(),
     );
 
     tracing::info!(
         addr = %listen_addr,
         drain_secs = drain_timeout.as_secs(),
+        max_conns = MAX_INTERNAL_HTTPS_CONNS,
         "internal Axum HTTPS server (:8443 reload + /internal/v1/xshipping/*) listening"
     );
 
-    serve_tls_with_graceful_drain(listener, acceptor, router, shutdown_rx, drain_timeout).await
+    serve_tls_with_graceful_drain(
+        listener,
+        acceptor,
+        router,
+        shutdown_rx,
+        drain_timeout,
+        active_conns,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -512,6 +618,7 @@ mod tests {
 
         // Subsequent /internal/reload returns 503 service_not_ready
         let res2 = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -523,6 +630,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Pre-body auth guard: unauthenticated oversized POST must return 404/401
+        // BEFORE reading a single byte from the body stream.
+        let unpolled_body = |uri: &str| {
+            let polled = Arc::new(AtomicBool::new(false));
+            let polled_c = polled.clone();
+            let stream = futures::stream::poll_fn(move |_cx| {
+                polled_c.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                    b"should-never-be-read",
+                ))))
+            });
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(Body::from_stream(stream))
+                .unwrap();
+            (req, polled)
+        };
+
+        let (reload_req, reload_polled) = unpolled_body("/internal/reload");
+        let reload_res = app.clone().oneshot(reload_req).await.unwrap();
+        assert_eq!(reload_res.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !reload_polled.load(Ordering::SeqCst),
+            "/internal/reload must reject unauthenticated requests before reading body"
+        );
+
+        let (push_req, push_polled) = unpolled_body("/internal/v1/xshipping/outbound/push");
+        let push_res = app.oneshot(push_req).await.unwrap();
+        assert_eq!(push_res.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !push_polled.load(Ordering::SeqCst),
+            "/internal/v1/xshipping/outbound/push must reject unauthenticated requests before reading body"
+        );
     }
 
     #[tokio::test]

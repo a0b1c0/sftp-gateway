@@ -372,3 +372,127 @@ test("admin-worker blocks xshipping/ reserved prefix across path-rules, pulls, j
     globalThis.fetch = origFetch;
   }
 });
+
+test("PUT /api/gateway-ports returns 202 pending without false rollback during 40s graceful drain", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const persistedPortPayloads = [];
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, _ms, ...args) => origSetTimeout(fn, 0, ...args);
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.startsWith("https://mock.xsqld.local")) {
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      if (
+        sql.includes("FROM app_secrets WHERE key = 'admin_auth'") ||
+        sql.includes("FROM app_secrets WHERE key = 'upcloud_firewall'") ||
+        sql.includes("FROM ip_bans")
+      ) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "value" }],
+                    rows: [
+                      [
+                        {
+                          type: "text",
+                          value: JSON.stringify({
+                            sftp_enabled: true,
+                            sftp_port: 2222,
+                            ftp_enabled: true,
+                            ftp_port: 21,
+                            pasv_start: 50000,
+                            pasv_end: 50009,
+                            reload_port: 8443,
+                          }),
+                        },
+                      ],
+                    ],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("INSERT INTO gateway_settings")) {
+        const valArg = body.requests[0].stmt.args[1]?.value;
+        persistedPortPayloads.push(JSON.parse(valArg));
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("INSERT INTO audit_logs")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`unexpected SQL: ${sql}`);
+    }
+    if (urlStr.endsWith("/internal/restart")) {
+      return new Response(
+        JSON.stringify({ ok: true, restarting: true, draining: true, active_conns: 2, drain_timeout_secs: 40 }),
+        { status: 200 }
+      );
+    }
+    if (urlStr.endsWith("/internal/reload")) {
+      return new Response(JSON.stringify({ error: "service_not_ready" }), { status: 503 });
+    }
+    throw new Error(`unexpected fetch: ${urlStr}`);
+  };
+
+  try {
+    const res = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          sftp_enabled: true,
+          sftp_port: 2223,
+          ftp_enabled: true,
+          ftp_port: 21,
+          pasv_start: 50000,
+          pasv_end: 50009,
+          reload_port: 8443,
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(res.status, 202);
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.pending, true);
+    assert.equal(data.restarted, true);
+    assert.equal(data.verified, false);
+    // Must only write nextPorts (2223) once — NEVER roll back to oldPorts (2222)
+    assert.equal(persistedPortPayloads.length, 1);
+    assert.equal(persistedPortPayloads[0].sftp_port, 2223);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSetTimeout;
+  }
+});

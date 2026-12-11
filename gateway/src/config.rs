@@ -229,6 +229,8 @@ pub struct XshippingConfig {
     pub sandbox_hosts: Vec<String>,
     #[serde(default)]
     pub plaintext_ftp_allowlist: Vec<String>,
+    #[serde(default)]
+    pub egress_proxy_allowlist: Vec<String>,
     #[serde(default = "default_prod_concurrency")]
     pub prod_concurrency: usize,
     #[serde(default = "default_staging_concurrency")]
@@ -258,6 +260,7 @@ impl Default for XshippingConfig {
             prod_token_next: None,
             sandbox_hosts: Vec::new(),
             plaintext_ftp_allowlist: Vec::new(),
+            egress_proxy_allowlist: Vec::new(),
             prod_concurrency: default_prod_concurrency(),
             staging_concurrency: default_staging_concurrency(),
             per_account_concurrency: default_per_account_concurrency(),
@@ -417,6 +420,43 @@ impl AppConfig {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_EGRESS_PROXY_ALLOWLIST") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.egress_proxy_allowlist = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_PROD_CONCURRENCY") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    cfg.xshipping.prod_concurrency = n;
+                }
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_STAGING_CONCURRENCY") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    cfg.xshipping.staging_concurrency = n;
+                }
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_PER_ACCOUNT_CONCURRENCY") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    cfg.xshipping.per_account_concurrency = n;
+                }
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_GRACEFUL_SHUTDOWN_SECS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                if n > 0 {
+                    cfg.xshipping.graceful_shutdown_secs = n;
+                }
             }
         }
         if let Ok(v) = env::var("XQUEUED_STAGING_URL") {

@@ -13,6 +13,9 @@ Restart=always
 RestartSec=1
 TimeoutStopSec=45s
 LimitNOFILE=65536
+MemoryHigh=300M
+MemoryMax=384M
+MemorySwapMax=256M
 
 [Install]
 WantedBy=multi-user.target

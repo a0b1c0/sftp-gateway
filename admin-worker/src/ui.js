@@ -1482,7 +1482,11 @@ export function renderAppHtml(opts = {}) {
           method: "PUT",
           body: JSON.stringify(payload),
         });
-        toast(res.firewall_synced ? "端口已切换，UpCloud 防火墙已自动同步" : "端口已切换生效");
+        if (res.pending) {
+          toast(res.message || "网关正在优雅排空活跃连接后重启，请约 30-45 秒后刷新核验");
+        } else {
+          toast(res.firewall_synced ? "端口已切换，UpCloud 防火墙已自动同步" : "端口已切换生效");
+        }
         await refreshTab("ports");
       } catch (e) {
         toast("端口切换失败：" + e.message, "err");
