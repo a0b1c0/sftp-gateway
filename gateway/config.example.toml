@@ -59,8 +59,9 @@ allowed_private_cidrs = []
 allow_unverified_sftp_host_key = false
 
 [reload]
-# Optional internal HTTPS endpoint (POST /internal/reload) for instant cache refresh
-# triggered by admin-worker. Authenticated via SHA-256("sftp-gateway-reload-v1:" + APP_MASTER_KEY).
+# Internal HTTPS endpoint (POST /internal/reload, POST /internal/restart) triggered by
+# admin-worker. Authenticated via SHA-256("sftp-gateway-reload-v1:" + APP_MASTER_KEY).
+# Note: enabled = true is required for instant cache reloads and Console dynamic port management.
 enabled = false
 listen_addr = "0.0.0.0:8443"
 # Leave empty to reuse [ftp] ftps_cert_path / ftps_key_path

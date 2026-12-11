@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 pub const FAIL_THRESHOLD: i64 = 5;
 const FAIL_WINDOW_MS: i64 = 3_600_000; // 1 hour
 const MAX_TRACKED_IPS: usize = 50_000;
+const PRUNE_INTERVAL_MS: i64 = 30_000; // Run full retain scan at most once every 30s
 const IDLE_PRUNE_MS: i64 = 30 * 86_400_000; // 30 days
 const LOCAL_BAN_GRACE_MS: i64 = 15_000; // Protect fresh local bans from racing with async DB upsert
 
@@ -34,9 +35,15 @@ impl IpEntry {
     }
 }
 
+#[derive(Default)]
+struct GuardState {
+    entries: HashMap<IpAddr, IpEntry>,
+    last_prune_ms: i64,
+}
+
 #[derive(Clone, Default)]
 pub struct IpBanGuard {
-    entries: Arc<RwLock<HashMap<IpAddr, IpEntry>>>,
+    state: Arc<RwLock<GuardState>>,
 }
 
 pub fn ban_duration_secs_for_strike(strike_level: i64) -> i64 {
@@ -59,10 +66,14 @@ impl IpBanGuard {
     }
 
     fn is_banned_at(&self, ip: IpAddr, now_ms: i64) -> bool {
-        let Ok(guard) = self.entries.read() else {
+        let Ok(state) = self.state.read() else {
             return false;
         };
-        guard.get(&ip).map(|e| e.is_active_at(now_ms)).unwrap_or(false)
+        state
+            .entries
+            .get(&ip)
+            .map(|e| e.is_active_at(now_ms))
+            .unwrap_or(false)
     }
 
     pub fn record_failure(&self, ip: IpAddr) -> Option<BanTrigger> {
@@ -70,15 +81,28 @@ impl IpBanGuard {
     }
 
     fn record_failure_at(&self, ip: IpAddr, now_ms: i64) -> Option<BanTrigger> {
-        let Ok(mut guard) = self.entries.write() else {
+        let Ok(mut state) = self.state.write() else {
             return None;
         };
 
-        if guard.len() >= MAX_TRACKED_IPS && !guard.contains_key(&ip) {
-            guard.retain(|_, e| e.is_active_at(now_ms) || now_ms - e.last_fail_at < FAIL_WINDOW_MS);
+        if state.entries.len() >= MAX_TRACKED_IPS && !state.entries.contains_key(&ip) {
+            if state.last_prune_ms == 0
+                || now_ms.saturating_sub(state.last_prune_ms) >= PRUNE_INTERVAL_MS
+            {
+                state.last_prune_ms = now_ms;
+                state.entries.retain(|_, e| {
+                    e.is_active_at(now_ms) || now_ms.saturating_sub(e.last_fail_at) < FAIL_WINDOW_MS
+                });
+            }
+
+            // Still at capacity after rate-limited prune: drop tracking this new 1-strike IP
+            // in O(1) so distributed scans cannot cause unbounded memory or O(N^2) lock storms.
+            if state.entries.len() >= MAX_TRACKED_IPS {
+                return None;
+            }
         }
 
-        let entry = guard.entry(ip).or_default();
+        let entry = state.entries.entry(ip).or_default();
         if entry.is_active_at(now_ms) {
             return None;
         }
@@ -109,8 +133,8 @@ impl IpBanGuard {
     }
 
     pub fn record_success(&self, ip: IpAddr) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.remove(&ip);
+        if let Ok(mut state) = self.state.write() {
+            state.entries.remove(&ip);
         }
     }
 
@@ -124,7 +148,7 @@ impl IpBanGuard {
     }
 
     fn sync_from_db_at(&self, records: Vec<IpBanRecord>, now_ms: i64) {
-        let Ok(mut guard) = self.entries.write() else {
+        let Ok(mut state) = self.state.write() else {
             return;
         };
 
@@ -137,14 +161,14 @@ impl IpBanGuard {
                 continue;
             }
             active_ips.insert(ip);
-            let entry = guard.entry(ip).or_default();
+            let entry = state.entries.entry(ip).or_default();
             entry.banned_until = rec.banned_until;
             entry.strike_level = entry.strike_level.max(rec.strike_level);
             entry.total_fails = entry.total_fails.max(rec.fail_count);
             entry.local_ban_grace_until = 0;
         }
 
-        guard.retain(|ip, entry| {
+        state.entries.retain(|ip, entry| {
             if active_ips.contains(ip) {
                 return true;
             }
@@ -161,6 +185,11 @@ impl IpBanGuard {
             entry.local_ban_grace_until = 0;
             entry.last_fail_at > 0 && now_ms - entry.last_fail_at < IDLE_PRUNE_MS
         });
+    }
+
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize {
+        self.state.read().map(|s| s.entries.len()).unwrap_or(0)
     }
 }
 
@@ -261,5 +290,39 @@ mod tests {
         // After grace window expires, an empty DB sync treats it as manually unbanned
         guard.sync_from_db_at(vec![], t + LOCAL_BAN_GRACE_MS + 1_000);
         assert!(!guard.is_banned_at(ip, t + LOCAL_BAN_GRACE_MS + 1_000));
+    }
+
+    #[test]
+    fn test_bounded_tracked_ips_under_distributed_flood() {
+        let guard = IpBanGuard::new();
+        let base_t = 1_700_000_000_000_i64;
+        let total_distinct = (MAX_TRACKED_IPS + 5_000) as u32;
+
+        // Simulate >50,000 distinct IPs failing within 1 hour (10ms apart = 550s total)
+        for i in 0..total_distinct {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0A00_0000_u32 + i));
+            guard.record_failure_at(ip, base_t + (i as i64) * 10);
+        }
+
+        assert_eq!(guard.tracked_len(), MAX_TRACKED_IPS);
+
+        // An already-tracked IP still escalates to a ban even while at capacity
+        let first_ip = IpAddr::V4(Ipv4Addr::from(0x0A00_0000_u32));
+        let now = base_t + (total_distinct as i64) * 10;
+        for step in 0..3 {
+            assert!(guard.record_failure_at(first_ip, now + step * 100).is_none());
+        }
+        let trig = guard
+            .record_failure_at(first_ip, now + 400)
+            .expect("existing tracked IP must still trigger ban at threshold");
+        assert_eq!(trig.strike_level, 1);
+        assert!(guard.is_banned_at(first_ip, now + 400));
+
+        // After FAIL_WINDOW_MS passes, stale 1-strike entries are pruned on next overflow,
+        // freeing room for new IPs while preserving active/recent entries.
+        let later = now + FAIL_WINDOW_MS + PRUNE_INTERVAL_MS + 1_000;
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200));
+        assert!(guard.record_failure_at(fresh_ip, later).is_none());
+        assert!(guard.tracked_len() <= 2);
     }
 }

@@ -1,11 +1,16 @@
 import {
+  base64ToBytes,
+  bytesToUuid,
   constantTimeEqual,
   decryptAes256Gcm,
+  deriveCookieKey,
   encryptAes256Gcm,
   generateChecksummedUsername,
   hashPassword,
   newId,
+  randomHex,
   signSessionCookie,
+  uuidToBase64,
   verifyChecksummedUsername,
   verifyPasswordHash,
   verifySessionCookie,
@@ -35,6 +40,67 @@ const ADMIN_BAN_LADDER_MS = [
   30 * 24 * 60 * 60 * 1000, // Strike 5+: 30d
 ];
 const USERNAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function validateS3Prefix(raw) {
+  const s = String(raw ?? "");
+  if (CONTROL_CHAR_RE.test(s) || s.includes("\\")) {
+    return { ok: false, error: "s3_prefix 不能包含反斜杠或控制字符" };
+  }
+  const trimmed = s.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) {
+    return { ok: false, error: "s3_prefix 不能为空或根路径（不能挂载整个 sftp/ 根目录）" };
+  }
+  const segments = trimmed.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      return { ok: false, error: "s3_prefix 不能包含空段、'.' 或 '..' 路径遍历片段" };
+    }
+  }
+  return { ok: true, value: s.trim() };
+}
+
+export function validateSafeFilename(name) {
+  const s = String(name ?? "");
+  if (CONTROL_CHAR_RE.test(s) || s.includes("/") || s.includes("\\")) {
+    return { ok: false, error: "文件名不能包含路径分隔符（/、\\）或控制字符" };
+  }
+  const trimmed = s.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") {
+    return { ok: false, error: "文件名不能为空且不能为 '.' 或 '..'" };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function validateRelativePath(p, { allowEmpty = true } = {}) {
+  const s = String(p ?? "");
+  if (CONTROL_CHAR_RE.test(s) || s.includes("\\")) {
+    return { ok: false, error: "路径不能包含反斜杠或控制字符" };
+  }
+  const trimmed = s.trim();
+  if (!trimmed) {
+    return allowEmpty
+      ? { ok: true, value: "" }
+      : { ok: false, error: "路径不能为空" };
+  }
+  const stripped = trimmed.replace(/^\/+|\/+$/g, "");
+  if (!stripped) {
+    return allowEmpty
+      ? { ok: true, value: "" }
+      : { ok: false, error: "路径不能为空或根路径" };
+  }
+  const segments = stripped.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      return { ok: false, error: "路径不能包含空段、'.' 或 '..' 路径遍历片段" };
+    }
+  }
+  return { ok: true, value: trimmed };
+}
+
+function canonicalizeUuid(id) {
+  return bytesToUuid(base64ToBytes(uuidToBase64(id)));
+}
 
 function parseBoolFlag(val, fallback = 1) {
   if (val === undefined || val === null) return fallback;
@@ -84,7 +150,7 @@ function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function htmlResp(html, status = 200) {
+function htmlResp(html, status = 200, extraHeaders = {}) {
   return new Response(html, {
     status,
     headers: {
@@ -93,6 +159,7 @@ function htmlResp(html, status = 200) {
       "x-frame-options": "DENY",
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
+      ...extraHeaders,
     },
   });
 }
@@ -185,6 +252,7 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
   if (!ip) return;
   try {
     const now = Date.now();
+    const windowStart = now - 3600_000;
     const [banRes, resetRes] = await Promise.all([
       xsqldQuery(
         env,
@@ -194,21 +262,21 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
       xsqldQuery(
         env,
         `SELECT MAX(created_at) AS last_reset FROM audit_logs
-         WHERE protocol = 'admin' AND status = 'ok'
+         WHERE protocol = 'admin' AND username = 'admin' AND status = 'ok' AND created_at > ?
            AND ((action = 'login' AND remote_ip = ?) OR (action = 'ip_unban' AND path = ?))`,
-        [ip, ip]
+        [windowStart, ip, ip]
       ),
     ]);
     const existing = banRes.rows?.[0] || null;
     const lastReset = Number(resetRes.rows?.[0]?.last_reset || 0);
     const lastBanAt = existing && Number(existing.banned_until) > 0 ? Number(existing.updated_at || 0) : 0;
-    const sinceMs = Math.max(now - 3600_000, lastReset, lastBanAt);
+    const sinceMs = Math.max(windowStart, lastReset, lastBanAt);
 
     const cntRes = await xsqldQuery(
       env,
       `SELECT COUNT(*) AS cnt FROM audit_logs
-       WHERE protocol = 'admin' AND remote_ip = ? AND status = 'denied'
-         AND action IN ('login', 'bearer_auth') AND created_at > ?`,
+       WHERE protocol = 'admin' AND username = 'admin' AND remote_ip = ? AND status = 'denied'
+         AND action IN ('login', 'bearer_auth', 'cookie_auth') AND created_at > ?`,
       [ip, sinceMs]
     );
     const recentFails = Number(cntRes.rows?.[0]?.cnt || 0);
@@ -224,8 +292,8 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
          ON CONFLICT(ip) DO UPDATE SET
            fail_count = excluded.fail_count,
            strike_level = excluded.strike_level,
-           banned_until = excluded.banned_until,
-           reason = excluded.reason,
+           banned_until = CASE WHEN ip_bans.banned_until = -1 THEN -1 ELSE excluded.banned_until END,
+           reason = CASE WHEN ip_bans.banned_until = -1 THEN ip_bans.reason ELSE excluded.reason END,
            updated_at = excluded.updated_at`,
         [uuidBlob(newId()), ip, totalFails, nextStrike, bannedUntil, reasonLabel, now, now]
       );
@@ -236,14 +304,49 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
   }
 }
 
+async function getCookieSigningKey(env, override) {
+  if (override?.cookie_secret) {
+    if (env.APP_MASTER_KEY) {
+      return deriveCookieKey(env.APP_MASTER_KEY, override.cookie_secret);
+    }
+    if (env.ADMIN_TOKEN) {
+      return deriveCookieKey("", override.cookie_secret, env.ADMIN_TOKEN);
+    }
+    return null;
+  }
+  // Once custom admin credentials are active, never fall back to raw ADMIN_TOKEN
+  if (override?.password_hash) {
+    return null;
+  }
+  return env.ADMIN_TOKEN || null;
+}
+
+async function ensureCookieSecret(env, override) {
+  if (override?.cookie_secret) return override;
+  if (!env.APP_MASTER_KEY) return override;
+  const now = Date.now();
+  const existing = override || {};
+  const next = {
+    username: existing.username ?? env.ADMIN_USERNAME ?? "",
+    password_hash: existing.password_hash ?? null,
+    session_version: getSessionVersion(existing),
+    cookie_secret: randomHex(32),
+    updated_at: existing.updated_at ?? now,
+  };
+  await saveAdminAuth(env, next, now);
+  return next;
+}
+
 async function isAuthenticatedCookie(request, env, url, preloadedOverride) {
   // Fail-closed: never allow access if ADMIN_TOKEN is missing
   if (!env.ADMIN_TOKEN) return false;
   const val = parseCookie(request, cookieNameFor(url));
   if (!val) return false;
   const override = preloadedOverride !== undefined ? preloadedOverride : await loadAdminAuth(env);
+  const signingKey = await getCookieSigningKey(env, override);
+  if (!signingKey) return false;
   const expectedVersion = getSessionVersion(override);
-  return verifySessionCookie(val, env.ADMIN_TOKEN, expectedVersion);
+  return verifySessionCookie(val, signingKey, expectedVersion);
 }
 
 async function checkApiAuth(request, env, url, ctx) {
@@ -301,9 +404,38 @@ async function checkApiAuth(request, env, url, ctx) {
   }
 
   // 2. Signed HttpOnly session cookie (for browser UI)
-  const validCookie = await isAuthenticatedCookie(request, env, url, override);
-  if (!validCookie) {
+  const cookieVal = parseCookie(request, cookieNameFor(url));
+  if (!cookieVal) {
     return { ok: false, status: 401, error: "unauthorized" };
+  }
+
+  const signingKey = await getCookieSigningKey(env, override);
+  const validCookie = signingKey
+    ? await verifySessionCookie(cookieVal, signingKey, getSessionVersion(override))
+    : false;
+  if (!validCookie) {
+    const ip = clientIpOf(request);
+    try {
+      const ban = await getActiveIpBan(env, ip);
+      if (ban) {
+        return {
+          ok: false,
+          status: 429,
+          error: "当前 IP 已被临时封禁，请稍后再试",
+          clearCookie: true,
+        };
+      }
+    } catch {
+      return { ok: false, status: 503, error: "auth_state_unavailable" };
+    }
+    await writeAdminAudit(env, request, {
+      action: "cookie_auth",
+      path: url.pathname,
+      status: "denied",
+      detail: "invalid or expired session cookie",
+    });
+    await recordAdminAuthFailure(env, ctx, request, "后台会话 Cookie 连续校验失败自动封禁");
+    return { ok: false, status: 401, error: "unauthorized", clearCookie: true };
   }
 
   // CSRF protection: non-GET/HEAD requests using cookie must match Origin
@@ -346,7 +478,9 @@ async function loadAdminAuth(env) {
   if (!ct) {
     throw new Error("admin_auth secret row is corrupted (empty ciphertext)");
   }
-  const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY);
+  const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY, "app_secrets:admin_auth", {
+    allowLegacy: true,
+  });
   const parsed = JSON.parse(plain);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("admin_auth payload is not a valid JSON object");
@@ -355,7 +489,11 @@ async function loadAdminAuth(env) {
 }
 
 async function saveAdminAuth(env, payloadObj, now) {
-  const ciphertext = await encryptAes256Gcm(JSON.stringify(payloadObj), env.APP_MASTER_KEY);
+  const ciphertext = await encryptAes256Gcm(
+    JSON.stringify(payloadObj),
+    env.APP_MASTER_KEY,
+    "app_secrets:admin_auth"
+  );
   await xsqldQuery(
     env,
     `INSERT INTO app_secrets (key, ciphertext, updated_at) VALUES ('admin_auth', ?, ?)
@@ -372,7 +510,9 @@ async function loadUpcloudFirewallCred(env) {
   ).catch(() => ({ rows: [] }));
   const ct = rows?.[0]?.ciphertext;
   if (!ct) return null;
-  const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY);
+  const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY, "app_secrets:upcloud_firewall", {
+    allowLegacy: true,
+  });
   const parsed = JSON.parse(plain);
   if (!parsed?.server_uuid || !parsed?.auth_header) return null;
   return parsed;
@@ -453,9 +593,10 @@ export default {
 
     // Server-side gated HTML entry: zero flash, unauthenticated users never receive dashboard HTML
     if ((pathname === "/" || pathname === "/index.html") && method === "GET") {
+      const hasCookie = Boolean(parseCookie(request, cookieNameFor(url)));
       let authed = false;
       try {
-        authed = await isAuthenticatedCookie(request, env, url);
+        authed = hasCookie ? await isAuthenticatedCookie(request, env, url) : false;
       } catch {
         return new Response("Service Unavailable: 无法校验管理员认证状态，请稍后重试", {
           status: 503,
@@ -475,11 +616,44 @@ export default {
           })
         );
       }
+      const extraHeaders = {};
+      if (hasCookie) {
+        const ip = clientIpOf(request);
+        try {
+          const ban = await getActiveIpBan(env, ip);
+          if (ban) {
+            return new Response("Too Many Requests: 当前 IP 已被临时封禁，请稍后再试", {
+              status: 429,
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "set-cookie": buildSetCookie(url, "", 0),
+              },
+            });
+          }
+        } catch {
+          return new Response("Service Unavailable: 无法校验管理员认证状态，请稍后重试", {
+            status: 503,
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          });
+        }
+        await writeAdminAudit(env, request, {
+          action: "cookie_auth",
+          path: pathname,
+          status: "denied",
+          detail: "invalid or expired session cookie",
+        });
+        await recordAdminAuthFailure(env, ctx, request, "后台会话 Cookie 连续校验失败自动封禁");
+        extraHeaders["set-cookie"] = buildSetCookie(url, "", 0);
+      }
       const { rows } = await xsqldQuery(env, "SELECT COUNT(*) AS cnt FROM admin_passkeys").catch(
         () => ({ rows: [{ cnt: 0 }] })
       );
       const hasPasskeys = Number(rows?.[0]?.cnt || 0) > 0;
-      return htmlResp(renderLoginHtml({ hasPasskeys }));
+      return htmlResp(renderLoginHtml({ hasPasskeys }), 200, extraHeaders);
     }
 
     // Passkey login options (public)
@@ -526,11 +700,29 @@ export default {
       } catch {
         return json({ error: "认证状态加载失败，请稍后重试" }, 503);
       }
+      let keyInfo;
       try {
         const body = await request.json().catch(() => ({}));
-        const keyInfo = await verifyAuthentication(env, url, body);
+        keyInfo = await verifyAuthentication(env, url, body);
+      } catch (err) {
+        const msg = err?.message || "Passkey 验证失败";
+        await writeAdminAudit(env, request, {
+          action: "login",
+          path: "/api/login/passkey/verify",
+          status: "denied",
+          detail: `method=passkey, ${msg}`,
+        });
+        await recordAdminAuthFailure(env, ctx, request, "Passkey 登录连续失败自动封禁");
+        return json({ error: msg }, 401);
+      }
+      try {
+        override = await ensureCookieSecret(env, override);
+        const signingKey = await getCookieSigningKey(env, override);
+        if (!signingKey) {
+          return json({ error: "会话签名密钥不可用，请检查服务端配置" }, 503);
+        }
         const cookieVal = await signSessionCookie(
-          env.ADMIN_TOKEN,
+          signingKey,
           SESSION_TTL_SECS,
           getSessionVersion(override)
         );
@@ -545,16 +737,8 @@ export default {
           200,
           { "set-cookie": buildSetCookie(url, cookieVal, SESSION_TTL_SECS) }
         );
-      } catch (err) {
-        const msg = err?.message || "Passkey 验证失败";
-        await writeAdminAudit(env, request, {
-          action: "login",
-          path: "/api/login/passkey/verify",
-          status: "denied",
-          detail: `method=passkey, ${msg}`,
-        });
-        await recordAdminAuthFailure(env, ctx, request, "Passkey 登录连续失败自动封禁");
-        return json({ error: msg }, 401);
+      } catch {
+        return json({ error: "签发管理员会话失败，请稍后重试" }, 503);
       }
     }
 
@@ -622,11 +806,21 @@ export default {
         await recordAdminAuthFailure(env, ctx, request, "后台登录连续失败自动封禁");
         return json({ error: "用户名或口令无效" }, 401);
       }
-      const cookieVal = await signSessionCookie(
-        env.ADMIN_TOKEN,
-        SESSION_TTL_SECS,
-        getSessionVersion(override)
-      );
+      let cookieVal;
+      try {
+        override = await ensureCookieSecret(env, override);
+        const signingKey = await getCookieSigningKey(env, override);
+        if (!signingKey) {
+          return json({ error: "会话签名密钥不可用，请检查服务端配置" }, 503);
+        }
+        cookieVal = await signSessionCookie(
+          signingKey,
+          SESSION_TTL_SECS,
+          getSessionVersion(override)
+        );
+      } catch {
+        return json({ error: "签发管理员会话失败，请稍后重试" }, 503);
+      }
       await writeAdminAudit(env, request, {
         action: "login",
         path: "/api/login",
@@ -659,6 +853,7 @@ export default {
               username: existing.username ?? env.ADMIN_USERNAME ?? "",
               password_hash: existing.password_hash ?? null,
               session_version: nextSessionVersion,
+              cookie_secret: randomHex(32),
               updated_at: now,
             },
             now
@@ -687,7 +882,10 @@ export default {
 
     const authCheck = await checkApiAuth(request, env, url, ctx);
     if (!authCheck.ok) {
-      return json({ error: authCheck.error }, authCheck.status);
+      const extraHeaders = authCheck.clearCookie
+        ? { "set-cookie": buildSetCookie(url, "", 0) }
+        : {};
+      return json({ error: authCheck.error }, authCheck.status, extraHeaders);
     }
 
     try {
@@ -789,11 +987,15 @@ export default {
         const body = await request.json();
         const user_id = String(body.user_id || "").trim();
         const virtual_path = String(body.virtual_path || "").trim();
-        const s3_prefix = String(body.s3_prefix || "").trim();
+        const s3Check = validateS3Prefix(body.s3_prefix);
         const permissions = String(body.permissions || "list,read,write").trim();
         if (!user_id || !virtual_path) {
           return json({ error: "user_id and virtual_path are required" }, 400);
         }
+        if (!s3Check.ok) {
+          return json({ error: s3Check.error }, 400);
+        }
+        const s3_prefix = s3Check.value;
         const id = newId();
         await xsqldQuery(
           env,
@@ -809,9 +1011,11 @@ export default {
       if (ruleMatch && method === "PUT") {
         const body = await request.json();
         const virtual_path = String(body.virtual_path || "").trim();
-        const s3_prefix = String(body.s3_prefix || "").trim();
+        const s3Check = validateS3Prefix(body.s3_prefix);
         const permissions = String(body.permissions || "list,read,write").trim();
         if (!virtual_path) return json({ error: "virtual_path is required" }, 400);
+        if (!s3Check.ok) return json({ error: s3Check.error }, 400);
+        const s3_prefix = s3Check.value;
         await xsqldQuery(
           env,
           "UPDATE path_rules SET virtual_path = ?, s3_prefix = ?, permissions = ?, updated_at = ? WHERE id = ?",
@@ -869,13 +1073,21 @@ export default {
             400
           );
         }
+        const id = newId();
         const encPassword = body.password
-          ? await encryptAes256Gcm(String(body.password), env.APP_MASTER_KEY)
+          ? await encryptAes256Gcm(
+              String(body.password),
+              env.APP_MASTER_KEY,
+              `delivery_targets:${id}:password`
+            )
           : null;
         const encKey = body.ssh_private_key
-          ? await encryptAes256Gcm(String(body.ssh_private_key), env.APP_MASTER_KEY)
+          ? await encryptAes256Gcm(
+              String(body.ssh_private_key),
+              env.APP_MASTER_KEY,
+              `delivery_targets:${id}:ssh_private_key`
+            )
           : null;
-        const id = newId();
         await xsqldQuery(
           env,
           `INSERT INTO delivery_targets
@@ -903,7 +1115,7 @@ export default {
 
       const targetMatch = pathname.match(/^\/api\/targets\/([^/]+)$/);
       if (targetMatch && method === "PUT") {
-        const id = targetMatch[1];
+        const id = canonicalizeUuid(targetMatch[1]);
         const body = await request.json();
         const name = String(body.name || "").trim();
         const protocol = String(body.protocol || "sftp").trim().toLowerCase();
@@ -950,11 +1162,23 @@ export default {
 
         if (body.password && String(body.password).length > 0) {
           sets.push("password = ?");
-          args.push(await encryptAes256Gcm(String(body.password), env.APP_MASTER_KEY));
+          args.push(
+            await encryptAes256Gcm(
+              String(body.password),
+              env.APP_MASTER_KEY,
+              `delivery_targets:${id}:password`
+            )
+          );
         }
         if (body.ssh_private_key && String(body.ssh_private_key).length > 0) {
           sets.push("ssh_private_key = ?");
-          args.push(await encryptAes256Gcm(String(body.ssh_private_key), env.APP_MASTER_KEY));
+          args.push(
+            await encryptAes256Gcm(
+              String(body.ssh_private_key),
+              env.APP_MASTER_KEY,
+              `delivery_targets:${id}:ssh_private_key`
+            )
+          );
         }
         args.push(uuidBlob(id));
 
@@ -998,10 +1222,14 @@ export default {
         const source_path_prefix = String(body.source_path_prefix || "/inbox").trim();
         const filename_glob = String(body.filename_glob || "*").trim();
         const target_id = String(body.target_id || "").trim();
-        const target_subpath = String(body.target_subpath || "").trim();
         if (!name || !target_id) {
           return json({ error: "name and target_id are required" }, 400);
         }
+        const subCheck = validateRelativePath(body.target_subpath ?? "", { allowEmpty: true });
+        if (!subCheck.ok) {
+          return json({ error: `target_subpath 无效：${subCheck.error}` }, 400);
+        }
+        const target_subpath = subCheck.value;
         const id = newId();
         const enabled = parseBoolFlag(body.enabled, 1);
         await xsqldQuery(
@@ -1022,10 +1250,14 @@ export default {
         const source_path_prefix = String(body.source_path_prefix || "/inbox").trim();
         const filename_glob = String(body.filename_glob || "*").trim();
         const target_id = String(body.target_id || "").trim();
-        const target_subpath = String(body.target_subpath || "").trim();
         if (!name || !target_id) {
           return json({ error: "name and target_id are required" }, 400);
         }
+        const subCheck = validateRelativePath(body.target_subpath ?? "", { allowEmpty: true });
+        if (!subCheck.ok) {
+          return json({ error: `target_subpath 无效：${subCheck.error}` }, 400);
+        }
+        const target_subpath = subCheck.value;
         const enabled = parseBoolFlag(body.enabled, 1);
         await xsqldQuery(
           env,
@@ -1059,14 +1291,18 @@ export default {
         const target_id = String(body.target_id || "").trim();
         const remote_dir = String(body.remote_dir || "/").trim();
         const filename_glob = String(body.filename_glob || "*").trim();
-        const s3_prefix = String(body.s3_prefix || "").trim();
         const rawInterval =
           body.interval_secs === undefined || body.interval_secs === null || body.interval_secs === ""
             ? 300
             : Number(body.interval_secs);
-        if (!name || !target_id || !s3_prefix) {
+        if (!name || !target_id) {
           return json({ error: "name, target_id, and s3_prefix are required" }, 400);
         }
+        const s3Check = validateS3Prefix(body.s3_prefix);
+        if (!s3Check.ok) {
+          return json({ error: s3Check.error }, 400);
+        }
+        const s3_prefix = s3Check.value;
         if (!Number.isFinite(rawInterval) || rawInterval < 30) {
           return json({ error: "interval_secs 必须是不少于 30 的有效数字" }, 400);
         }
@@ -1086,11 +1322,14 @@ export default {
 
       const pullRunMatch = pathname.match(/^\/api\/pulls\/([^/]+)\/run$/);
       if (pullRunMatch && method === "POST") {
-        await xsqldQuery(
+        const { affected } = await xsqldQuery(
           env,
-          "UPDATE pull_schedules SET next_run_at = ?, updated_at = ? WHERE id = ?",
+          "UPDATE pull_schedules SET next_run_at = ?, updated_at = ? WHERE id = ? AND enabled = 1",
           [now, now, uuidBlob(pullRunMatch[1])]
         );
+        if (affected === 0) {
+          return json({ error: "定时拉取任务不存在或已停用，无法立即拉取" }, 409);
+        }
         return json({ ok: true });
       }
 
@@ -1101,14 +1340,18 @@ export default {
         const target_id = String(body.target_id || "").trim();
         const remote_dir = String(body.remote_dir || "/").trim();
         const filename_glob = String(body.filename_glob || "*").trim();
-        const s3_prefix = String(body.s3_prefix || "").trim();
         const rawInterval =
           body.interval_secs === undefined || body.interval_secs === null || body.interval_secs === ""
             ? 300
             : Number(body.interval_secs);
-        if (!name || !target_id || !s3_prefix) {
+        if (!name || !target_id) {
           return json({ error: "name, target_id, and s3_prefix are required" }, 400);
         }
+        const s3Check = validateS3Prefix(body.s3_prefix);
+        if (!s3Check.ok) {
+          return json({ error: s3Check.error }, 400);
+        }
+        const s3_prefix = s3Check.value;
         if (!Number.isFinite(rawInterval) || rawInterval < 30) {
           return json({ error: "interval_secs 必须是不少于 30 的有效数字" }, 400);
         }
@@ -1145,13 +1388,29 @@ export default {
       if (pathname === "/api/jobs" && method === "POST") {
         const body = await request.json();
         const target_id = String(body.target_id || "").trim();
-        const source_s3_key = String(body.source_s3_key || "").trim();
-        const remote_filename =
-          String(body.remote_filename || "").trim() || source_s3_key.split("/").pop();
-        const remote_subpath = String(body.remote_subpath || "").trim();
-        if (!target_id || !source_s3_key) {
+        const rawSourceKey = String(body.source_s3_key ?? "");
+        const rawRemoteFilename = String(body.remote_filename ?? "");
+        const rawRemoteSubpath = String(body.remote_subpath ?? "");
+        if (!target_id || !rawSourceKey.trim()) {
           return json({ error: "target_id and source_s3_key are required" }, 400);
         }
+        const srcCheck = validateRelativePath(rawSourceKey, { allowEmpty: false });
+        if (!srcCheck.ok) {
+          return json({ error: `source_s3_key 无效：${srcCheck.error}` }, 400);
+        }
+        const source_s3_key = srcCheck.value;
+        const derivedFilename = source_s3_key.split("/").pop() || "";
+        const candidateFilename = rawRemoteFilename.length > 0 ? rawRemoteFilename : derivedFilename;
+        const fnCheck = validateSafeFilename(candidateFilename);
+        if (!fnCheck.ok) {
+          return json({ error: `remote_filename 无效：${fnCheck.error}` }, 400);
+        }
+        const remote_filename = fnCheck.value;
+        const subCheck = validateRelativePath(rawRemoteSubpath, { allowEmpty: true });
+        if (!subCheck.ok) {
+          return json({ error: `remote_subpath 无效：${subCheck.error}` }, 400);
+        }
+        const remote_subpath = subCheck.value;
         const id = newId();
         await xsqldQuery(
           env,
@@ -1292,18 +1551,18 @@ export default {
         }
 
         const nextSessionVersion = getSessionVersion(existing) + 1;
-        await saveAdminAuth(
-          env,
-          {
-            username: nextUsername,
-            password_hash,
-            session_version: nextSessionVersion,
-            updated_at: now,
-          },
-          now
-        );
+        const nextCookieSecret = randomHex(32);
+        const nextAuth = {
+          username: nextUsername,
+          password_hash,
+          session_version: nextSessionVersion,
+          cookie_secret: nextCookieSecret,
+          updated_at: now,
+        };
+        await saveAdminAuth(env, nextAuth, now);
+        const signingKey = await getCookieSigningKey(env, nextAuth);
         const freshCookie = await signSessionCookie(
-          env.ADMIN_TOKEN,
+          signingKey,
           SESSION_TTL_SECS,
           nextSessionVersion
         );
@@ -1460,10 +1719,11 @@ export default {
         }
 
         // 4. Verify NEW gateway process came back up with EXACT matching runtime ports
+        // 8 attempts x 1500ms = ~12s total to accommodate systemd restart + XSQLD boot preload + startup gate
         let verified = false;
         if (restarted) {
-          for (let i = 0; i < 4; i++) {
-            await new Promise((r) => setTimeout(r, i === 0 ? 2200 : 1200));
+          for (let i = 0; i < 8; i++) {
+            await new Promise((r) => setTimeout(r, 1500));
             try {
               const r = await callGatewayWebhook(env, nextPorts.reload_port, "/internal/reload");
               if (r.ok && portsMatch(r.data?.ports, nextPorts)) {
@@ -1476,10 +1736,14 @@ export default {
           }
         }
 
-        // 5. Roll back gateway_settings['ports'] immediately if restart or verification failed
+        // 5. Roll back gateway_settings['ports'], late-starting gateway, and newly added firewall rules
         if (!restarted || !verified) {
           let rolledBack = false;
-          let rollbackErr = "";
+          let lateRestartSent = false;
+          let fwPrunedOnRollback = false;
+          const rollbackErrs = [];
+
+          // 5a. Roll back gateway_settings['ports'] in XSQLD to oldPorts
           try {
             const rbNow = Date.now();
             await xsqldQuery(
@@ -1490,25 +1754,52 @@ export default {
             );
             rolledBack = true;
           } catch (e) {
-            rollbackErr = e?.message || String(e);
+            rollbackErrs.push(`DB回滚失败: ${e?.message || String(e)}`);
+          }
+
+          // 5b. Guard against split-brain: if restart was accepted and the gateway came up late on nextPorts,
+          // instruct it to restart so it reloads the rolled-back oldPorts (while nextPorts firewall rule is still open)
+          if (restarted && rolledBack) {
+            try {
+              const probe = await callGatewayWebhook(env, nextPorts.reload_port, "/internal/reload");
+              if (probe.ok && !portsMatch(probe.data?.ports, oldPorts)) {
+                const rr = await callGatewayWebhook(env, nextPorts.reload_port, "/internal/restart");
+                lateRestartSent = Boolean(rr.ok && rr.data?.restarting);
+              }
+            } catch {
+              // Gateway did not come up on nextPorts.reload_port
+            }
+          }
+
+          // 5c. Clean up newly added UpCloud firewall rules from step 1 that did not take effect
+          if (cred && rolledBack) {
+            try {
+              await pruneObsoleteManagedRules(cred, buildDesiredManagedRules(oldPorts));
+              fwPrunedOnRollback = true;
+            } catch (e) {
+              rollbackErrs.push(`防火墙回滚清理失败: ${e?.message || String(e)}`);
+            }
           }
 
           const baseErr = !restarted
             ? "网关重启指令未成功送达，已回滚端口配置"
             : "新端口启动校验超时，已回滚端口配置";
-          const errorMsg = rollbackErr ? `${baseErr}（回滚异常：${rollbackErr}）` : baseErr;
+          const rollbackErr = rollbackErrs.join("；");
+          const errorMsg = rollbackErr ? `${baseErr}（${rollbackErr}）` : baseErr;
 
           await writeAdminAudit(env, request, {
             action: "ports_update",
             path: `sftp:${nextPorts.sftp_enabled ? nextPorts.sftp_port : "off"},ftp:${nextPorts.ftp_enabled ? nextPorts.ftp_port : "off"}`,
             status: "error",
-            detail: `pasv=${nextPorts.pasv_start}-${nextPorts.pasv_end}, reload=${nextPorts.reload_port}, fw_synced=${Boolean(cred)}, restarted=${restarted}, verified=${verified}, rolled_back=${rolledBack}${rollbackErr ? `, rollback_err=${rollbackErr}` : ""}`,
+            detail: `pasv=${nextPorts.pasv_start}-${nextPorts.pasv_end}, reload=${nextPorts.reload_port}, fw_synced=${Boolean(cred)}, restarted=${restarted}, verified=${verified}, rolled_back=${rolledBack}, late_restart=${lateRestartSent}, fw_pruned_rb=${fwPrunedOnRollback}${rollbackErr ? `, rollback_err=${rollbackErr}` : ""}`,
           });
 
           return json(
             {
               ok: false,
               rolled_back: rolledBack,
+              late_restart_sent: lateRestartSent,
+              firewall_rolled_back: fwPrunedOnRollback,
               restarted,
               verified,
               error: errorMsg,

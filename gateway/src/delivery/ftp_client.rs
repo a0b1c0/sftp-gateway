@@ -1,7 +1,8 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::{DeliveryTarget, Protocol};
 use crate::delivery::net_guard::{
-    is_safe_remote_filename, resolve_and_validate_target, OutboundPolicy,
+    is_safe_remote_filename, resolve_and_validate_target, validate_remote_path_segment_list,
+    OutboundPolicy,
 };
 use crate::delivery::sftp_client::PulledFileRecord;
 use anyhow::{anyhow, Context, Result};
@@ -120,6 +121,16 @@ pub async fn push_ftp<R: AsyncRead + Unpin>(
     remote_filename: &str,
     mut reader: R,
 ) -> Result<()> {
+    if !is_safe_remote_filename(remote_filename) {
+        return Err(anyhow!(
+            "unsafe remote filename rejected for FTP push: {remote_filename:?}"
+        ));
+    }
+    validate_remote_path_segment_list(&target.remote_dir)
+        .with_context(|| format!("invalid target remote_dir '{}'", target.remote_dir))?;
+    validate_remote_path_segment_list(remote_subpath)
+        .with_context(|| format!("invalid remote_subpath '{remote_subpath}'"))?;
+
     let mut ftp = connect_ftp(target, policy).await?;
 
     let dir = join_remote_dir(&target.remote_dir, remote_subpath);
@@ -144,16 +155,26 @@ pub async fn push_ftp<R: AsyncRead + Unpin>(
     }
 
     if target.use_temp_suffix {
-        let tmp_name = format!("{remote_filename}.part");
-        timeout(PUT_FILE_TIMEOUT, ftp.put_file(&tmp_name, &mut reader))
-            .await
-            .with_context(|| format!("FTP upload timed out for {tmp_name}"))?
-            .with_context(|| format!("FTP upload failed for {tmp_name}"))?;
-        let _ = timeout(OP_TIMEOUT, ftp.rm(remote_filename)).await;
-        timeout(OP_TIMEOUT, ftp.rename(tmp_name.as_str(), remote_filename))
-            .await
-            .with_context(|| format!("FTP rename timed out for {tmp_name} -> {remote_filename}"))?
-            .with_context(|| format!("FTP rename {tmp_name} -> {remote_filename} failed"))?;
+        let attempt_hex = hex::encode(rand::random::<[u8; 4]>());
+        let tmp_name = format!("{remote_filename}.{attempt_hex}.part");
+        let upload_res: Result<()> = async {
+            timeout(PUT_FILE_TIMEOUT, ftp.put_file(&tmp_name, &mut reader))
+                .await
+                .with_context(|| format!("FTP upload timed out for {tmp_name}"))?
+                .with_context(|| format!("FTP upload failed for {tmp_name}"))?;
+            let _ = timeout(OP_TIMEOUT, ftp.rm(remote_filename)).await;
+            timeout(OP_TIMEOUT, ftp.rename(tmp_name.as_str(), remote_filename))
+                .await
+                .with_context(|| format!("FTP rename timed out for {tmp_name} -> {remote_filename}"))?
+                .with_context(|| format!("FTP rename {tmp_name} -> {remote_filename} failed"))?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = upload_res {
+            let _ = timeout(OP_TIMEOUT, ftp.rm(&tmp_name)).await;
+            let _ = timeout(QUIT_TIMEOUT, ftp.quit()).await;
+            return Err(e);
+        }
     } else {
         timeout(PUT_FILE_TIMEOUT, ftp.put_file(remote_filename, &mut reader))
             .await
@@ -252,29 +273,52 @@ where
             .with_context(|| format!("FTP RETR timed out for {remote_path}"))?
             .with_context(|| format!("FTP download failed for {remote_path}"))?;
         let mut writer = op.writer(&s3_key).await?;
-        let mut total = 0u64;
-        loop {
-            let n = timeout(CHUNK_TIMEOUT, stream.read(&mut chunk))
-                .await
-                .with_context(|| format!("timed out reading FTP data stream for {remote_path}"))?
-                .with_context(|| format!("failed reading FTP data stream for {remote_path}"))?;
-            if n == 0 {
-                break;
+        let transfer_res: Result<u64> = async {
+            let mut total = 0u64;
+            loop {
+                let n = timeout(CHUNK_TIMEOUT, stream.read(&mut chunk))
+                    .await
+                    .with_context(|| format!("timed out reading FTP data stream for {remote_path}"))?
+                    .with_context(|| format!("failed reading FTP data stream for {remote_path}"))?;
+                if n == 0 {
+                    break;
+                }
+                timeout(CHUNK_TIMEOUT, writer.write(chunk[..n].to_vec()))
+                    .await
+                    .with_context(|| format!("timed out writing pulled S3 object {s3_key}"))?
+                    .with_context(|| format!("failed writing pulled S3 object {s3_key}"))?;
+                total += n as u64;
             }
-            timeout(CHUNK_TIMEOUT, writer.write(chunk[..n].to_vec()))
+            // Verify FTP control channel 226/250 completion and byte count BEFORE committing to S3.
+            timeout(OP_TIMEOUT, stream.finish())
                 .await
-                .with_context(|| format!("timed out writing pulled S3 object {s3_key}"))?
-                .with_context(|| format!("failed writing pulled S3 object {s3_key}"))?;
-            total += n as u64;
+                .with_context(|| format!("FTP finish stream timed out for {remote_path}"))?
+                .with_context(|| format!("FTP finish stream failed for {remote_path}"))?;
+            if total != size {
+                return Err(anyhow!(
+                    "FTP transfer size mismatch for {remote_path}: expected {size} bytes, got {total} bytes"
+                ));
+            }
+            Ok(total)
         }
-        timeout(CHUNK_TIMEOUT, writer.close())
+        .await;
+
+        let total = match transfer_res {
+            Ok(total) => total,
+            Err(e) => {
+                let _ = timeout(OP_TIMEOUT, writer.abort()).await;
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = timeout(CHUNK_TIMEOUT, writer.close())
             .await
-            .with_context(|| format!("timed out finalizing pulled S3 object {s3_key}"))?
-            .with_context(|| format!("failed finalizing pulled S3 object {s3_key}"))?;
-        timeout(OP_TIMEOUT, stream.finish())
-            .await
-            .with_context(|| format!("FTP finish stream timed out for {remote_path}"))?
-            .with_context(|| format!("FTP finish stream failed for {remote_path}"))?;
+            .with_context(|| format!("timed out finalizing pulled S3 object {s3_key}"))
+            .and_then(|r| r.with_context(|| format!("failed finalizing pulled S3 object {s3_key}")))
+        {
+            let _ = timeout(OP_TIMEOUT, writer.abort()).await;
+            return Err(e);
+        }
 
         on_pulled(PulledFileRecord {
             remote_path: remote_path.clone(),

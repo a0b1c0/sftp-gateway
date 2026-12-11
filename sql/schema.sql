@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs (username, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_admin_ip ON audit_logs (protocol, remote_ip, created_at);
 
 CREATE TABLE IF NOT EXISTS admin_passkeys (
     id BLOB PRIMARY KEY NOT NULL,

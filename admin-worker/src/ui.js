@@ -1065,7 +1065,8 @@ export function renderAppHtml(opts = {}) {
           page_size: String(LOG_PAGER.page_size),
           ...(LOG_PAGER.q ? { q: LOG_PAGER.q } : {}),
         }).toString();
-        const [u, r, t, rt, p, j, l, b, gp, aa, pk] = await Promise.all([
+        const aa = await api("/api/admin-auth");
+        const [u, r, t, rt, p, j, l, b, gp, pk] = await Promise.all([
           api("/api/users"),
           api("/api/path-rules"),
           api("/api/targets"),
@@ -1075,7 +1076,6 @@ export function renderAppHtml(opts = {}) {
           api("/api/audit-logs?" + logQs),
           api("/api/ip-bans"),
           api("/api/gateway-ports"),
-          api("/api/admin-auth"),
           api("/api/passkeys"),
         ]);
         if (gp?.ports) GATEWAY_PORTS = gp.ports;
@@ -1468,14 +1468,10 @@ export function renderAppHtml(opts = {}) {
           method: "PUT",
           body: JSON.stringify(payload),
         });
-        if (res.verified) {
-          toast(res.firewall_synced ? "端口已切换，UpCloud 防火墙已自动同步" : "端口已切换生效");
-        } else {
-          toast("端口已保存并放行新规则，等待网关完成重启（旧规则已暂留保护）", "ok");
-        }
+        toast(res.firewall_synced ? "端口已切换，UpCloud 防火墙已自动同步" : "端口已切换生效");
         await refreshTab("ports");
       } catch (e) {
-        toast("保存失败：" + e.message, "err");
+        toast("端口切换失败：" + e.message, "err");
         await refreshTab("ports");
       } finally {
         btn.disabled = false;

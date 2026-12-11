@@ -34,6 +34,28 @@ pub fn is_safe_remote_filename(name: &str) -> bool {
         .any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
 }
 
+/// Validate a remote directory or subpath (e.g. `target.remote_dir`, `remote_subpath`)
+/// before joining and traversing/creating directories on an outbound SFTP/FTP peer.
+pub fn validate_remote_path_segment_list(path: &str) -> Result<()> {
+    if path
+        .chars()
+        .any(|c| c == '\\' || c == '\0' || c.is_control())
+    {
+        return Err(anyhow!(
+            "invalid remote path {path:?}: contains backslash, NUL, or control character"
+        ));
+    }
+    for seg in path.split('/') {
+        let trimmed = seg.trim();
+        if seg == "." || seg == ".." || trimmed == "." || trimmed == ".." {
+            return Err(anyhow!(
+                "invalid remote path {path:?}: path traversal segment '{trimmed}' is not allowed"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
@@ -444,6 +466,50 @@ mod tests {
             "bad\x7fname.txt",
         ] {
             assert!(!is_safe_remote_filename(bad), "expected '{bad:?}' to be rejected");
+        }
+    }
+
+    #[test]
+    fn test_validate_remote_path_segment_list() {
+        for ok in [
+            "",
+            "/",
+            "/inbox",
+            "/inbox/2026/orders",
+            "inbox/sub",
+            "a..b/c.d/.hidden",
+            "/客户/订单_2026",
+        ] {
+            assert!(
+                validate_remote_path_segment_list(ok).is_ok(),
+                "expected '{ok}' to be valid"
+            );
+        }
+        for bad in [
+            ".",
+            "..",
+            "/.",
+            "/..",
+            " .. ",
+            " . ",
+            "../escape",
+            "./local",
+            "/inbox/../etc",
+            "/inbox/./sub",
+            "inbox/..",
+            "inbox/.",
+            "inbox\\sub",
+            "../\\escape",
+            "inbox\0/sub",
+            "inbox\n/sub",
+            "inbox\r/sub",
+            "inbox\x1f/sub",
+            "inbox\x7f/sub",
+        ] {
+            assert!(
+                validate_remote_path_segment_list(bad).is_err(),
+                "expected '{bad:?}' to be rejected"
+            );
         }
     }
 }

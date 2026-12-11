@@ -73,6 +73,11 @@ function toHex(bytes) {
   return out;
 }
 
+export function randomHex(byteLen = 32) {
+  const len = Math.max(1, Math.trunc(Number(byteLen) || 32));
+  return toHex(crypto.getRandomValues(new Uint8Array(len)));
+}
+
 export function constantTimeEqual(a, b) {
   const sa = String(a ?? "");
   const sb = String(b ?? "");
@@ -95,6 +100,20 @@ async function hmacHex(secret, message) {
   );
   const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
   return toHex(new Uint8Array(sig));
+}
+
+/**
+ * Derive a per-secret session cookie signing key:
+ * HMAC-SHA256(masterKeyHex, "sftp-admin-cookie-v2:" + cookieSecret).
+ * Falls back to HMAC-SHA256(fallbackSecret, ...) only when APP_MASTER_KEY is absent.
+ */
+export async function deriveCookieKey(masterKeyHex, cookieSecret, fallbackSecret = "") {
+  const keySecret = String(masterKeyHex || "").trim() || String(fallbackSecret || "").trim();
+  const cs = String(cookieSecret || "").trim();
+  if (!keySecret || !cs) {
+    throw new Error("cookie key derivation requires secret material");
+  }
+  return hmacHex(keySecret, `sftp-admin-cookie-v2:${cs}`);
 }
 
 /**
@@ -184,14 +203,18 @@ function hexToBytes(hex) {
 }
 
 /**
- * Encrypt sensitive string with AES-256-GCM using APP_MASTER_KEY.
- * Format: aes256gcm$<nonce_b64>$<ciphertext_plus_tag_b64>
- * Decrypted in memory by Rust gateway `decrypt_aes256gcm`.
+ * Encrypt sensitive string with AES-256-GCM using APP_MASTER_KEY and mandatory AAD scoping.
+ * Format: aes256gcm2$<nonce_b64>$<ciphertext_plus_tag_b64>
+ * Decrypted in memory by Rust gateway `decrypt_aes256gcm_with_aad`.
  */
-export async function encryptAes256Gcm(plaintext, masterKeyHex) {
+export async function encryptAes256Gcm(plaintext, masterKeyHex, aad) {
   if (!plaintext) return null;
   if (!masterKeyHex) {
     throw new Error("APP_MASTER_KEY secret is not configured on Worker");
+  }
+  const aadStr = String(aad ?? "");
+  if (!aadStr) {
+    throw new Error("AES-256-GCM encryption requires a non-empty AAD scope");
   }
   const keyBytes = hexToBytes(masterKeyHex);
   const key = await crypto.subtle.importKey(
@@ -203,21 +226,48 @@ export async function encryptAes256Gcm(plaintext, masterKeyHex) {
   );
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const enc = new TextEncoder().encode(String(plaintext));
-  const buf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, enc);
-  return `aes256gcm$${toBase64(nonce)}$${toBase64(new Uint8Array(buf))}`;
+  const additionalData = new TextEncoder().encode(aadStr);
+  const buf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce, additionalData },
+    key,
+    enc
+  );
+  return `aes256gcm2$${toBase64(nonce)}$${toBase64(new Uint8Array(buf))}`;
 }
 
 /**
- * Decrypt AES-256-GCM string (`aes256gcm$<nonce_b64>$<ct_b64>`) in memory.
+ * Decrypt AES-256-GCM string in memory.
+ * - `aes256gcm2$<nonce_b64>$<ct_b64>`: requires non-empty `aad` and verifies AAD tag.
+ * - `aes256gcm$<nonce_b64>$<ct_b64>`: legacy format without AAD, ONLY accepted when `allowLegacy === true`.
  */
-export async function decryptAes256Gcm(encoded, masterKeyHex) {
-  if (!encoded || !String(encoded).startsWith("aes256gcm$")) {
+export async function decryptAes256Gcm(encoded, masterKeyHex, aad, { allowLegacy = false } = {}) {
+  if (!encoded) {
     throw new Error("unsupported encrypted secret format");
   }
+  const str = String(encoded);
+  let isV2 = false;
+  let body = "";
+  if (str.startsWith("aes256gcm2$")) {
+    isV2 = true;
+    body = str.slice("aes256gcm2$".length);
+  } else if (str.startsWith("aes256gcm$")) {
+    if (!allowLegacy) {
+      throw new Error("legacy unscoped aes256gcm payload rejected");
+    }
+    body = str.slice("aes256gcm$".length);
+  } else {
+    throw new Error("unsupported encrypted secret format");
+  }
+
   if (!masterKeyHex) {
     throw new Error("APP_MASTER_KEY secret is not configured on Worker");
   }
-  const parts = String(encoded).slice("aes256gcm$".length).split("$");
+  const aadStr = String(aad ?? "");
+  if (isV2 && !aadStr) {
+    throw new Error("aes256gcm2 decryption requires a non-empty AAD scope");
+  }
+
+  const parts = body.split("$");
   if (parts.length !== 2) throw new Error("malformed aes256gcm payload");
   const nonce = base64ToBytes(parts[0]);
   const ct = base64ToBytes(parts[1]);
@@ -230,7 +280,10 @@ export async function decryptAes256Gcm(encoded, masterKeyHex) {
     false,
     ["decrypt"]
   );
-  const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, ct);
+  const alg = isV2
+    ? { name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode(aadStr) }
+    : { name: "AES-GCM", iv: nonce };
+  const plainBuf = await crypto.subtle.decrypt(alg, key, ct);
   return new TextDecoder().decode(plainBuf);
 }
 

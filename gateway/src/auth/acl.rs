@@ -50,12 +50,30 @@ pub struct ResolvedPath {
     pub s3_key: String,
 }
 
+/// Validate an S3 prefix against path traversal (`..` segment), backslashes,
+/// control characters, or empty/root normalization.
+fn is_valid_s3_prefix(raw: &str) -> bool {
+    if raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if raw.trim().split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    !normalize_s3_prefix(raw).is_empty()
+}
+
 /// Find the longest matching PathRule for `virtual_path` and verify `required` permission.
 pub fn resolve_path(
     user: &UserAccount,
     raw_path: &str,
     required: Permission,
 ) -> Result<ResolvedPath, AclError> {
+    if raw_path.chars().any(|c| c.is_control()) {
+        return Err(AclError::PermissionDenied(
+            "path contains control characters".to_string(),
+        ));
+    }
+
     let norm = normalize_virtual_path(raw_path);
 
     let mut best: Option<(&PathRule, String, String)> = None;
@@ -88,6 +106,10 @@ pub fn resolve_path(
             "{} requires {:?}",
             norm, required
         )));
+    }
+
+    if !is_valid_s3_prefix(&rule.s3_prefix) {
+        return Err(AclError::PermissionDenied("invalid s3_prefix".to_string()));
     }
 
     let prefix = normalize_s3_prefix(&rule.s3_prefix);
@@ -270,5 +292,59 @@ mod tests {
         assert!(glob_match("*.csv", "orders_2026.csv"));
         assert!(!glob_match("*.csv", "orders.tmp"));
         assert!(glob_match("order_??.txt", "order_01.txt"));
+    }
+
+    #[test]
+    fn test_rejects_invalid_s3_prefix() {
+        for bad_prefix in ["", "   ", "/", "///", "..", "partners/../other", "partners\\a\\inbox"]
+        {
+            let mut user = sample_user();
+            user.path_rules = vec![PathRule {
+                virtual_path: "/inbox".into(),
+                s3_prefix: bad_prefix.into(),
+                permissions: [Permission::List, Permission::Read, Permission::Write]
+                    .into_iter()
+                    .collect(),
+            }];
+            let err = resolve_path(&user, "/inbox/order.csv", Permission::Read)
+                .expect_err(&format!("s3_prefix {:?} must be rejected", bad_prefix));
+            assert!(
+                matches!(err, AclError::PermissionDenied(ref m) if m == "invalid s3_prefix"),
+                "unexpected error for {:?}: {:?}",
+                bad_prefix,
+                err
+            );
+        }
+
+        // Prefix containing ".." inside a normal segment name (not a ".." path segment) is valid
+        let mut user = sample_user();
+        user.path_rules = vec![PathRule {
+            virtual_path: "/inbox".into(),
+            s3_prefix: "partners/v1..v2/inbox".into(),
+            permissions: [Permission::Read].into_iter().collect(),
+        }];
+        let res = resolve_path(&user, "/inbox/file.txt", Permission::Read).unwrap();
+        assert_eq!(res.s3_key, "partners/v1..v2/inbox/file.txt");
+    }
+
+    #[test]
+    fn test_rejects_control_characters_in_raw_path() {
+        let user = sample_user();
+        for bad_path in [
+            "/inbox/file\0.csv",
+            "/inbox/file\r.csv",
+            "/inbox/file\n.csv",
+            "/inbox/\x1b[31mred.csv",
+            "/inbox/\x7f.csv",
+        ] {
+            let err = resolve_path(&user, bad_path, Permission::Write)
+                .expect_err(&format!("path {:?} must be rejected", bad_path));
+            assert!(
+                matches!(err, AclError::PermissionDenied(_)),
+                "unexpected error for {:?}: {:?}",
+                bad_path,
+                err
+            );
+        }
     }
 }

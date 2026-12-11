@@ -65,6 +65,23 @@ impl AuthService {
         self.ban_guard.is_banned(ip)
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_user(&self, user: UserAccount) {
+        if let Ok(mut guard) = self.users.write() {
+            guard.insert(user.username.clone(), user);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ban_test_ip(&self, ip: IpAddr) {
+        self.ban_guard.sync_from_db(vec![crate::db::models::IpBanRecord {
+            ip: ip.to_string(),
+            fail_count: 5,
+            strike_level: 1,
+            banned_until: -1,
+        }]);
+    }
+
     pub fn record_webhook_unauthorized(&self, ip: IpAddr) {
         self.record_auth_failure(Protocol::Sftp, "webhook", "unauthorized reload attempt", Some(ip));
     }

@@ -171,13 +171,16 @@ impl XsqldClient {
         })
     }
 
-    fn decrypt_if_needed(&self, val: Option<String>) -> Result<Option<String>> {
+    fn decrypt_target_secret(&self, val: Option<String>, aad: &str) -> Result<Option<String>> {
         match val {
-            Some(s) if s.starts_with("aes256gcm$") => {
+            Some(s) if s.starts_with("aes256gcm$") => Err(anyhow!(
+                "legacy unscoped secret format rejected; re-save target credentials in Admin Console to upgrade to AAD-bound encryption"
+            )),
+            Some(s) if s.starts_with("aes256gcm2$") => {
                 let mk = self.master_key.as_deref().ok_or_else(|| {
                     anyhow!("encrypted target secret found but APP_MASTER_KEY is not set")
                 })?;
-                Ok(Some(decrypt_aes256gcm(&s, mk)?))
+                Ok(Some(decrypt_aes256gcm_scoped(&s, mk, aad, false)?))
             }
             other => Ok(other),
         }
@@ -397,22 +400,31 @@ impl XsqldClient {
         Ok(affected)
     }
 
-    pub async fn touch_running_job(&self, job_id: &str) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
-        self.query(
-            "UPDATE delivery_jobs SET updated_at = ? WHERE id = ? AND status = 'running'",
-            vec![HranaArg::int(now), HranaArg::uuid_blob(job_id)?],
-            true,
-        )
-        .await?;
-        Ok(())
+    pub async fn touch_running_job(
+        &self,
+        job_id: &str,
+        expected_updated_at: i64,
+        new_updated_at: i64,
+    ) -> Result<bool> {
+        let (_, affected) = self
+            .query(
+                "UPDATE delivery_jobs SET updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
+                vec![
+                    HranaArg::int(new_updated_at),
+                    HranaArg::uuid_blob(job_id)?,
+                    HranaArg::int(expected_updated_at),
+                ],
+                true,
+            )
+            .await?;
+        Ok(affected == 1)
     }
 
     pub async fn claim_due_jobs(&self, limit: i64) -> Result<Vec<DeliveryJob>> {
         let now = Utc::now().timestamp_millis();
         let (rows, _) = self
             .query(
-                "SELECT id, target_id, source_s3_key, remote_filename, remote_subpath, retry_count, max_retries
+                "SELECT id, target_id, source_s3_key, remote_filename, remote_subpath, retry_count, max_retries, updated_at
                  FROM delivery_jobs
                  WHERE status = 'pending' AND next_retry_at <= ?
                  ORDER BY next_retry_at ASC
@@ -425,6 +437,8 @@ impl XsqldClient {
         let mut claimed = Vec::new();
         for r in rows {
             let id = col_str(&r, "id");
+            let prev_updated_at = col_i64(&r, "updated_at");
+            let lease_ts = Utc::now().timestamp_millis().max(prev_updated_at + 1);
             let id_arg = match HranaArg::uuid_blob(&id) {
                 Ok(a) => a,
                 Err(e) => {
@@ -435,7 +449,7 @@ impl XsqldClient {
             let affected = match self
                 .query(
                     "UPDATE delivery_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'pending'",
-                    vec![HranaArg::int(now), id_arg],
+                    vec![HranaArg::int(lease_ts), id_arg],
                     true,
                 )
                 .await
@@ -460,6 +474,7 @@ impl XsqldClient {
                     remote_subpath: col_str(&r, "remote_subpath"),
                     retry_count: col_i64(&r, "retry_count"),
                     max_retries: col_i64(&r, "max_retries"),
+                    lease_updated_at: lease_ts,
                 });
             }
         }
@@ -467,11 +482,14 @@ impl XsqldClient {
     }
 
     pub async fn get_delivery_target(&self, target_id: &str) -> Result<Option<DeliveryTarget>> {
+        let canonical_target_id = Uuid::parse_str(target_id.trim())
+            .with_context(|| format!("invalid delivery target UUID: {target_id}"))?
+            .to_string();
         let (rows, _) = self
             .query(
                 "SELECT name, protocol, host, port, username, password, ssh_private_key, ssh_host_key_fingerprint, remote_dir, use_temp_suffix, enabled
                  FROM delivery_targets WHERE id = ? LIMIT 1",
-                vec![HranaArg::uuid_blob(target_id)?],
+                vec![HranaArg::uuid_blob(&canonical_target_id)?],
                 true,
             )
             .await?;
@@ -481,9 +499,16 @@ impl XsqldClient {
         };
 
         let proto = Protocol::parse(&col_str(r, "protocol")).unwrap_or(Protocol::Sftp);
-        let password = self.decrypt_if_needed(col_opt_str(r, "password").filter(|s| !s.is_empty()))?;
-        let ssh_private_key =
-            self.decrypt_if_needed(col_opt_str(r, "ssh_private_key").filter(|s| !s.is_empty()))?;
+        let password_aad = format!("delivery_targets:{canonical_target_id}:password");
+        let ssh_key_aad = format!("delivery_targets:{canonical_target_id}:ssh_private_key");
+        let password = self.decrypt_target_secret(
+            col_opt_str(r, "password").filter(|s| !s.is_empty()),
+            &password_aad,
+        )?;
+        let ssh_private_key = self.decrypt_target_secret(
+            col_opt_str(r, "ssh_private_key").filter(|s| !s.is_empty()),
+            &ssh_key_aad,
+        )?;
 
         Ok(Some(DeliveryTarget {
             name: col_str(r, "name"),
@@ -500,39 +525,51 @@ impl XsqldClient {
         }))
     }
 
-    pub async fn mark_job_success(&self, job_id: &str) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
-        self.query(
-            "UPDATE delivery_jobs SET status = 'success', last_error = '', updated_at = ?, finished_at = ? WHERE id = ?",
-            vec![HranaArg::int(now), HranaArg::int(now), HranaArg::uuid_blob(job_id)?],
-            true,
-        )
-        .await?;
-        Ok(())
+    pub async fn mark_job_success(
+        &self,
+        job_id: &str,
+        expected_updated_at: i64,
+    ) -> Result<bool> {
+        let now = Utc::now().timestamp_millis().max(expected_updated_at + 1);
+        let (_, affected) = self
+            .query(
+                "UPDATE delivery_jobs SET status = 'success', last_error = '', updated_at = ?, finished_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
+                vec![
+                    HranaArg::int(now),
+                    HranaArg::int(now),
+                    HranaArg::uuid_blob(job_id)?,
+                    HranaArg::int(expected_updated_at),
+                ],
+                true,
+            )
+            .await?;
+        Ok(affected == 1)
     }
 
     pub async fn mark_job_retry_or_failed(
         &self,
         job_id: &str,
+        expected_updated_at: i64,
         retry_count: i64,
         max_retries: i64,
         err_msg: &str,
-    ) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
+    ) -> Result<bool> {
+        let now = Utc::now().timestamp_millis().max(expected_updated_at + 1);
         let next_retry = retry_count + 1;
-        if next_retry >= max_retries {
+        let (_, affected) = if next_retry >= max_retries {
             self.query(
-                "UPDATE delivery_jobs SET status = 'failed', retry_count = ?, last_error = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+                "UPDATE delivery_jobs SET status = 'failed', retry_count = ?, last_error = ?, updated_at = ?, finished_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
                 vec![
                     HranaArg::int(next_retry),
                     HranaArg::text(err_msg),
                     HranaArg::int(now),
                     HranaArg::int(now),
                     HranaArg::uuid_blob(job_id)?,
+                    HranaArg::int(expected_updated_at),
                 ],
                 true,
             )
-            .await?;
+            .await?
         } else {
             let delay_secs = match next_retry {
                 1 => 10,
@@ -543,32 +580,34 @@ impl XsqldClient {
             };
             let next_at = now + delay_secs * 1000;
             self.query(
-                "UPDATE delivery_jobs SET status = 'pending', retry_count = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                "UPDATE delivery_jobs SET status = 'pending', retry_count = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?",
                 vec![
                     HranaArg::int(next_retry),
                     HranaArg::int(next_at),
                     HranaArg::text(err_msg),
                     HranaArg::int(now),
                     HranaArg::uuid_blob(job_id)?,
+                    HranaArg::int(expected_updated_at),
                 ],
                 true,
             )
-            .await?;
-        }
-        Ok(())
+            .await?
+        };
+        Ok(affected == 1)
     }
 
     // ---------------- Pull Schedules ----------------
 
-    pub async fn claim_due_pull_schedules(&self) -> Result<Vec<PullSchedule>> {
+    pub async fn claim_due_pull_schedules(&self, limit: i64) -> Result<Vec<PullSchedule>> {
         let now = Utc::now().timestamp_millis();
+        let effective_limit = limit.max(1);
         let (rows, _) = self
             .query(
                 "SELECT id, name, target_id, remote_dir, filename_glob, s3_prefix, interval_secs, delete_after_pull
                  FROM pull_schedules
                  WHERE enabled = 1 AND next_run_at <= ?
-                 ORDER BY next_run_at ASC LIMIT 10",
-                vec![HranaArg::int(now)],
+                 ORDER BY next_run_at ASC LIMIT ?",
+                vec![HranaArg::int(now), HranaArg::int(effective_limit)],
                 true,
             )
             .await?;
@@ -621,6 +660,7 @@ impl XsqldClient {
                     s3_prefix: col_str(r, "s3_prefix"),
                     interval_secs,
                     delete_after_pull: col_i64(r, "delete_after_pull") != 0,
+                    claimed_lease_until: lease_until,
                 });
             }
         }
@@ -676,15 +716,17 @@ impl XsqldClient {
     pub async fn mark_pull_schedule_result(
         &self,
         schedule_id: &str,
+        claimed_lease_until: i64,
         interval_secs: i64,
         last_error: &str,
     ) -> Result<()> {
         let now = Utc::now().timestamp_millis();
         let next_run = now + interval_secs.max(30) * 1000;
         self.query(
-            "UPDATE pull_schedules SET last_run_at = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            "UPDATE pull_schedules SET last_run_at = ?, next_run_at = CASE WHEN next_run_at = ? THEN ? ELSE next_run_at END, last_error = ?, updated_at = ? WHERE id = ?",
             vec![
                 HranaArg::int(now),
+                HranaArg::int(claimed_lease_until),
                 HranaArg::int(next_run),
                 HranaArg::text(last_error),
                 HranaArg::int(now),
@@ -785,7 +827,8 @@ impl XsqldClient {
             return Ok(None);
         };
         let ct = col_str(row, "ciphertext");
-        let plaintext = decrypt_aes256gcm(&ct, master_key_hex)?;
+        let aad = format!("app_secrets:{key}");
+        let plaintext = decrypt_aes256gcm_scoped(&ct, master_key_hex, &aad, true)?;
         Ok(Some(plaintext))
     }
 
@@ -832,13 +875,32 @@ impl XsqldClient {
     }
 }
 
-pub fn decrypt_aes256gcm(encoded: &str, master_key_hex: &str) -> Result<String> {
-    use aes_gcm::aead::{Aead, KeyInit};
+pub fn decrypt_aes256gcm_scoped(
+    encoded: &str,
+    master_key_hex: &str,
+    aad: &str,
+    allow_legacy: bool,
+) -> Result<String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
 
-    let rest = encoded
-        .strip_prefix("aes256gcm$")
-        .ok_or_else(|| anyhow!("unsupported secret cipher format"))?;
+    let (is_v2, rest) = if let Some(rest) = encoded.strip_prefix("aes256gcm2$") {
+        (true, rest)
+    } else if let Some(rest) = encoded.strip_prefix("aes256gcm$") {
+        if !allow_legacy {
+            return Err(anyhow!(
+                "legacy unscoped secret format rejected; re-save target credentials in Admin Console to upgrade to AAD-bound encryption"
+            ));
+        }
+        tracing::warn!(
+            aad = %aad,
+            "decrypting legacy unscoped aes256gcm$ secret; re-save in Admin Console to upgrade to AAD-bound aes256gcm2$ encryption"
+        );
+        (false, rest)
+    } else {
+        return Err(anyhow!("unsupported secret cipher format"));
+    };
+
     let parts: Vec<&str> = rest.split('$').collect();
     if parts.len() != 2 {
         return Err(anyhow!("malformed aes256gcm payload"));
@@ -860,8 +922,162 @@ pub fn decrypt_aes256gcm(encoded: &str, master_key_hex: &str) -> Result<String> 
     let cipher =
         Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| anyhow!("invalid AES key: {e}"))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let pt = cipher
-        .decrypt(nonce, ct_bytes.as_ref())
-        .map_err(|_| anyhow!("AES-256-GCM decryption failed (wrong APP_MASTER_KEY or corrupted data)"))?;
+    let pt = if is_v2 {
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ct_bytes.as_ref(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "AES-256-GCM decryption failed (wrong APP_MASTER_KEY, mismatched AAD scope, or corrupted data)"
+                )
+            })?
+    } else {
+        cipher
+            .decrypt(nonce, ct_bytes.as_ref())
+            .map_err(|_| {
+                anyhow!("AES-256-GCM decryption failed (wrong APP_MASTER_KEY or corrupted data)")
+            })?
+    };
     String::from_utf8(pt).context("decrypted secret is not valid UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    const TEST_KEY_HEX: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn encrypt_v2(plaintext: &str, key_hex: &str, aad: &str, pad_b64: bool) -> String {
+        let key_bytes = hex::decode(key_hex).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&key_bytes).unwrap();
+        let nonce_bytes = [7u8; 12];
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .unwrap();
+        if pad_b64 {
+            format!("aes256gcm2${}${}", B64.encode(nonce_bytes), B64.encode(ct))
+        } else {
+            format!(
+                "aes256gcm2${}${}",
+                B64_NO_PAD.encode(nonce_bytes),
+                B64_NO_PAD.encode(ct)
+            )
+        }
+    }
+
+    fn encrypt_legacy(plaintext: &str, key_hex: &str) -> String {
+        let key_bytes = hex::decode(key_hex).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&key_bytes).unwrap();
+        let nonce_bytes = [9u8; 12];
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher.encrypt(nonce, plaintext.as_bytes()).unwrap();
+        format!("aes256gcm${}${}", B64.encode(nonce_bytes), B64.encode(ct))
+    }
+
+    #[test]
+    fn test_aes256gcm2_decrypts_with_matching_aad() {
+        let aad = "delivery_targets:01950000-0000-7000-8000-000000000001:password";
+        for padded in [true, false] {
+            let ct = encrypt_v2("super-secret-password", TEST_KEY_HEX, aad, padded);
+            let pt = decrypt_aes256gcm_scoped(&ct, TEST_KEY_HEX, aad, false).unwrap();
+            assert_eq!(pt, "super-secret-password");
+        }
+
+        let secret_aad = "app_secrets:s3_credentials";
+        let secret_ct = encrypt_v2("{\"access_key\":\"abc\"}", TEST_KEY_HEX, secret_aad, true);
+        let secret_pt =
+            decrypt_aes256gcm_scoped(&secret_ct, TEST_KEY_HEX, secret_aad, true).unwrap();
+        assert_eq!(secret_pt, "{\"access_key\":\"abc\"}");
+    }
+
+    #[test]
+    fn test_aes256gcm2_rejects_wrong_table_row_or_column_aad() {
+        let app_ct = encrypt_v2(
+            "s3-secret-json",
+            TEST_KEY_HEX,
+            "app_secrets:s3_credentials",
+            true,
+        );
+        // Cross-table replay into delivery_targets must fail
+        assert!(decrypt_aes256gcm_scoped(
+            &app_ct,
+            TEST_KEY_HEX,
+            "delivery_targets:01950000-0000-7000-8000-000000000001:password",
+            false
+        )
+        .is_err());
+
+        let target_ct = encrypt_v2(
+            "target-pw",
+            TEST_KEY_HEX,
+            "delivery_targets:01950000-0000-7000-8000-000000000001:password",
+            true,
+        );
+        // Wrong row ID must fail
+        assert!(decrypt_aes256gcm_scoped(
+            &target_ct,
+            TEST_KEY_HEX,
+            "delivery_targets:01950000-0000-7000-8000-000000000002:password",
+            false
+        )
+        .is_err());
+        // Wrong column must fail
+        assert!(decrypt_aes256gcm_scoped(
+            &target_ct,
+            TEST_KEY_HEX,
+            "delivery_targets:01950000-0000-7000-8000-000000000001:ssh_private_key",
+            false
+        )
+        .is_err());
+        // Wrong app_secrets key must fail
+        assert!(decrypt_aes256gcm_scoped(
+            &app_ct,
+            TEST_KEY_HEX,
+            "app_secrets:admin_auth",
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_legacy_aes256gcm_rejected_when_disallowed_and_accepted_when_allowed() {
+        let legacy_ct = encrypt_legacy("legacy-secret-value", TEST_KEY_HEX);
+
+        let err = decrypt_aes256gcm_scoped(
+            &legacy_ct,
+            TEST_KEY_HEX,
+            "delivery_targets:01950000-0000-7000-8000-000000000001:password",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("legacy unscoped secret format rejected"),
+            "unexpected error: {err}"
+        );
+
+        let pt = decrypt_aes256gcm_scoped(
+            &legacy_ct,
+            TEST_KEY_HEX,
+            "app_secrets:s3_credentials",
+            true,
+        )
+        .unwrap();
+        assert_eq!(pt, "legacy-secret-value");
+    }
 }

@@ -1,7 +1,8 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::DeliveryTarget;
 use crate::delivery::net_guard::{
-    is_safe_remote_filename, resolve_and_validate_target, OutboundPolicy,
+    is_safe_remote_filename, resolve_and_validate_target, validate_remote_path_segment_list,
+    OutboundPolicy,
 };
 use anyhow::{anyhow, Context, Result};
 use opendal::Operator;
@@ -247,6 +248,16 @@ pub async fn push_sftp<R: AsyncRead + Unpin>(
     remote_filename: &str,
     mut reader: R,
 ) -> Result<()> {
+    if !is_safe_remote_filename(remote_filename) {
+        return Err(anyhow!(
+            "unsafe remote filename rejected for SFTP push: {remote_filename:?}"
+        ));
+    }
+    validate_remote_path_segment_list(&target.remote_dir)
+        .with_context(|| format!("invalid target remote_dir '{}'", target.remote_dir))?;
+    validate_remote_path_segment_list(remote_subpath)
+        .with_context(|| format!("invalid remote_subpath '{remote_subpath}'"))?;
+
     let sftp = connect_sftp(target, policy).await?;
 
     let dir = join_remote_dir(&target.remote_dir, remote_subpath);
@@ -259,23 +270,34 @@ pub async fn push_sftp<R: AsyncRead + Unpin>(
     };
 
     if target.use_temp_suffix {
-        let tmp_path = format!("{final_path}.part");
+        let attempt_hex = hex::encode(rand::random::<[u8; 4]>());
+        let tmp_path = format!("{final_path}.{attempt_hex}.part");
         let mut f = timeout(OP_TIMEOUT, sftp.create(&tmp_path))
             .await
             .with_context(|| format!("timed out creating remote temp file {tmp_path}"))?
             .with_context(|| format!("failed to create remote temp file {tmp_path}"))?;
-        timeout(PUSH_TRANSFER_TIMEOUT, copy_to_sftp(&mut reader, &mut f))
-            .await
-            .with_context(|| format!("SFTP upload timed out for {tmp_path}"))??;
-        timeout(OP_TIMEOUT, f.shutdown())
-            .await
-            .with_context(|| format!("timed out closing remote temp file {tmp_path}"))?
-            .with_context(|| format!("failed closing remote temp file {tmp_path}"))?;
-        let _ = timeout(OP_TIMEOUT, sftp.remove_file(&final_path)).await;
-        timeout(OP_TIMEOUT, sftp.rename(&tmp_path, &final_path))
-            .await
-            .with_context(|| format!("timed out renaming {tmp_path} -> {final_path}"))?
-            .with_context(|| format!("failed to rename {tmp_path} -> {final_path}"))?;
+        let upload_res: Result<()> = async {
+            timeout(PUSH_TRANSFER_TIMEOUT, copy_to_sftp(&mut reader, &mut f))
+                .await
+                .with_context(|| format!("SFTP upload timed out for {tmp_path}"))??;
+            timeout(OP_TIMEOUT, f.shutdown())
+                .await
+                .with_context(|| format!("timed out closing remote temp file {tmp_path}"))?
+                .with_context(|| format!("failed closing remote temp file {tmp_path}"))?;
+            drop(f);
+            let _ = timeout(OP_TIMEOUT, sftp.remove_file(&final_path)).await;
+            timeout(OP_TIMEOUT, sftp.rename(&tmp_path, &final_path))
+                .await
+                .with_context(|| format!("timed out renaming {tmp_path} -> {final_path}"))?
+                .with_context(|| format!("failed to rename {tmp_path} -> {final_path}"))?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = upload_res {
+            let _ = timeout(OP_TIMEOUT, sftp.remove_file(&tmp_path)).await;
+            let _ = timeout(CLOSE_TIMEOUT, sftp.close()).await;
+            return Err(e);
+        }
     } else {
         let mut f = timeout(OP_TIMEOUT, sftp.create(&final_path))
             .await
@@ -383,25 +405,47 @@ where
             .with_context(|| format!("timed out opening remote SFTP file {remote_path}"))?
             .with_context(|| format!("failed to open remote file {remote_path}"))?;
         let mut writer = op.writer(&s3_key).await?;
-        let mut total = 0u64;
-        loop {
-            let n = timeout(CHUNK_TIMEOUT, f.read(&mut chunk))
-                .await
-                .with_context(|| format!("timed out reading remote SFTP file {remote_path}"))?
-                .with_context(|| format!("failed reading remote SFTP file {remote_path}"))?;
-            if n == 0 {
-                break;
+        let transfer_res: Result<u64> = async {
+            let mut total = 0u64;
+            loop {
+                let n = timeout(CHUNK_TIMEOUT, f.read(&mut chunk))
+                    .await
+                    .with_context(|| format!("timed out reading remote SFTP file {remote_path}"))?
+                    .with_context(|| format!("failed reading remote SFTP file {remote_path}"))?;
+                if n == 0 {
+                    break;
+                }
+                timeout(CHUNK_TIMEOUT, writer.write(chunk[..n].to_vec()))
+                    .await
+                    .with_context(|| format!("timed out writing pulled S3 object {s3_key}"))?
+                    .with_context(|| format!("failed writing pulled S3 object {s3_key}"))?;
+                total += n as u64;
             }
-            timeout(CHUNK_TIMEOUT, writer.write(chunk[..n].to_vec()))
-                .await
-                .with_context(|| format!("timed out writing pulled S3 object {s3_key}"))?
-                .with_context(|| format!("failed writing pulled S3 object {s3_key}"))?;
-            total += n as u64;
+            if total != size {
+                return Err(anyhow!(
+                    "SFTP transfer size mismatch for {remote_path}: expected {size} bytes, got {total} bytes"
+                ));
+            }
+            Ok(total)
         }
-        timeout(CHUNK_TIMEOUT, writer.close())
+        .await;
+
+        let total = match transfer_res {
+            Ok(total) => total,
+            Err(e) => {
+                let _ = timeout(OP_TIMEOUT, writer.abort()).await;
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = timeout(CHUNK_TIMEOUT, writer.close())
             .await
-            .with_context(|| format!("timed out finalizing pulled S3 object {s3_key}"))?
-            .with_context(|| format!("failed finalizing pulled S3 object {s3_key}"))?;
+            .with_context(|| format!("timed out finalizing pulled S3 object {s3_key}"))
+            .and_then(|r| r.with_context(|| format!("failed finalizing pulled S3 object {s3_key}")))
+        {
+            let _ = timeout(OP_TIMEOUT, writer.abort()).await;
+            return Err(e);
+        }
 
         on_pulled(PulledFileRecord {
             remote_path: remote_path.clone(),

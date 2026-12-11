@@ -6,10 +6,8 @@ use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey};
-use russh::server::{
-    Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Server as _, Session, VerifiedPublicKey,
-};
-use russh::{Channel, ChannelId};
+use russh::server::{Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId, ChannelOpenFailure};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
     Version,
@@ -17,8 +15,86 @@ use russh_sftp::protocol::{
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const MAX_SFTP_CONNS: usize = 256;
+const MAX_SFTP_CONNS_PER_IP: usize = 32;
+const MAX_CHANNELS_PER_SESSION: usize = 4;
+
+#[derive(Clone)]
+struct ConnectionLimiter {
+    global: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+struct ConnectionGuard {
+    _global_permit: OwnedSemaphorePermit,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.per_ip.lock() {
+            if let Some(count) = map.get_mut(&self.ip) {
+                if *count <= 1 {
+                    map.remove(&self.ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+impl ConnectionLimiter {
+    fn new(max_global: usize, max_per_ip: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(max_global)),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip,
+        }
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionGuard> {
+        let global_permit = self.global.clone().try_acquire_owned().ok()?;
+        let mut map = self.per_ip.lock().ok()?;
+        let current = map.get(&ip).copied().unwrap_or(0);
+        if current >= self.max_per_ip {
+            return None;
+        }
+        map.insert(ip, current + 1);
+        Some(ConnectionGuard {
+            _global_permit: global_permit,
+            per_ip: self.per_ip.clone(),
+            ip,
+        })
+    }
+}
+
+struct SubsystemPermit(Arc<AtomicUsize>);
+
+impl SubsystemPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self(counter.clone()))
+    }
+}
+
+impl Drop for SubsystemPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub async fn run_sftp_server(
     cfg: SftpConfig,
@@ -35,13 +111,61 @@ pub async fn run_sftp_server(
         ..Default::default()
     });
 
-    let mut server = SshServer { auth, vfs };
-    tracing::info!(addr = %cfg.listen_addr, "starting SFTP server");
-    server
-        .run_on_address(russh_cfg, cfg.listen_addr.as_str())
+    let listener = TcpListener::bind(&cfg.listen_addr)
         .await
-        .context("SFTP server exited with error")?;
-    Ok(())
+        .with_context(|| format!("failed to bind SFTP listener on {}", cfg.listen_addr))?;
+    let limiter = ConnectionLimiter::new(MAX_SFTP_CONNS, MAX_SFTP_CONNS_PER_IP);
+
+    tracing::info!(
+        addr = %cfg.listen_addr,
+        max_conns = MAX_SFTP_CONNS,
+        max_conns_per_ip = MAX_SFTP_CONNS_PER_IP,
+        "starting SFTP server"
+    );
+
+    loop {
+        let (stream, peer_addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(error = %e, "SFTP accept error");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+
+        let peer_ip = peer_addr.ip();
+        if auth.is_ip_banned(peer_ip) {
+            tracing::debug!(%peer_ip, "rejected banned IP before SSH handshake");
+            drop(stream);
+            continue;
+        }
+
+        let Some(conn_guard) = limiter.try_acquire(peer_ip) else {
+            tracing::warn!(%peer_ip, "rejected SFTP connection: connection limit reached");
+            drop(stream);
+            continue;
+        };
+
+        let russh_cfg = russh_cfg.clone();
+        let handler = SshSessionHandler::new(auth.clone(), vfs.clone(), Some(peer_addr));
+
+        tokio::spawn(async move {
+            let _guard = conn_guard;
+            if russh_cfg.nodelay {
+                let _ = stream.set_nodelay(true);
+            }
+            match russh::server::run_stream(russh_cfg, stream, handler).await {
+                Ok(session) => {
+                    if let Err(e) = session.await {
+                        tracing::debug!(error = %e, %peer_addr, "SFTP session ended with error");
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, %peer_addr, "SFTP handshake failed");
+                }
+            }
+        });
+    }
 }
 
 fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
@@ -67,32 +191,26 @@ fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
     Ok(key)
 }
 
-#[derive(Clone)]
-struct SshServer {
-    auth: AuthService,
-    vfs: VirtualFs,
-}
-
-impl russh::server::Server for SshServer {
-    type Handler = SshSessionHandler;
-
-    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
-        SshSessionHandler {
-            auth: self.auth.clone(),
-            vfs: self.vfs.clone(),
-            peer_addr,
-            user: None,
-            channels: HashMap::new(),
-        }
-    }
-}
-
 struct SshSessionHandler {
     auth: AuthService,
     vfs: VirtualFs,
     peer_addr: Option<SocketAddr>,
     user: Option<UserAccount>,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    active_subsystems: Arc<AtomicUsize>,
+}
+
+impl SshSessionHandler {
+    fn new(auth: AuthService, vfs: VirtualFs, peer_addr: Option<SocketAddr>) -> Self {
+        Self {
+            auth,
+            vfs,
+            peer_addr,
+            user: None,
+            channels: HashMap::new(),
+            active_subsystems: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 impl russh::server::Handler for SshSessionHandler {
@@ -161,8 +279,27 @@ impl russh::server::Handler for SshSessionHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let open_count = self.channels.len() + self.active_subsystems.load(Ordering::SeqCst);
+        if open_count >= MAX_CHANNELS_PER_SESSION {
+            tracing::warn!(
+                peer = ?self.peer_addr,
+                limit = MAX_CHANNELS_PER_SESSION,
+                "SFTP SSH session exceeded max concurrent channels"
+            );
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
         Ok(())
     }
 
@@ -171,6 +308,7 @@ impl russh::server::Handler for SshSessionHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
         session.close(channel)?;
         Ok(())
     }
@@ -191,6 +329,23 @@ impl russh::server::Handler for SshSessionHandler {
             return Ok(());
         };
 
+        if !self.channels.contains_key(&channel_id) {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+
+        let Some(subsystem_permit) =
+            SubsystemPermit::try_acquire(&self.active_subsystems, MAX_CHANNELS_PER_SESSION)
+        else {
+            tracing::warn!(
+                username = %user.username,
+                limit = MAX_CHANNELS_PER_SESSION,
+                "SFTP SSH session exceeded max active SFTP subsystems"
+            );
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+
         let Some(channel) = self.channels.remove(&channel_id) else {
             session.channel_failure(channel_id)?;
             return Ok(());
@@ -198,8 +353,13 @@ impl russh::server::Handler for SshSessionHandler {
 
         session.channel_success(channel_id)?;
         let peer_ip = self.peer_addr.map(|a| a.ip());
-        let sftp_handler =
-            SftpSessionHandler::new(self.auth.clone(), user.username, peer_ip, self.vfs.clone());
+        let sftp_handler = SftpSessionHandler::new(
+            self.auth.clone(),
+            user.username,
+            peer_ip,
+            self.vfs.clone(),
+            subsystem_permit,
+        );
         russh_sftp::server::run(channel.into_stream(), sftp_handler).await;
         Ok(())
     }
@@ -231,6 +391,7 @@ enum OpenHandle {
 
 const MAX_OPEN_HANDLES: usize = 64;
 const READDIR_PAGE_SIZE: usize = 128;
+const MAX_SFTP_READ_LEN: u64 = 256 * 1024;
 const READ_AHEAD_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 
 struct SftpSessionHandler {
@@ -241,10 +402,42 @@ struct SftpSessionHandler {
     vfs: VirtualFs,
     next_handle_id: u64,
     handles: HashMap<SftpHandle, OpenHandle>,
+    _subsystem_permit: SubsystemPermit,
+}
+
+impl Drop for SftpSessionHandler {
+    fn drop(&mut self) {
+        for (_, handle) in self.handles.drain() {
+            if let OpenHandle::Writer {
+                writer: Some(mut w),
+                virtual_path,
+                ..
+            } = handle
+            {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        if let Err(e) = w.abort().await {
+                            tracing::warn!(
+                                error = %e,
+                                path = %virtual_path,
+                                "failed to abort orphaned SFTP multipart upload on disconnect"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl SftpSessionHandler {
-    fn new(auth: AuthService, username: String, peer_ip: Option<IpAddr>, vfs: VirtualFs) -> Self {
+    fn new(
+        auth: AuthService,
+        username: String,
+        peer_ip: Option<IpAddr>,
+        vfs: VirtualFs,
+        subsystem_permit: SubsystemPermit,
+    ) -> Self {
         let remote_ip = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
         Self {
             auth,
@@ -254,6 +447,7 @@ impl SftpSessionHandler {
             vfs,
             next_handle_id: 1,
             handles: HashMap::new(),
+            _subsystem_permit: subsystem_permit,
         }
     }
 
@@ -531,11 +725,12 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
             });
         }
 
-        let end = offset.saturating_add(len as u64).min(*size);
+        let req_len = (len as u64).min(MAX_SFTP_READ_LEN);
+        let end = offset.saturating_add(req_len).min(*size);
         let buf_end = buf_start.saturating_add(buf.len() as u64);
 
         if offset < *buf_start || end > buf_end {
-            let fetch_len = (len as u64).max(READ_AHEAD_CHUNK_SIZE);
+            let fetch_len = READ_AHEAD_CHUNK_SIZE;
             let fetch_end = offset.saturating_add(fetch_len).min(*size);
             let fetched = reader
                 .read(offset..fetch_end)
@@ -816,5 +1011,135 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
             error_message: "Ok".to_string(),
             language_tag: "en-US".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::models::PathRule;
+    use crate::db::XsqldClient;
+    use opendal::Operator;
+    use russh_sftp::server::Handler as SftpHandler;
+    use std::collections::HashSet;
+    use tokio::sync::Notify;
+
+    #[test]
+    fn test_connection_limiter_global_and_per_ip_caps() {
+        let limiter = ConnectionLimiter::new(3, 2);
+        let ip_a: IpAddr = "192.0.2.1".parse().unwrap();
+        let ip_b: IpAddr = "192.0.2.2".parse().unwrap();
+
+        let g1 = limiter.try_acquire(ip_a).expect("1st from ip_a");
+        let g2 = limiter.try_acquire(ip_a).expect("2nd from ip_a");
+        assert!(limiter.try_acquire(ip_a).is_none(), "3rd from ip_a hits per-IP cap");
+
+        let g3 = limiter.try_acquire(ip_b).expect("1st from ip_b");
+        assert!(limiter.try_acquire(ip_b).is_none(), "4th total hits global cap");
+
+        drop(g1);
+        let g4 = limiter.try_acquire(ip_b).expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
+        drop(g4);
+
+        assert!(limiter.per_ip.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_subsystem_permit_cap_and_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CHANNELS_PER_SESSION {
+            permits.push(
+                SubsystemPermit::try_acquire(&counter, MAX_CHANNELS_PER_SESSION)
+                    .expect("within cap"),
+            );
+        }
+        assert!(SubsystemPermit::try_acquire(&counter, MAX_CHANNELS_PER_SESSION).is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), MAX_CHANNELS_PER_SESSION);
+
+        permits.pop();
+        assert_eq!(counter.load(Ordering::SeqCst), MAX_CHANNELS_PER_SESSION - 1);
+        let p = SubsystemPermit::try_acquire(&counter, MAX_CHANNELS_PER_SESSION)
+            .expect("slot freed on drop");
+        drop(p);
+        drop(permits);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_sftp_read_clamps_huge_length_and_drop_aborts_writer() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        // Store a 3 MiB object (> READ_AHEAD_CHUNK_SIZE of 2 MiB)
+        let payload = vec![b'Z'; 3 * 1024 * 1024];
+        op.write("partners/a/outbox/big.bin", payload).await.unwrap();
+
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let user = UserAccount {
+            id: "u-sftp-1".into(),
+            username: "partner_a".into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Sftp]),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![PathRule {
+                virtual_path: "/outbox".into(),
+                s3_prefix: "partners/a/outbox".into(),
+                permissions: HashSet::from([Permission::List, Permission::Read, Permission::Write]),
+            }],
+        };
+        auth.insert_test_user(user);
+
+        let vfs = VirtualFs::new(op, db, Arc::new(Notify::new()));
+        let active_subsystems = Arc::new(AtomicUsize::new(0));
+        let permit = SubsystemPermit::try_acquire(&active_subsystems, MAX_CHANNELS_PER_SESSION)
+            .expect("acquire permit");
+
+        let mut handler = SftpSessionHandler::new(
+            auth,
+            "partner_a".into(),
+            Some("198.51.100.10".parse().unwrap()),
+            vfs,
+            permit,
+        );
+
+        let open_res = handler
+            .open(1, "/outbox/big.bin".into(), OpenFlags::READ, FileAttributes::default())
+            .await
+            .unwrap();
+        let read_res = handler
+            .read(2, open_res.handle.clone(), 0, u32::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!(read_res.data.len(), MAX_SFTP_READ_LEN as usize);
+        if let Some(OpenHandle::Reader { buf, .. }) = handler.handles.get(&open_res.handle) {
+            assert_eq!(buf.len(), READ_AHEAD_CHUNK_SIZE as usize);
+        } else {
+            panic!("expected Reader handle");
+        }
+
+        // Open a writer handle and drop the handler abruptly without closing
+        let write_handle = handler
+            .open(
+                3,
+                "/outbox/aborted.bin".into(),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                FileAttributes::default(),
+            )
+            .await
+            .unwrap();
+        handler
+            .write(4, write_handle.handle, 0, vec![1, 2, 3, 4])
+            .await
+            .unwrap();
+
+        drop(handler);
+        assert_eq!(active_subsystems.load(Ordering::SeqCst), 0);
+        // Yield briefly so the spawned abort task executes cleanly
+        tokio::task::yield_now().await;
     }
 }

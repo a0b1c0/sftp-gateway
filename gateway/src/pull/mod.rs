@@ -46,8 +46,10 @@ pub async fn run_pull_and_maintenance_worker(cfg: DeliveryConfig, db: XsqldClien
     });
 
     loop {
-        match db.claim_due_pull_schedules().await {
+        let mut claimed_any = false;
+        match db.claim_due_pull_schedules(1).await {
             Ok(schedules) => {
+                claimed_any = !schedules.is_empty();
                 for sched in schedules {
                     let res = match tokio::time::timeout(
                         PULL_EXECUTION_TIMEOUT,
@@ -72,7 +74,12 @@ pub async fn run_pull_and_maintenance_worker(cfg: DeliveryConfig, db: XsqldClien
                                 );
                             }
                             if let Err(e) = db
-                                .mark_pull_schedule_result(&sched.id, sched.interval_secs, "")
+                                .mark_pull_schedule_result(
+                                    &sched.id,
+                                    sched.claimed_lease_until,
+                                    sched.interval_secs,
+                                    "",
+                                )
                                 .await
                             {
                                 tracing::error!(error = %e, "failed to update pull schedule");
@@ -86,7 +93,12 @@ pub async fn run_pull_and_maintenance_worker(cfg: DeliveryConfig, db: XsqldClien
                                 "pull schedule failed"
                             );
                             if let Err(e) = db
-                                .mark_pull_schedule_result(&sched.id, sched.interval_secs, &msg)
+                                .mark_pull_schedule_result(
+                                    &sched.id,
+                                    sched.claimed_lease_until,
+                                    sched.interval_secs,
+                                    &msg,
+                                )
                                 .await
                             {
                                 tracing::error!(
@@ -115,7 +127,9 @@ pub async fn run_pull_and_maintenance_worker(cfg: DeliveryConfig, db: XsqldClien
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        if !claimed_any {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
     }
 }
 

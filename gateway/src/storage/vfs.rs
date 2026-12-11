@@ -60,6 +60,31 @@ impl VirtualFs {
         &self.db
     }
 
+    async fn peek_dir_entries(
+        &self,
+        dir_key: &str,
+        max_entries: usize,
+    ) -> Result<Vec<opendal::Entry>, VfsError> {
+        use futures::TryStreamExt;
+
+        let mut lister = match self.op.lister_with(dir_key).limit(2).await {
+            Ok(l) => l,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut entries = Vec::with_capacity(max_entries);
+        for _ in 0..max_entries {
+            match lister.try_next().await {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => break,
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(entries)
+    }
+
     pub async fn stat(&self, user: &UserAccount, raw_path: &str) -> Result<VfsMetadata, VfsError> {
         let norm = normalize_virtual_path(raw_path);
         let name = norm
@@ -102,13 +127,13 @@ impl VirtualFs {
                 modified: meta.last_modified().map(|t| t.into()),
             }),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-                // Check if it is a virtual S3 directory prefix
+                // Check if it is a virtual S3 directory prefix (bounded to at most 2 entries)
                 let dir_key = if resolved.s3_key.ends_with('/') {
                     resolved.s3_key.clone()
                 } else {
                     format!("{}/", resolved.s3_key)
                 };
-                let entries = self.op.list(&dir_key).await?;
+                let entries = self.peek_dir_entries(&dir_key, 2).await?;
                 if !entries.is_empty() {
                     Ok(VfsMetadata {
                         name,
@@ -303,11 +328,11 @@ impl VirtualFs {
         }
 
         let dir_key = format!("{}/", resolved.s3_key);
-        let entries = match self.op.list(&dir_key).await {
-            Ok(v) => v,
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let entries = self.peek_dir_entries(&dir_key, 2).await?;
+
+        if entries.is_empty() {
+            return Err(VfsError::NotFound(norm));
+        }
 
         if entries.iter().any(|e| e.path() != dir_key) {
             return Err(VfsError::DirectoryNotEmpty(resolved.virtual_path));
@@ -467,5 +492,85 @@ impl VirtualFs {
         if enqueued {
             self.delivery_notify.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::models::PathRule;
+    use std::collections::HashSet;
+
+    fn test_vfs() -> (VirtualFs, UserAccount) {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let vfs = VirtualFs::new(op, db, Arc::new(Notify::new()));
+        let user = UserAccount {
+            id: "u1".into(),
+            username: "alice".into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Sftp, Protocol::Ftps]),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![PathRule {
+                virtual_path: "/inbox".into(),
+                s3_prefix: "partners/alice/inbox".into(),
+                permissions: HashSet::from([
+                    Permission::List,
+                    Permission::Read,
+                    Permission::Write,
+                    Permission::Delete,
+                    Permission::Mkdir,
+                ]),
+            }],
+        };
+        (vfs, user)
+    }
+
+    #[tokio::test]
+    async fn test_stat_and_rmdir_bounded_listing() {
+        let (vfs, user) = test_vfs();
+
+        // Missing directory -> stat and rmdir both return NotFound
+        assert!(matches!(
+            vfs.stat(&user, "/inbox/does_not_exist").await,
+            Err(VfsError::NotFound(_))
+        ));
+        assert!(matches!(
+            vfs.rmdir(&user, "/inbox/does_not_exist", Protocol::Sftp, "127.0.0.1")
+                .await,
+            Err(VfsError::NotFound(_))
+        ));
+
+        // Create empty directory -> stat sees dir, rmdir deletes it
+        vfs.mkdir(&user, "/inbox/empty_dir").await.unwrap();
+        let meta = vfs.stat(&user, "/inbox/empty_dir").await.unwrap();
+        assert!(meta.is_dir);
+
+        vfs.rmdir(&user, "/inbox/empty_dir", Protocol::Sftp, "127.0.0.1")
+            .await
+            .unwrap();
+        assert!(matches!(
+            vfs.stat(&user, "/inbox/empty_dir").await,
+            Err(VfsError::NotFound(_))
+        ));
+
+        // Non-empty directory -> stat sees dir, rmdir returns DirectoryNotEmpty
+        vfs.op
+            .write("partners/alice/inbox/nonempty/a.txt", "hello")
+            .await
+            .unwrap();
+        vfs.op
+            .write("partners/alice/inbox/nonempty/b.txt", "world")
+            .await
+            .unwrap();
+        let meta = vfs.stat(&user, "/inbox/nonempty").await.unwrap();
+        assert!(meta.is_dir);
+        assert!(matches!(
+            vfs.rmdir(&user, "/inbox/nonempty", Protocol::Sftp, "127.0.0.1")
+                .await,
+            Err(VfsError::DirectoryNotEmpty(_))
+        ));
     }
 }

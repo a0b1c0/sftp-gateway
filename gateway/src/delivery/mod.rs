@@ -7,7 +7,9 @@ use crate::db::models::{AuditEvent, DeliveryJob, Protocol};
 use crate::db::XsqldClient;
 use crate::delivery::net_guard::OutboundPolicy;
 use anyhow::{anyhow, Result};
+use chrono::Utc;
 use opendal::Operator;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -97,46 +99,112 @@ async fn process_job(
     policy: Arc<OutboundPolicy>,
     job: DeliveryJob,
 ) {
+    let lease_ts = Arc::new(AtomicI64::new(job.lease_updated_at));
+    let lease_lost = Arc::new(Notify::new());
+    let lease_lost_flag = Arc::new(AtomicBool::new(false));
+    let hb_stop = Arc::new(Notify::new());
+
     let hb_db = db.clone();
     let hb_job_id = job.id.clone();
-    let heartbeat = tokio::spawn(async move {
+    let hb_lease_ts = lease_ts.clone();
+    let hb_lease_lost = lease_lost.clone();
+    let hb_lease_lost_flag = lease_lost_flag.clone();
+    let hb_stop_c = hb_stop.clone();
+    let mut heartbeat = tokio::spawn(async move {
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
         interval.tick().await; // skip immediate tick right after claim
         loop {
-            interval.tick().await;
-            if let Err(e) = hb_db.touch_running_job(&hb_job_id).await {
-                tracing::warn!(
-                    job_id = %hb_job_id,
-                    error = %e,
-                    "failed to renew running delivery job heartbeat"
-                );
+            tokio::select! {
+                biased;
+                _ = hb_stop_c.notified() => break,
+                _ = interval.tick() => {}
+            }
+            let cur = hb_lease_ts.load(Ordering::Acquire);
+            let next_ts = Utc::now().timestamp_millis().max(cur + 1);
+            match hb_db.touch_running_job(&hb_job_id, cur, next_ts).await {
+                Ok(true) => {
+                    hb_lease_ts.store(next_ts, Ordering::Release);
+                }
+                Ok(false) => {
+                    tracing::error!(
+                        job_id = %hb_job_id,
+                        expected_updated_at = cur,
+                        "lost delivery job lease during heartbeat; cancelling in-flight delivery"
+                    );
+                    hb_lease_lost_flag.store(true, Ordering::Release);
+                    hb_lease_lost.notify_one();
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        job_id = %hb_job_id,
+                        error = %e,
+                        "failed to renew running delivery job heartbeat"
+                    );
+                }
             }
         }
     });
 
-    let result = match tokio::time::timeout(
-        DELIVERY_JOB_TIMEOUT,
-        execute_job(&db, &op, &policy, &job),
-    )
-    .await
+    enum ExecOutcome {
+        Completed(Result<(String, u64)>),
+        TimedOut,
+        LeaseLost,
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = lease_lost.notified() => ExecOutcome::LeaseLost,
+        res = execute_job(&db, &op, &policy, &job) => ExecOutcome::Completed(res),
+        _ = tokio::time::sleep(DELIVERY_JOB_TIMEOUT) => ExecOutcome::TimedOut,
+    };
+
+    hb_stop.notify_one();
+    if tokio::time::timeout(Duration::from_secs(5), &mut heartbeat)
+        .await
+        .is_err()
     {
-        Ok(res) => res,
-        Err(_) => Err(anyhow!(
+        heartbeat.abort();
+    }
+
+    if matches!(outcome, ExecOutcome::LeaseLost) || lease_lost_flag.load(Ordering::Acquire) {
+        tracing::error!(
+            job_id = %job.id,
+            "delivery job cancelled because lease was lost; skipping DB status update"
+        );
+        return;
+    }
+
+    let expected_ts = lease_ts.load(Ordering::Acquire);
+    let result = match outcome {
+        ExecOutcome::Completed(res) => res,
+        ExecOutcome::TimedOut => Err(anyhow!(
             "delivery job timed out after {} seconds",
             DELIVERY_JOB_TIMEOUT.as_secs()
         )),
+        ExecOutcome::LeaseLost => unreachable!(),
     };
-    heartbeat.abort();
 
     match result {
         Ok((target_name, size)) => {
+            let mut marked = false;
             let mut last_err = None;
-            for (attempt, delay_secs) in [0u64, 1, 2].into_iter().enumerate() {
+            for (attempt, delay_secs) in [0u64, 1, 2, 4, 8].into_iter().enumerate() {
                 if delay_secs > 0 {
                     tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                 }
-                match db.mark_job_success(&job.id).await {
-                    Ok(()) => {
+                match db.mark_job_success(&job.id, expected_ts).await {
+                    Ok(true) => {
+                        marked = true;
+                        last_err = None;
+                        break;
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            job_id = %job.id,
+                            expected_updated_at = expected_ts,
+                            "delivery job lease lost or state changed before marking success; skipping overwrite"
+                        );
                         last_err = None;
                         break;
                     }
@@ -155,21 +223,23 @@ async fn process_job(
                 tracing::error!(
                     job_id = %job.id,
                     error = %e,
-                    "failed to mark delivery job success after 3 attempts"
+                    "failed to mark delivery job success after 5 attempts"
                 );
             }
-            db.write_audit(AuditEvent {
-                protocol: "delivery".to_string(),
-                username: target_name,
-                action: "deliver".to_string(),
-                path: format!("{} -> {}", job.source_s3_key, job.remote_filename),
-                size_bytes: size,
-                status: "ok".to_string(),
-                detail: format!("job_id={}", job.id),
-                remote_ip: String::new(),
-            })
-            .await;
-            tracing::info!(job_id = %job.id, key = %job.source_s3_key, "delivery job succeeded");
+            if marked {
+                db.write_audit(AuditEvent {
+                    protocol: "delivery".to_string(),
+                    username: target_name,
+                    action: "deliver".to_string(),
+                    path: format!("{} -> {}", job.source_s3_key, job.remote_filename),
+                    size_bytes: size,
+                    status: "ok".to_string(),
+                    detail: format!("job_id={}", job.id),
+                    remote_ip: String::new(),
+                })
+                .await;
+                tracing::info!(job_id = %job.id, key = %job.source_s3_key, "delivery job succeeded");
+            }
         }
         Err(err) => {
             let msg = format!("{err:#}");
@@ -180,16 +250,33 @@ async fn process_job(
                 error = %msg,
                 "delivery job failed"
             );
+            let mut marked = false;
             let mut last_err = None;
-            for (attempt, delay_secs) in [0u64, 1, 2].into_iter().enumerate() {
+            for (attempt, delay_secs) in [0u64, 1, 2, 4, 8].into_iter().enumerate() {
                 if delay_secs > 0 {
                     tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                 }
                 match db
-                    .mark_job_retry_or_failed(&job.id, job.retry_count, job.max_retries, &msg)
+                    .mark_job_retry_or_failed(
+                        &job.id,
+                        expected_ts,
+                        job.retry_count,
+                        job.max_retries,
+                        &msg,
+                    )
                     .await
                 {
-                    Ok(()) => {
+                    Ok(true) => {
+                        marked = true;
+                        last_err = None;
+                        break;
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            job_id = %job.id,
+                            expected_updated_at = expected_ts,
+                            "delivery job lease lost or state changed before recording failure; skipping overwrite"
+                        );
                         last_err = None;
                         break;
                     }
@@ -208,20 +295,22 @@ async fn process_job(
                 tracing::error!(
                     job_id = %job.id,
                     error = %e,
-                    "failed to update delivery job failure after 3 attempts"
+                    "failed to update delivery job failure after 5 attempts"
                 );
             }
-            db.write_audit(AuditEvent {
-                protocol: "delivery".to_string(),
-                username: job.target_id.clone(),
-                action: "deliver".to_string(),
-                path: job.source_s3_key.clone(),
-                size_bytes: 0,
-                status: "error".to_string(),
-                detail: msg,
-                remote_ip: String::new(),
-            })
-            .await;
+            if marked {
+                db.write_audit(AuditEvent {
+                    protocol: "delivery".to_string(),
+                    username: job.target_id.clone(),
+                    action: "deliver".to_string(),
+                    path: job.source_s3_key.clone(),
+                    size_bytes: 0,
+                    status: "error".to_string(),
+                    detail: msg,
+                    remote_ip: String::new(),
+                })
+                .await;
+            }
         }
     }
 }

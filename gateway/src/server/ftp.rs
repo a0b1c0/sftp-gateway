@@ -1,4 +1,4 @@
-use crate::auth::acl::resolve_path;
+use crate::auth::acl::{normalize_virtual_path, resolve_path};
 use crate::auth::{check_active_session_policy, AuthService};
 use crate::config::FtpConfig;
 use crate::db::models::{Permission, Protocol, UserAccount};
@@ -6,13 +6,15 @@ use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use libunftp::options::{FailedLoginsBlock, FailedLoginsPolicy, FtpsRequired, PassiveHost};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use unftp_core::auth::{
     AuthenticationError, Authenticator, ChannelEncryptionState, Credentials, Principal, UserDetail,
     UserDetailError, UserDetailProvider,
@@ -21,14 +23,18 @@ use unftp_core::storage::{Error, ErrorKind, Fileinfo, Metadata, StorageBackend};
 
 #[derive(Debug, Clone)]
 struct PendingSession {
+    username: String,
     source_ip: IpAddr,
     protocol: Protocol,
     created_at: Instant,
 }
 
-type PendingSessions = Arc<Mutex<HashMap<String, VecDeque<PendingSession>>>>;
+type PendingSessions = Arc<Mutex<HashMap<String, PendingSession>>>;
 
 const PENDING_SESSION_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_SESSIONS: usize = 4096;
+const POLICY_RECHECK_BYTES: u64 = 256 * 1024;
+const POLICY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 pub async fn run_ftp_server(
     cfg: FtpConfig,
@@ -37,11 +43,6 @@ pub async fn run_ftp_server(
 ) -> Result<()> {
     let ftps_enabled = !cfg.ftps_cert_path.is_empty() && !cfg.ftps_key_path.is_empty();
     let require_ftps = ftps_enabled && cfg.ftps_required;
-    let default_protocol = if require_ftps {
-        Protocol::Ftps
-    } else {
-        Protocol::Ftp
-    };
 
     let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashMap::new()));
 
@@ -52,7 +53,6 @@ pub async fn run_ftp_server(
     });
     let user_provider = Arc::new(FtpUserProvider {
         auth: auth.clone(),
-        default_protocol,
         pending_sessions,
     });
 
@@ -171,29 +171,28 @@ impl Authenticator for FtpAuthenticator {
             .await
             .is_some()
         {
-            if let Ok(mut map) = self.pending_sessions.lock() {
-                let now = Instant::now();
-                map.retain(|_, q| {
-                    while let Some(front) = q.front() {
-                        if now.saturating_duration_since(front.created_at) > PENDING_SESSION_TTL {
-                            q.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    !q.is_empty()
-                });
-                map.entry(username.to_string())
-                    .or_default()
-                    .push_back(PendingSession {
-                        source_ip: creds.source_ip,
-                        protocol: proto,
-                        created_at: now,
-                    });
+            let token = uuid::Uuid::now_v7().to_string();
+            let mut map = self
+                .pending_sessions
+                .lock()
+                .map_err(|_| AuthenticationError::new("pending sessions unavailable"))?;
+            let now = Instant::now();
+            map.retain(|_, s| now.saturating_duration_since(s.created_at) <= PENDING_SESSION_TTL);
+            if map.len() >= MAX_PENDING_SESSIONS {
+                return Err(AuthenticationError::new(
+                    "too many pending FTP login sessions",
+                ));
             }
-            Ok(Principal {
-                username: username.to_string(),
-            })
+            map.insert(
+                token.clone(),
+                PendingSession {
+                    username: username.to_string(),
+                    source_ip: creds.source_ip,
+                    protocol: proto,
+                    created_at: now,
+                },
+            );
+            Ok(Principal { username: token })
         } else {
             Err(AuthenticationError::BadPassword)
         }
@@ -202,7 +201,6 @@ impl Authenticator for FtpAuthenticator {
 
 struct FtpUserProvider {
     auth: AuthService,
-    default_protocol: Protocol,
     pending_sessions: PendingSessions,
 }
 
@@ -220,44 +218,33 @@ impl UserDetailProvider for FtpUserProvider {
         &self,
         principal: &Principal,
     ) -> Result<Self::User, UserDetailError> {
-        let session_meta = self.pending_sessions.lock().ok().and_then(|mut map| {
-            let now = Instant::now();
-            let meta = if let Some(q) = map.get_mut(&principal.username) {
-                while let Some(front) = q.front() {
-                    if now.saturating_duration_since(front.created_at) > PENDING_SESSION_TTL {
-                        q.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                q.pop_front()
-            } else {
-                None
-            };
-            if map
-                .get(&principal.username)
-                .map(|q| q.is_empty())
-                .unwrap_or(false)
-            {
-                map.remove(&principal.username);
-            }
-            meta
-        });
+        let session = self
+            .pending_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&principal.username));
 
-        let (peer_ip, remote_ip, protocol) = match session_meta {
-            Some(m) => (Some(m.source_ip), m.source_ip.to_string(), m.protocol),
-            None => (None, String::new(), self.default_protocol),
+        let Some(session) = session else {
+            return Err(UserDetailError::Generic(
+                "missing or expired session metadata".into(),
+            ));
         };
 
-        match self.auth.get_cached_user(&principal.username) {
+        if Instant::now().saturating_duration_since(session.created_at) > PENDING_SESSION_TTL {
+            return Err(UserDetailError::Generic(
+                "missing or expired session metadata".into(),
+            ));
+        }
+
+        match self.auth.get_cached_user(&session.username) {
             Some(account) => Ok(FtpUser {
                 account,
-                peer_ip,
-                remote_ip,
-                protocol,
+                peer_ip: Some(session.source_ip),
+                remote_ip: session.source_ip.to_string(),
+                protocol: session.protocol,
             }),
             None => Err(UserDetailError::UserNotFound {
-                username: principal.username.clone(),
+                username: session.username,
             }),
         }
     }
@@ -295,6 +282,97 @@ impl Metadata for FtpMeta {
 
     fn uid(&self) -> u32 {
         1000
+    }
+}
+
+struct PolicyGuardedReader<R> {
+    inner: R,
+    auth: AuthService,
+    username: String,
+    virtual_path: String,
+    peer_ip: Option<IpAddr>,
+    protocol: Protocol,
+    bytes_since_check: u64,
+    last_check: Instant,
+}
+
+impl<R> PolicyGuardedReader<R> {
+    fn new(
+        inner: R,
+        auth: AuthService,
+        username: String,
+        virtual_path: String,
+        peer_ip: Option<IpAddr>,
+        protocol: Protocol,
+    ) -> Self {
+        Self {
+            inner,
+            auth,
+            username,
+            virtual_path,
+            peer_ip,
+            protocol,
+            bytes_since_check: 0,
+            last_check: Instant::now(),
+        }
+    }
+
+    fn check_policy(&self) -> std::io::Result<()> {
+        if let Some(ip) = self.peer_ip {
+            if self.auth.is_ip_banned(ip) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ip banned",
+                ));
+            }
+        }
+        let Some(fresh) = self.auth.get_cached_user(&self.username) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "account revoked",
+            ));
+        };
+        if let Err(reason) = check_active_session_policy(&fresh, self.protocol, self.peer_ip) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ));
+        }
+        if resolve_path(&fresh, &self.virtual_path, Permission::Read).is_err() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read permission revoked",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PolicyGuardedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        let now = Instant::now();
+        if this.bytes_since_check >= POLICY_RECHECK_BYTES
+            || now.saturating_duration_since(this.last_check) >= POLICY_RECHECK_INTERVAL
+        {
+            if let Err(e) = this.check_policy() {
+                return Poll::Ready(Err(e));
+            }
+            this.bytes_since_check = 0;
+            this.last_check = now;
+        }
+
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let n = buf.filled().len().saturating_sub(before) as u64;
+            this.bytes_since_check = this.bytes_since_check.saturating_add(n);
+        }
+        poll
     }
 }
 
@@ -404,16 +482,27 @@ impl StorageBackend<FtpUser> for FtpVfsBackend {
         start_pos: u64,
     ) -> unftp_core::storage::Result<Box<dyn AsyncRead + Send + Sync + Unpin>> {
         let active = self.active_user(user)?;
-        self.vfs
+        let raw_path = path_to_str(path);
+        let virtual_path = normalize_virtual_path(&raw_path);
+        let reader = self
+            .vfs
             .open_streaming_reader(
                 &active,
-                &path_to_str(path),
+                &raw_path,
                 start_pos,
                 user.protocol,
                 &user.remote_ip,
             )
             .await
-            .map_err(map_err)
+            .map_err(map_err)?;
+        Ok(Box::new(PolicyGuardedReader::new(
+            reader,
+            self.auth.clone(),
+            user.account.username.clone(),
+            virtual_path,
+            user.peer_ip,
+            user.protocol,
+        )))
     }
 
     async fn put<P: AsRef<Path> + Send + Debug, R: AsyncRead + Send + Sync + Unpin + 'static>(
@@ -579,5 +668,214 @@ impl StorageBackend<FtpUser> for FtpVfsBackend {
         } else {
             Err(Error::from(ErrorKind::PermanentDirectoryNotAvailable))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::models::PathRule;
+    use crate::db::XsqldClient;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use pbkdf2::pbkdf2_hmac;
+    use sha2::Sha256;
+    use std::collections::HashSet;
+
+    fn make_password_hash(password: &str) -> String {
+        let salt = b"0123456789abcdef";
+        let mut hash = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, 1_000, &mut hash);
+        format!("pbkdf2_sha256$1000${}${}", B64.encode(salt), B64.encode(hash))
+    }
+
+    fn make_test_user(username: &str, password: &str) -> UserAccount {
+        UserAccount {
+            id: "u-ftp-1".into(),
+            username: username.into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Ftp, Protocol::Ftps]),
+            password_hash: Some(make_password_hash(password)),
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![PathRule {
+                virtual_path: "/outbox".into(),
+                s3_prefix: "partners/a/outbox".into(),
+                permissions: HashSet::from([Permission::List, Permission::Read]),
+            }],
+        }
+    }
+
+    fn assert_reader_bounds<T: AsyncRead + Send + Sync + Unpin>() {}
+
+    #[tokio::test]
+    async fn test_pending_sessions_one_time_token_and_fail_closed() {
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db);
+        auth.insert_test_user(make_test_user("alice", "pw123"));
+
+        let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashMap::new()));
+        let authenticator = FtpAuthenticator {
+            auth: auth.clone(),
+            require_ftps: false,
+            pending_sessions: pending_sessions.clone(),
+        };
+        let provider = FtpUserProvider {
+            auth: auth.clone(),
+            pending_sessions: pending_sessions.clone(),
+        };
+
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+
+        let p1 = authenticator
+            .authenticate(
+                "alice",
+                &Credentials {
+                    password: Some("pw123".into()),
+                    certificate_chain: None,
+                    source_ip: ip1,
+                    command_channel_security: ChannelEncryptionState::Plaintext,
+                },
+            )
+            .await
+            .unwrap();
+        let p2 = authenticator
+            .authenticate(
+                "alice",
+                &Credentials {
+                    password: Some("pw123".into()),
+                    certificate_chain: None,
+                    source_ip: ip2,
+                    command_channel_security: ChannelEncryptionState::Tls,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Tokens must be unique and not expose raw username as key
+        assert_ne!(p1.username, p2.username);
+        assert_ne!(p1.username, "alice");
+
+        // Resolve out-of-order: each token maps strictly to its own IP & protocol
+        let u2 = provider.provide_user_detail(&p2).await.unwrap();
+        assert_eq!(u2.account.username, "alice");
+        assert_eq!(u2.peer_ip, Some(ip2));
+        assert_eq!(u2.protocol, Protocol::Ftps);
+
+        let u1 = provider.provide_user_detail(&p1).await.unwrap();
+        assert_eq!(u1.account.username, "alice");
+        assert_eq!(u1.peer_ip, Some(ip1));
+        assert_eq!(u1.protocol, Protocol::Ftp);
+
+        // Replaying a consumed token must Fail-Closed
+        assert!(matches!(
+            provider.provide_user_detail(&p1).await,
+            Err(UserDetailError::Generic(_))
+        ));
+
+        // Unknown / forged token must Fail-Closed (never fall back to peer_ip: None)
+        assert!(matches!(
+            provider
+                .provide_user_detail(&Principal {
+                    username: "alice".into(),
+                })
+                .await,
+            Err(UserDetailError::Generic(_))
+        ));
+
+        // Expired token must Fail-Closed
+        let expired_token = uuid::Uuid::now_v7().to_string();
+        pending_sessions.lock().unwrap().insert(
+            expired_token.clone(),
+            PendingSession {
+                username: "alice".into(),
+                source_ip: ip1,
+                protocol: Protocol::Ftp,
+                created_at: Instant::now() - PENDING_SESSION_TTL - Duration::from_secs(1),
+            },
+        );
+        assert!(matches!(
+            provider
+                .provide_user_detail(&Principal {
+                    username: expired_token,
+                })
+                .await,
+            Err(UserDetailError::Generic(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_policy_guarded_reader_revocation_and_ip_ban() {
+        assert_reader_bounds::<PolicyGuardedReader<Box<dyn AsyncRead + Send + Sync + Unpin>>>();
+
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db);
+        let peer_ip: IpAddr = "198.51.100.55".parse().unwrap();
+
+        // 1. Happy path: read > 512 KiB while authorized
+        auth.insert_test_user(make_test_user("alice", "pw"));
+        let data = vec![b'A'; 600 * 1024];
+        let mut reader = PolicyGuardedReader::new(
+            std::io::Cursor::new(data.clone()),
+            auth.clone(),
+            "alice".into(),
+            "/outbox/report.bin".into(),
+            Some(peer_ip),
+            Protocol::Ftps,
+        );
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), data.len());
+
+        // 2. Mid-stream ACL read revocation triggers PermissionDenied after 256 KiB
+        let mut reader = PolicyGuardedReader::new(
+            std::io::Cursor::new(data.clone()),
+            auth.clone(),
+            "alice".into(),
+            "/outbox/report.bin".into(),
+            Some(peer_ip),
+            Protocol::Ftps,
+        );
+        let mut chunk = vec![0u8; 256 * 1024];
+        reader.read_exact(&mut chunk).await.unwrap();
+        let mut revoked_acl_user = make_test_user("alice", "pw");
+        revoked_acl_user.path_rules[0]
+            .permissions
+            .remove(&Permission::Read);
+        auth.insert_test_user(revoked_acl_user);
+        let err = reader.read(&mut chunk).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 3. Mid-stream account disable triggers PermissionDenied
+        auth.insert_test_user(make_test_user("alice", "pw"));
+        let mut reader = PolicyGuardedReader::new(
+            std::io::Cursor::new(data.clone()),
+            auth.clone(),
+            "alice".into(),
+            "/outbox/report.bin".into(),
+            Some(peer_ip),
+            Protocol::Ftps,
+        );
+        reader.read_exact(&mut chunk).await.unwrap();
+        let mut disabled_user = make_test_user("alice", "pw");
+        disabled_user.enabled = false;
+        auth.insert_test_user(disabled_user);
+        let err = reader.read(&mut chunk).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 4. Mid-stream IP ban triggers PermissionDenied (also testing time-based recheck)
+        auth.insert_test_user(make_test_user("alice", "pw"));
+        let mut reader = PolicyGuardedReader::new(
+            std::io::Cursor::new(data),
+            auth.clone(),
+            "alice".into(),
+            "/outbox/report.bin".into(),
+            Some(peer_ip),
+            Protocol::Ftps,
+        );
+        reader.last_check = Instant::now() - POLICY_RECHECK_INTERVAL - Duration::from_millis(50);
+        auth.ban_test_ip(peer_ip);
+        let err = reader.read(&mut chunk).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

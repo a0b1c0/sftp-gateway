@@ -106,6 +106,7 @@ pub struct DeliveryJob {
     pub remote_subpath: String,
     pub retry_count: i64,
     pub max_retries: i64,
+    pub lease_updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +119,7 @@ pub struct PullSchedule {
     pub s3_prefix: String,
     pub interval_secs: i64,
     pub delete_after_pull: bool,
+    pub claimed_lease_until: i64,
 }
 
 #[derive(Debug, Clone)]

@@ -5,11 +5,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, Priva
 use rustls::ServerConfig;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
@@ -17,6 +18,47 @@ use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_CONCURRENT_WEBHOOK_CONNS: usize = 16;
+const MAX_WEBHOOK_CONNS_PER_IP: usize = 3;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const CONN_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct PerIpConnGuard {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl PerIpConnGuard {
+    fn try_acquire(
+        counts: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+        ip: IpAddr,
+        max_per_ip: usize,
+    ) -> Option<Self> {
+        let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let current = map.get(&ip).copied().unwrap_or(0);
+        if current >= max_per_ip {
+            return None;
+        }
+        map.insert(ip, current + 1);
+        Some(Self {
+            counts: Arc::clone(counts),
+            ip,
+        })
+    }
+}
+
+impl Drop for PerIpConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimePorts {
@@ -126,6 +168,7 @@ pub async fn run_reload_server(
     let expected = Arc::new(expected_token);
     let ports = Arc::new(runtime_ports);
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_CONNS));
+    let per_ip_conns: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
     tracing::info!(addr = %listen_addr, "internal HTTPS reload webhook listening");
 
@@ -144,6 +187,17 @@ pub async fn run_reload_server(
             continue;
         }
 
+        let Some(ip_guard) =
+            PerIpConnGuard::try_acquire(&per_ip_conns, peer.ip(), MAX_WEBHOOK_CONNS_PER_IP)
+        else {
+            tracing::warn!(
+                %peer,
+                max_per_ip = MAX_WEBHOOK_CONNS_PER_IP,
+                "reload webhook per-IP concurrency limit reached, dropping connection"
+            );
+            continue;
+        };
+
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             tracing::warn!(%peer, "reload webhook concurrency limit reached, dropping connection");
             continue;
@@ -157,6 +211,7 @@ pub async fn run_reload_server(
         let ready = ready.clone();
 
         tokio::spawn(async move {
+            let _ip_guard = ip_guard;
             let _permit = permit;
             let fut = handle_conn(
                 tcp,
@@ -168,7 +223,7 @@ pub async fn run_reload_server(
                 &ports,
                 &ready,
             );
-            if let Err(e) = timeout(Duration::from_secs(10), fut).await {
+            if let Err(e) = timeout(CONN_OVERALL_TIMEOUT, fut).await {
                 tracing::debug!(%peer, error = %e, "reload webhook connection timed out");
             }
         });
@@ -186,23 +241,55 @@ async fn handle_conn(
     ports: &RuntimePorts,
     ready: &AtomicBool,
 ) {
-    let Ok(mut stream) = acceptor.accept(tcp).await else {
-        return;
+    let mut stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            tracing::debug!(%peer_ip, error = %e, "reload webhook TLS handshake failed");
+            auth.record_webhook_unauthorized(peer_ip);
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer_ip, "reload webhook TLS handshake timed out");
+            auth.record_webhook_unauthorized(peer_ip);
+            return;
+        }
     };
 
     let mut buf = vec![0u8; 4096];
     let mut read_total = 0usize;
-    while read_total < buf.len() {
-        let Ok(n) = stream.read(&mut buf[read_total..]).await else {
+    let header_read_res = timeout(HEADER_READ_TIMEOUT, async {
+        while read_total < buf.len() {
+            let n = stream.read(&mut buf[read_total..]).await?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+            if buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    match header_read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::debug!(%peer_ip, error = %e, "reload webhook header read failed");
+            auth.record_webhook_unauthorized(peer_ip);
             return;
-        };
-        if n == 0 {
-            break;
         }
-        read_total += n;
-        if buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        Err(_) => {
+            tracing::debug!(%peer_ip, "reload webhook header read timed out");
+            auth.record_webhook_unauthorized(peer_ip);
+            return;
         }
+    }
+
+    if read_total == 0 {
+        tracing::debug!(%peer_ip, "reload webhook closed with empty request");
+        auth.record_webhook_unauthorized(peer_ip);
+        return;
     }
 
     let req = String::from_utf8_lossy(&buf[..read_total]);
@@ -297,5 +384,59 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].0, "CERTIFICATE");
         assert_eq!(blocks[0].1, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_per_ip_conn_guard_acquire_and_release() {
+        let counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let ip1: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.20".parse().unwrap();
+
+        // Zero limit rejects without inserting stale entries.
+        assert!(PerIpConnGuard::try_acquire(&counts, ip1, 0).is_none());
+        assert!(counts.lock().unwrap().is_empty());
+
+        // Single IP can acquire up to MAX_WEBHOOK_CONNS_PER_IP slots.
+        let mut guards_ip1 = Vec::new();
+        for expected_count in 1..=MAX_WEBHOOK_CONNS_PER_IP {
+            let g = PerIpConnGuard::try_acquire(&counts, ip1, MAX_WEBHOOK_CONNS_PER_IP)
+                .expect("should acquire slot within per-IP limit");
+            assert_eq!(counts.lock().unwrap().get(&ip1).copied(), Some(expected_count));
+            guards_ip1.push(g);
+        }
+
+        // Next acquisition for the same IP is rejected.
+        assert!(PerIpConnGuard::try_acquire(&counts, ip1, MAX_WEBHOOK_CONNS_PER_IP).is_none());
+        assert_eq!(
+            counts.lock().unwrap().get(&ip1).copied(),
+            Some(MAX_WEBHOOK_CONNS_PER_IP)
+        );
+
+        // Another IP remains unaffected and can acquire its own slot.
+        let guard_ip2 = PerIpConnGuard::try_acquire(&counts, ip2, MAX_WEBHOOK_CONNS_PER_IP)
+            .expect("other IP should not be blocked");
+        assert_eq!(counts.lock().unwrap().get(&ip2).copied(), Some(1));
+
+        // Dropping one guard for ip1 frees a slot for re-acquisition.
+        drop(guards_ip1.pop());
+        assert_eq!(
+            counts.lock().unwrap().get(&ip1).copied(),
+            Some(MAX_WEBHOOK_CONNS_PER_IP - 1)
+        );
+        let reacquired = PerIpConnGuard::try_acquire(&counts, ip1, MAX_WEBHOOK_CONNS_PER_IP)
+            .expect("should re-acquire slot after drop");
+        guards_ip1.push(reacquired);
+        assert_eq!(
+            counts.lock().unwrap().get(&ip1).copied(),
+            Some(MAX_WEBHOOK_CONNS_PER_IP)
+        );
+
+        // Dropping all guards cleans up map entries completely.
+        drop(guards_ip1);
+        assert!(!counts.lock().unwrap().contains_key(&ip1));
+        assert_eq!(counts.lock().unwrap().get(&ip2).copied(), Some(1));
+
+        drop(guard_ip2);
+        assert!(counts.lock().unwrap().is_empty());
     }
 }
