@@ -333,8 +333,10 @@ export const I18N_DICT = {
     "form.routeName": "规则名称",
     "form.routeNamePh": "例如：收到订单后自动推送给仓库",
     "form.routeSource": "来源合作方账号",
+    "form.routeOrphan": "原账号已删除（请重新选择）",
+    "form.routeOrphanErr": "原来源合作方账号已被删除，请先重新选择一个有效账号或「任意合作方账号」后再保存。",
     "form.routePathPrefix": "监听的合作方文件夹",
-    "form.routePathPrefixPh": "例如 /inbox（留空监听全部目录）",
+    "form.routePathPrefixPh": "例如 /inbox（留空或填 / 监听全部目录）",
     "form.routeGlob": "只处理匹配的文件名",
     "form.routeGlobPh": "例如 *.csv 或 order_*.xml（留空处理全部）",
     "form.routeTarget": "转发到哪台外部服务器",
@@ -460,6 +462,7 @@ export const I18N_DICT = {
     "dur.24h": "24 小时",
     "dur.7d": "7 天",
     "dur.30d": "30 天",
+    "dur.perm": "永久拦截",
 
     // Workspace 4: Settings - Admin & Passkeys
     "admin.title": "管理员登录凭据",
@@ -529,9 +532,21 @@ export const I18N_DICT = {
     "ports.drainTitle": "正在平滑切换端口并排空旧连接...",
     "ports.drainDesc": "旧连接最长等待排空 {total} 秒（预计剩余 {remain} 秒）。系统每 5 秒自动核验新端口是否生效，请勿重复提交。",
     "ports.drainVerifyNow": "立即核验状态",
-    "ports.drainReady": "新端口已核验生效，防火墙规则同步完成。",
+    "ports.drainReady": "新端口已核验生效，旧防火墙规则已同步清理。",
+    "ports.drainPrunedNoTitle": "新端口已生效，但旧云防火墙规则未能自动清理",
+    "ports.drainPrunedNo": "新端口已生效，但旧云防火墙规则未能自动清理，请点击「立即核验状态」重试或核查 UpCloud 防火墙。",
     "ports.drainTimeout": "等待核验超时，请点击「立即核验状态」确认当前生效端口。",
+    "ports.verifyNotReady": "网关仍在启动或端口尚未切换生效（状态：{status}），请稍后再核验。",
+    "ports.fwErrBadge": "防火墙异常",
+    "ports.errNoneEnabled": "SFTP 和 FTP/FTPS 至少需要启用一项。",
+    "ports.errPortConflict": "SFTP、FTP 控制端口与 8443 内部端口不能互相冲突。",
+    "ports.errReservedPort": "不能使用系统保留端口（22、25、53、80、443、26379）。",
+    "ports.errPasvRange": "被动数据端口需在 1024–65535 之间，起始不能大于结束，且最多 10 个连续端口。",
     "ports.rollbackTitle": "端口切换未完成，请核查以下状态",
+    "login.errMissing": "请填写管理员账号和密码后再登录。",
+    "login.errMissingPass": "请填写管理员密码后再登录。",
+    "admin.userUnconfiguredPh": "尚未生成，请先点击右侧「重新生成」",
+    "common.partialLoadWarn": "部分数据加载失败，已展示可用内容，可稍后点「刷新」重试。",
     "ports.fwRulesSummary": "查看云防火墙受管放行规则（运维参考）",
     "ports.fwColPos": "序号",
     "ports.fwColProto": "协议",
@@ -960,8 +975,10 @@ export const I18N_DICT = {
     "form.routeName": "Rule Name",
     "form.routeNamePh": "e.g. Forward incoming orders to WMS",
     "form.routeSource": "Source Partner Account",
+    "form.routeOrphan": "Deleted account (please reselect)",
+    "form.routeOrphanErr": "The original partner account was deleted. Choose a valid account or Any Partner Account before saving.",
     "form.routePathPrefix": "Watched Partner Folder",
-    "form.routePathPrefixPh": "e.g. /inbox (blank = all folders)",
+    "form.routePathPrefixPh": "e.g. /inbox (blank or / = all folders)",
     "form.routeGlob": "Filename Filter",
     "form.routeGlobPh": "e.g. *.csv or order_*.xml (blank = all files)",
     "form.routeTarget": "Destination External Server",
@@ -1087,6 +1104,7 @@ export const I18N_DICT = {
     "dur.24h": "24 hours",
     "dur.7d": "7 days",
     "dur.30d": "30 days",
+    "dur.perm": "Permanent",
 
     // Workspace 4: Settings - Admin & Passkeys
     "admin.title": "Admin Sign-In Credentials",
@@ -1156,9 +1174,21 @@ export const I18N_DICT = {
     "ports.drainTitle": "Switching ports & draining active connections...",
     "ports.drainDesc": "Draining connections up to {total}s (~{remain}s remaining). The console automatically checks every 5s until live ports match — please do not submit again.",
     "ports.drainVerifyNow": "Verify Now",
-    "ports.drainReady": "New ports are live and firewall rules are in sync.",
+    "ports.drainReady": "New ports are live and obsolete firewall rules have been pruned.",
+    "ports.drainPrunedNoTitle": "New ports are live, but firewall cleanup needs attention",
+    "ports.drainPrunedNo": "New ports are live, but obsolete cloud firewall rules could not be pruned automatically — click Verify Now to retry or check UpCloud Firewall.",
     "ports.drainTimeout": "Verification timed out. Click Verify Now to check the live port state.",
+    "ports.verifyNotReady": "Gateway is still starting or live ports do not match yet (status: {status}). Please verify again shortly.",
+    "ports.fwErrBadge": "Firewall Error",
+    "ports.errNoneEnabled": "At least one of SFTP or FTP/FTPS must be enabled.",
+    "ports.errPortConflict": "SFTP, FTP, and locked internal port 8443 cannot collide.",
+    "ports.errReservedPort": "System reserved ports (22, 25, 53, 80, 443, 26379) cannot be used.",
+    "ports.errPasvRange": "Passive ports must be 1024–65535, start <= end, and at most 10 consecutive ports.",
     "ports.rollbackTitle": "Port update did not complete — review status",
+    "login.errMissing": "Please enter your admin username and password.",
+    "login.errMissingPass": "Please enter your admin password.",
+    "admin.userUnconfiguredPh": "Not set yet — click Regenerate on the right",
+    "common.partialLoadWarn": "Some data failed to load. Available sections are shown — click Refresh to retry.",
     "ports.fwRulesSummary": "Managed Cloud Firewall Rules (Operations Reference)",
     "ports.fwColPos": "Pos",
     "ports.fwColProto": "Protocol",
@@ -1284,8 +1314,11 @@ function safeJsonForScript(obj) {
  * - buildFingerprintRequest(lang, host, port)
  * - buildHandoffText(lang, info)
  */
+let _cachedI18nClientSource = null;
+
 export function getI18nClientSource() {
-  return `
+  if (_cachedI18nClientSource !== null) return _cachedI18nClientSource;
+  _cachedI18nClientSource = `
 const I18N_DICT = ${safeJsonForScript(I18N_DICT)};
 window.__I18N_DICT = I18N_DICT;
 
@@ -1393,9 +1426,15 @@ function humanInterval(secs, forceLang) {
   return t("interval.day", { n: d }, forceLang);
 }
 
+function shellQuote(arg) {
+  return "'" + String(arg || "").replace(/'/g, "'\\\\''") + "'";
+}
+
 function buildFingerprintRequest(lang, host, port) {
-  const safeHost = String(host || "sftp.partner.com").trim() || "sftp.partner.com";
-  const safePort = String(port || 22).trim() || "22";
+  const rawHost = String(host || "sftp.partner.com").trim() || "sftp.partner.com";
+  const safeHost = /^[a-zA-Z0-9\\[][a-zA-Z0-9._:\\-\\[\\]]{0,252}$/.test(rawHost) ? rawHost : shellQuote(rawHost);
+  const portNum = parseInt(String(port || "22").trim(), 10);
+  const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? String(portNum) : "22";
   return t("tpl.fingerprintAsk", { host: safeHost, port: safePort }, lang);
 }
 
@@ -1652,6 +1691,33 @@ function translateError(status, rawMsg) {
   if (low.includes("ipv4") || low.includes("ipv6")) {
     return isEn ? "Please enter a valid IPv4 or IPv6 address." : "请输入合法的 IPv4 或 IPv6 地址。";
   }
+  if (low.includes("不能封禁当前正在使用的本机 ip") || low.includes("self-ban")) {
+    return isEn
+      ? "You cannot block your current office IP address (would lock you out of the console)."
+      : "不能拦截当前正在使用的本机 IP，以免将自己锁在后台门外。";
+  }
+  if (low.includes("目标主机地址包含非法字符")) {
+    return isEn
+      ? "Server host contains invalid characters. Enter a valid domain name or IP address only."
+      : "目标主机地址包含非法字符，请仅填写域名或 IP。";
+  }
+  if (low.includes("仍被自动转发规则引用")) {
+    return isEn
+      ? "This partner account is still referenced by auto-forward rules. Update or delete those rules first."
+      : "该合作方账号仍被自动转发规则引用，请先修改或删除对应转发规则后再删除账号。";
+  }
+  if (low.includes("至少需要启用一项")) {
+    return isEn ? t("ports.errNoneEnabled", null, "en") : t("ports.errNoneEnabled", null, "zh");
+  }
+  if (low.includes("系统保留端口")) {
+    return isEn ? t("ports.errReservedPort", null, "en") : raw;
+  }
+  if (low.includes("端口") && (low.includes("冲突") || low.includes("8443"))) {
+    return isEn ? t("ports.errPortConflict", null, "en") : raw;
+  }
+  if (low.includes("pasv") || low.includes("被动")) {
+    return isEn ? t("ports.errPasvRange", null, "en") : raw;
+  }
 
   if (!raw) {
     return isEn
@@ -1661,4 +1727,5 @@ function translateError(status, rawMsg) {
   return replaceFieldNames(raw, lang);
 }
 `;
+  return _cachedI18nClientSource;
 }

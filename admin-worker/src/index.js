@@ -273,21 +273,28 @@ function isSameOrigin(request, url) {
 }
 
 async function getActiveIpBan(env, ip) {
-  if (!ip) return null;
+  const raw = String(ip || "").trim();
+  if (!raw) return null;
+  const norm = normalizeIp(raw) || raw;
   const now = Date.now();
-  const { rows } = await xsqldQuery(
-    env,
-    `SELECT id, ip, fail_count, strike_level, banned_until, reason
-     FROM ip_bans
-     WHERE ip = ? AND (banned_until = -1 OR banned_until > ?)
-     LIMIT 1`,
-    [ip, now]
-  );
+  const sql =
+    norm !== raw
+      ? `SELECT id, ip, fail_count, strike_level, banned_until, reason
+         FROM ip_bans
+         WHERE (ip = ? OR ip = ?) AND (banned_until = -1 OR banned_until > ?)
+         LIMIT 1`
+      : `SELECT id, ip, fail_count, strike_level, banned_until, reason
+         FROM ip_bans
+         WHERE ip = ? AND (banned_until = -1 OR banned_until > ?)
+         LIMIT 1`;
+  const args = norm !== raw ? [norm, raw, now] : [norm, now];
+  const { rows } = await xsqldQuery(env, sql, args);
   return rows?.[0] || null;
 }
 
 async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台登录连续失败自动封禁") {
-  const ip = clientIpOf(request);
+  const rawIp = clientIpOf(request);
+  const ip = normalizeIp(rawIp) || rawIp;
   if (!ip) return;
   try {
     const now = Date.now();
@@ -448,25 +455,27 @@ async function checkApiAuth(request, env, url, ctx) {
     return { ok: false, status: 401, error: "unauthorized" };
   }
 
+  // Enforce active ip_bans EVEN for already-logged-in sessions so emergency IP bans take effect immediately
+  const cookieIp = clientIpOf(request);
+  try {
+    const activeBan = await getActiveIpBan(env, cookieIp);
+    if (activeBan) {
+      return {
+        ok: false,
+        status: 429,
+        error: "当前 IP 已被临时封禁，请稍后再试",
+        clearCookie: true,
+      };
+    }
+  } catch {
+    return { ok: false, status: 503, error: "auth_state_unavailable" };
+  }
+
   const signingKey = await getCookieSigningKey(env, override);
   const validCookie = signingKey
     ? await verifySessionCookie(cookieVal, signingKey, getSessionVersion(override))
     : false;
   if (!validCookie) {
-    const ip = clientIpOf(request);
-    try {
-      const ban = await getActiveIpBan(env, ip);
-      if (ban) {
-        return {
-          ok: false,
-          status: 429,
-          error: "当前 IP 已被临时封禁，请稍后再试",
-          clearCookie: true,
-        };
-      }
-    } catch {
-      return { ok: false, status: 503, error: "auth_state_unavailable" };
-    }
     await writeAdminAudit(env, request, {
       action: "cookie_auth",
       path: url.pathname,
@@ -609,27 +618,70 @@ function portsMatch(actual, expected) {
   );
 }
 
-function isValidIp(ip) {
+function normalizeIp(ip) {
   const s = String(ip || "").trim();
-  if (!s || s.length > 45) return false;
+  if (!s || s.length > 45) return "";
   // Strict IPv4: 4 decimal octets 0-255 without leading zeros (except "0")
   if (s.includes(".") && !s.includes(":")) {
     const parts = s.split(".");
-    if (parts.length !== 4) return false;
-    return parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255);
+    if (parts.length !== 4) return "";
+    if (!parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255)) return "";
+    return parts.join(".");
   }
-  // Strict IPv6: valid hex groups, at most one "::"
+  // Strict IPv6 -> RFC 5952 lowercase canonical compressed form
   if (s.includes(":")) {
-    const halves = s.split("::");
-    if (halves.length > 2) return false;
+    const lower = s.toLowerCase();
+    const halves = lower.split("::");
+    if (halves.length > 2) return "";
     const left = halves[0] ? halves[0].split(":") : [];
     const right = halves[1] ? halves[1].split(":") : [];
-    const validGroup = (g) => /^[0-9a-fA-F]{1,4}$/.test(g);
-    if (!left.every(validGroup) || !right.every(validGroup)) return false;
-    if (halves.length === 1) return left.length === 8;
-    return left.length + right.length < 8;
+    const validGroup = (g) => /^[0-9a-f]{1,4}$/.test(g);
+    if (!left.every(validGroup) || !right.every(validGroup)) return "";
+    if (halves.length === 1 && left.length !== 8) return "";
+    if (halves.length === 2 && left.length + right.length >= 8) return "";
+    const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+    const groups = [
+      ...left.map((g) => parseInt(g, 16)),
+      ...Array(missing).fill(0),
+      ...right.map((g) => parseInt(g, 16)),
+    ];
+    // Find longest run of >= 2 zero groups (first wins per RFC 5952 §4.2.3)
+    let bestStart = -1;
+    let bestLen = 0;
+    let curStart = -1;
+    let curLen = 0;
+    for (let i = 0; i < 8; i++) {
+      if (groups[i] === 0) {
+        if (curStart === -1) curStart = i;
+        curLen++;
+        if (curLen > bestLen) {
+          bestStart = curStart;
+          bestLen = curLen;
+        }
+      } else {
+        curStart = -1;
+        curLen = 0;
+      }
+    }
+    const hexGroups = groups.map((n) => n.toString(16));
+    if (bestLen >= 2) {
+      const before = hexGroups.slice(0, bestStart).join(":");
+      const after = hexGroups.slice(bestStart + bestLen).join(":");
+      return `${before}::${after}`;
+    }
+    return hexGroups.join(":");
   }
-  return false;
+  return "";
+}
+
+function isValidIp(ip) {
+  return Boolean(normalizeIp(ip));
+}
+
+function isValidTargetHost(host) {
+  const s = String(host || "").trim();
+  if (!s || s.length > 253) return false;
+  return /^[a-zA-Z0-9\[][a-zA-Z0-9._:\-\[\]]*$/.test(s);
 }
 
 function notifyGatewayReload(ctx, env) {
@@ -669,6 +721,28 @@ export default {
         });
       }
       if (authed) {
+        const ip = clientIpOf(request);
+        try {
+          const ban = await getActiveIpBan(env, ip);
+          if (ban) {
+            return new Response("Too Many Requests: 当前 IP 已被临时封禁，请稍后再试", {
+              status: 429,
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "set-cookie": buildSetCookie(url, "", 0),
+              },
+            });
+          }
+        } catch {
+          return new Response("Service Unavailable: 无法校验管理员认证状态，请稍后重试", {
+            status: 503,
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          });
+        }
         const ports = await loadGatewayPorts(env);
         const nonce = newCspNonce();
         return htmlResp(
@@ -1064,6 +1138,17 @@ export default {
             403
           );
         }
+        const refRoutes = await xsqldQuery(
+          env,
+          "SELECT COUNT(*) AS c FROM delivery_routes WHERE source_user_id = ?",
+          [uuidBlob(id)]
+        );
+        if (Number(refRoutes.rows?.[0]?.c || 0) > 0) {
+          return json(
+            { error: "该合作方账号仍被自动转发规则引用，请先修改或删除对应转发规则后再删除账号" },
+            409
+          );
+        }
         await xsqldQuery(
           env,
           "DELETE FROM path_rules WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND managed_by = 'manual')",
@@ -1176,6 +1261,9 @@ export default {
         if (!name || !host || !username) {
           return json({ error: "name, host, username are required" }, 400);
         }
+        if (!isValidTargetHost(host)) {
+          return json({ error: "目标主机地址包含非法字符，请仅填写域名或 IP" }, 400);
+        }
         if (!["sftp", "ftps", "ftp"].includes(protocol)) {
           return json({ error: "protocol must be sftp, ftps, or ftp" }, 400);
         }
@@ -1248,6 +1336,9 @@ export default {
         const fingerprint = String(body.ssh_host_key_fingerprint || "").trim();
         if (!name || !host || !username) {
           return json({ error: "name, host, username are required" }, 400);
+        }
+        if (!isValidTargetHost(host)) {
+          return json({ error: "目标主机地址包含非法字符，请仅填写域名或 IP" }, 400);
         }
         if (!["sftp", "ftps", "ftp"].includes(protocol)) {
           return json({ error: "protocol must be sftp, ftps, or ftp" }, 400);
@@ -1338,7 +1429,11 @@ export default {
         const body = await request.json();
         const name = String(body.name || "").trim();
         const source_user_id = String(body.source_user_id || "*").trim();
-        const source_path_prefix = String(body.source_path_prefix || "/inbox").trim();
+        const rawPrefix =
+          body.source_path_prefix === undefined || body.source_path_prefix === null
+            ? "/inbox"
+            : String(body.source_path_prefix).trim();
+        const source_path_prefix = rawPrefix === "" ? "/" : rawPrefix;
         const filename_glob = String(body.filename_glob || "*").trim();
         const target_id = String(body.target_id || "").trim();
         if (!name || !target_id) {
@@ -1366,7 +1461,11 @@ export default {
         const body = await request.json();
         const name = String(body.name || "").trim();
         const source_user_id = String(body.source_user_id || "*").trim();
-        const source_path_prefix = String(body.source_path_prefix || "/inbox").trim();
+        const rawPrefix =
+          body.source_path_prefix === undefined || body.source_path_prefix === null
+            ? "/inbox"
+            : String(body.source_path_prefix).trim();
+        const source_path_prefix = rawPrefix === "" ? "/" : rawPrefix;
         const filename_glob = String(body.filename_glob || "*").trim();
         const target_id = String(body.target_id || "").trim();
         if (!name || !target_id) {
@@ -1728,15 +1827,19 @@ export default {
           total,
           truncated: total > bans.length,
           limit,
-          viewer_ip: clientIpOf(request),
+          viewer_ip: normalizeIp(clientIpOf(request)) || clientIpOf(request),
         });
       }
 
       if (pathname === "/api/ip-bans" && method === "POST") {
         const body = await request.json();
-        const ip = String(body.ip || "").trim();
-        if (!isValidIp(ip)) {
+        const ip = normalizeIp(body.ip);
+        if (!ip) {
           return json({ error: "请输入合法的 IPv4 或 IPv6 地址" }, 400);
+        }
+        const callerIp = normalizeIp(clientIpOf(request));
+        if (callerIp && ip === callerIp) {
+          return json({ error: "不能封禁当前正在使用的本机 IP，以免将自己锁在后台门外" }, 400);
         }
         const durRaw = Number(body.duration_secs);
         let banned_until;
@@ -1830,6 +1933,65 @@ export default {
           payload.live_status = live_status;
         }
         return json(payload);
+      }
+
+      if (pathname === "/api/gateway-ports/verify" && method === "POST") {
+        const ports = await loadGatewayPorts(env);
+        const cred = await loadUpcloudFirewallCred(env).catch(() => null);
+        let live_ports = null;
+        let live_verified = false;
+        let live_status = "unreachable";
+        try {
+          const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
+          if (r.ok) {
+            live_ports = r.data?.ports || null;
+            live_verified = Boolean(portsMatch(live_ports, ports));
+            live_status = live_verified ? "ready" : "mismatch";
+          } else if (r.data?.error) {
+            live_status = String(r.data.error);
+          }
+        } catch {
+          live_status = "unreachable";
+        }
+        let firewall_pruned = false;
+        let firewall_error = "";
+        let managed_rules = null;
+        if (cred) {
+          if (live_verified) {
+            try {
+              const desired = buildDesiredManagedRules(ports);
+              await pruneObsoleteManagedRules(cred, desired);
+              firewall_pruned = true;
+            } catch (e) {
+              firewall_error = e?.message || String(e);
+            }
+          }
+          try {
+            managed_rules = await listManagedFirewallRules(cred);
+          } catch (e) {
+            if (!firewall_error) firewall_error = e?.message || String(e);
+            managed_rules = [];
+          }
+        }
+        if (live_verified) {
+          await writeAdminAudit(env, request, {
+            action: "ports_verify",
+            path: `sftp:${ports.sftp_enabled ? ports.sftp_port : "off"},ftp:${ports.ftp_enabled ? ports.ftp_port : "off"}`,
+            status: "ok",
+            detail: `live_verified=true, firewall_pruned=${firewall_pruned}`,
+          });
+        }
+        return json({
+          ok: true,
+          ports,
+          live_ports,
+          live_verified,
+          live_status,
+          firewall_linked: Boolean(cred),
+          firewall_pruned,
+          managed_rules,
+          firewall_error,
+        });
       }
 
       if (pathname === "/api/gateway-ports" && method === "PUT") {

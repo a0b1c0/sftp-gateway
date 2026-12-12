@@ -9,8 +9,10 @@ import {
   validatePortConfig,
 } from "../src/upcloud.js";
 import worker, { validateS3Prefix, isReservedXshippingS3Path } from "../src/index.js";
-import { signSessionCookie } from "../src/crypto.js";
-import { renderAppHtml } from "../src/ui.js";
+import { encryptAes256Gcm, signSessionCookie } from "../src/crypto.js";
+import { renderAppHtml, renderLoginHtml } from "../src/ui.js";
+import { getI18nClientSource } from "../src/ui-i18n.js";
+import { getAppClientScript, getLoginClientScript } from "../src/ui-client.js";
 
 test("validatePortConfig locks reload_port to 8443 and rejects changes", () => {
   const ok = validatePortConfig({
@@ -281,6 +283,24 @@ test("admin-worker blocks xshipping/ reserved prefix across path-rules, pulls, j
                 result: {
                   cols: [{ name: "managed_by" }],
                   rows: [[{ type: "text", value: "manual" }]],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM delivery_routes WHERE source_user_id")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "c" }],
+                  rows: [[{ type: "integer", value: "0" }]],
                 },
               },
             },
@@ -1042,4 +1062,426 @@ test("GET /api/gateway-ports?probe_live=1 verifies live gateway ports across dra
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("DELETE /api/users/:id returns 409 when referenced by delivery_routes", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  let deleteCalled = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const sql = JSON.parse(init.body).requests[0].stmt.sql;
+    if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'") || sql.includes("FROM ip_bans")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("SELECT managed_by FROM users")) {
+      return new Response(
+        JSON.stringify({
+          results: [{ type: "ok", response: { result: { cols: [{ name: "managed_by" }], rows: [[{ type: "text", value: "manual" }]] } } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM delivery_routes WHERE source_user_id")) {
+      return new Response(
+        JSON.stringify({
+          results: [{ type: "ok", response: { result: { cols: [{ name: "c" }], rows: [[{ type: "integer", value: "2" }]] } } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.startsWith("DELETE FROM")) {
+      deleteCalled = true;
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+  try {
+    const uid = "01950000-0000-7000-8000-000000000055";
+    const res = await worker.fetch(
+      new Request(`https://admin.example.com/api/users/${uid}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(res.status, 409);
+    assert.equal(deleteCalled, false);
+    const data = await res.json();
+    assert.match(data.error, /仍被自动转发规则引用/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("IP ban enforces self-ban protection (IPv6 canonicalization) and blocks valid admin Cookie with 429 + cleared cookie", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  };
+  const validCookie = await signSessionCookie(env.ADMIN_TOKEN, 43200, 1);
+
+  let ipBanned = false;
+  let storedBanIp = null;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const stmt = JSON.parse(init.body).requests[0].stmt;
+    const sql = stmt.sql;
+    if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM ip_bans") && sql.includes("banned_until")) {
+      if (ipBanned) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "id" }, { name: "ip" }, { name: "fail_count" }, { name: "strike_level" }, { name: "banned_until" }, { name: "reason" }],
+                    rows: [[
+                      { type: "text", value: "ban-1" },
+                      { type: "text", value: "2001:db8::1" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "-1" },
+                      { type: "text", value: "manual" },
+                    ]],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("INSERT INTO ip_bans")) {
+      storedBanIp = stmt.args[1].value;
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("INSERT INTO audit_logs")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }] }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+
+  try {
+    // 1. Self-ban via non-canonical IPv6 form is rejected with 400
+    const selfRes = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "2001:db8::1",
+        },
+        body: JSON.stringify({ ip: "2001:0DB8:0000:0000:0000:0000:0000:0001", duration_secs: 3600 }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(selfRes.status, 400);
+
+    // 2. Banning a different IPv6 normalizes the stored address
+    const otherRes = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "2001:db8::1",
+        },
+        body: JSON.stringify({ ip: "2001:0DB8:0:0:0:0:0:0002", duration_secs: -1 }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(otherRes.status, 201);
+    assert.equal(storedBanIp, "2001:db8::2");
+
+    // 3. Valid signed Cookie from banned IP is immediately rejected with 429 + Max-Age=0 on /api/users and GET /
+    ipBanned = true;
+    const apiBanned = await worker.fetch(
+      new Request("https://admin.example.com/api/users", {
+        headers: {
+          cookie: `__Host-sftp_admin=${encodeURIComponent(validCookie)}`,
+          "cf-connecting-ip": "2001:0db8::1",
+        },
+      }),
+      env,
+      {}
+    );
+    assert.equal(apiBanned.status, 429);
+    assert.match(apiBanned.headers.get("set-cookie") || "", /Max-Age=0/);
+
+    const pageBanned = await worker.fetch(
+      new Request("https://admin.example.com/", {
+        headers: {
+          cookie: `__Host-sftp_admin=${encodeURIComponent(validCookie)}`,
+          "cf-connecting-ip": "2001:0db8::1",
+        },
+      }),
+      env,
+      {}
+    );
+    assert.equal(pageBanned.status, 429);
+    assert.match(pageBanned.headers.get("set-cookie") || "", /Max-Age=0/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("POST /api/routes preserves empty source_path_prefix as '/' and POST /api/targets blocks unsafe host chars", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const savedPrefixes = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const stmt = JSON.parse(init.body).requests[0].stmt;
+    const sql = stmt.sql;
+    if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'") || sql.includes("FROM ip_bans")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    }
+    if (sql.startsWith("INSERT INTO delivery_routes")) {
+      savedPrefixes.push(stmt.args[3].value);
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }] }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected SQL: ${sql}`);
+  };
+  try {
+    const headers = { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" };
+    const tid = "01950000-0000-7000-8000-000000000088";
+
+    // Empty source_path_prefix saves "/" instead of forcing "/inbox"
+    const resEmpty = await worker.fetch(
+      new Request("https://admin.example.com/api/routes", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "all-dirs", target_id: tid, source_path_prefix: "" }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resEmpty.status, 201);
+
+    // Omitted source_path_prefix still defaults to "/inbox"
+    const resOmit = await worker.fetch(
+      new Request("https://admin.example.com/api/routes", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "default-dir", target_id: tid }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resOmit.status, 201);
+    assert.deepEqual(savedPrefixes, ["/", "/inbox"]);
+
+    // Unsafe target host (shell metacharacters or leading dash) is rejected with 400
+    for (const badHost of ["evil.com; id", "a$(whoami).com", "-oProxyCommand=id"]) {
+      const resBad = await worker.fetch(
+        new Request("https://admin.example.com/api/targets", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            name: "bad",
+            protocol: "sftp",
+            host: badHost,
+            username: "u",
+            ssh_host_key_fingerprint: "SHA256:abcdef",
+          }),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(resBad.status, 400, `expected 400 for host: ${badHost}`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("POST /api/gateway-ports/verify prunes obsolete UpCloud firewall rules only after live_verified === true", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const dbPorts = {
+    sftp_enabled: true,
+    sftp_port: 2223,
+    ftp_enabled: false,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  const encUpcloud = await encryptAes256Gcm(
+    JSON.stringify({ server_uuid: "srv-1", auth_header: "Bearer tok-1" }),
+    env.APP_MASTER_KEY,
+    "app_secrets:upcloud_firewall"
+  );
+
+  let liveReady = false;
+  let deletedPositions = [];
+  let currentRules = [
+    { position: 1, direction: "in", family: "IPv4", protocol: "tcp", destination_port_start: "2222", destination_port_end: "2222", comment: `${MANAGED_PREFIX}sftp` },
+    { position: 2, direction: "in", family: "IPv4", protocol: "tcp", destination_port_start: "2223", destination_port_end: "2223", comment: `${MANAGED_PREFIX}sftp` },
+    { position: 3, direction: "in", family: "IPv4", protocol: "tcp", destination_port_start: "8443", destination_port_end: "8443", comment: `${MANAGED_PREFIX}reload-webhook` },
+  ];
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.startsWith("https://mock.xsqld.local")) {
+      const sql = JSON.parse(init.body).requests[0].stmt.sql;
+      if (sql.includes("FROM app_secrets WHERE key = 'admin_auth'") || sql.includes("FROM ip_bans")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM app_secrets WHERE key = 'upcloud_firewall'")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ type: "ok", response: { result: { cols: [{ name: "ciphertext" }], rows: [[{ type: "text", value: encUpcloud }]] } } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ type: "ok", response: { result: { cols: [{ name: "value" }], rows: [[{ type: "text", value: JSON.stringify(dbPorts) }]] } } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("INSERT INTO audit_logs")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }] }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`unexpected SQL: ${sql}`);
+    }
+    if (urlStr.endsWith("/internal/reload")) {
+      if (!liveReady) {
+        return new Response(JSON.stringify({ error: "service_not_ready" }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ ok: true, ports: dbPorts }), { status: 200 });
+    }
+    if (urlStr === "https://api.upcloud.com/1.3/server/srv-1/firewall_rule" && (!init?.method || init.method === "GET")) {
+      return new Response(JSON.stringify({ firewall_rules: { firewall_rule: currentRules } }), { status: 200 });
+    }
+    const delMatch = urlStr.match(/^https:\/\/api\.upcloud\.com\/1\.3\/server\/srv-1\/firewall_rule\/(\d+)$/);
+    if (delMatch && init?.method === "DELETE") {
+      const pos = Number(delMatch[1]);
+      deletedPositions.push(pos);
+      currentRules = currentRules.filter((r) => Number(r.position) !== pos);
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`unexpected fetch: ${init?.method || "GET"} ${urlStr}`);
+  };
+
+  try {
+    const headers = { authorization: `Bearer ${env.ADMIN_TOKEN}` };
+
+    // 1. While gateway is 503 service_not_ready, verify must NOT prune old firewall rule #1
+    const resPending = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports/verify", { method: "POST", headers }),
+      env,
+      {}
+    );
+    assert.equal(resPending.status, 200);
+    const dataPending = await resPending.json();
+    assert.equal(dataPending.live_verified, false);
+    assert.equal(dataPending.firewall_pruned, false);
+    assert.deepEqual(deletedPositions, []);
+
+    // 2. Once gateway is live on 2223, verify prunes obsolete rule #1 (port 2222) and keeps 2223 + 8443
+    liveReady = true;
+    const resReady = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports/verify", { method: "POST", headers }),
+      env,
+      {}
+    );
+    assert.equal(resReady.status, 200);
+    const dataReady = await resReady.json();
+    assert.equal(dataReady.live_verified, true);
+    assert.equal(dataReady.firewall_pruned, true);
+    assert.deepEqual(deletedPositions, [1]);
+    assert.equal(dataReady.managed_rules.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Client scripts parse cleanly, shellQuote escapes quotes safely, and zh/en i18n keys match 100%", () => {
+  const i18nSrc = getI18nClientSource();
+  const loginSrc = getLoginClientScript();
+  const appSrc = getAppClientScript({ gatewayHost: "sftp.example.com", ports: { sftp_enabled: true, sftp_port: 2222 } });
+
+  // Verify zero syntax errors in emitted JS bundles
+  assert.doesNotThrow(() => new Function(i18nSrc));
+  assert.doesNotThrow(() => new Function(loginSrc));
+  assert.doesNotThrow(() => new Function(appSrc));
+
+  // Verify shellQuote and zh/en dictionary parity by evaluating i18n helper in isolation
+  const mockStore = new Map();
+  const mockLocalStorage = {
+    getItem: (k) => (mockStore.has(k) ? mockStore.get(k) : null),
+    setItem: (k, v) => mockStore.set(k, String(v)),
+  };
+  const mockDocument = { documentElement: { lang: "" }, querySelectorAll: () => [] };
+  const probe = new Function(
+    "window",
+    "document",
+    "localStorage",
+    i18nSrc +
+      "\nreturn { zhKeys: Object.keys(I18N_DICT.zh).sort(), enKeys: Object.keys(I18N_DICT.en).sort(), q: shellQuote, fp: buildFingerprintRequest };"
+  )({}, mockDocument, mockLocalStorage);
+  assert.deepEqual(probe.zhKeys, probe.enKeys);
+  assert.equal(probe.q("evil'host;id"), "'evil'\\''host;id'");
+  const fpCmd = probe.fp("en", "bad host;id", "99999");
+  assert.match(fpCmd, /ssh-keyscan -p 22 'bad host;id'/);
+
+  // Verify login HTML uses nonce and has zero inline on* handlers
+  const loginHtml = renderLoginHtml({ hasPasskeys: false, nonce: "nonce-test-123" });
+  assert.ok(loginHtml.includes('nonce="nonce-test-123"'));
+  assert.equal(/\son[a-z]+\s*=/i.test(loginHtml), false);
 });

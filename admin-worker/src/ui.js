@@ -580,7 +580,7 @@ ${getAppStyles()}
                 <div class="field">
                   <label for="a_user" data-i18n="admin.userLabel">当前管理员账号</label>
                   <div class="pass-row">
-                    <input id="a_user" type="text" readonly />
+                    <input id="a_user" type="text" readonly placeholder="尚未生成，请先点击右侧「重新生成」" data-i18n-placeholder="admin.userUnconfiguredPh" />
                     <button id="copyAdminUserBtn" type="button" class="btn btn-ghost btn-sm" data-action="copy-admin-user" data-i18n="btn.copy">复制</button>
                     <button id="genAdminUserBtn" type="button" class="btn btn-ghost btn-sm" data-action="gen-admin-user" data-i18n="btn.generate">重新生成</button>
                   </div>
@@ -789,10 +789,10 @@ ${getAppStyles()}
   </aside>
 
   <!-- Accessible Multi-line Toast -->
-  <div id="toast" popover="manual" class="toast" role="status" aria-live="polite">
+  <div id="toast" popover="manual" class="toast" role="status" aria-live="polite" aria-hidden="true">
     <span class="toast-dot" aria-hidden="true"></span>
     <span id="toastText" class="toast-text"></span>
-    <button type="button" id="toastCloseBtn" class="toast-close" data-action="close-toast" data-i18n-aria="btn.dismiss" aria-label="关闭提示">×</button>
+    <button type="button" id="toastCloseBtn" class="toast-close" tabindex="-1" data-action="close-toast" data-i18n-aria="btn.dismiss" aria-label="关闭提示">×</button>
   </div>
 
   <script${nonceAttr}>

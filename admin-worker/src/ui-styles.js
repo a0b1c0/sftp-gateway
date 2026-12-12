@@ -463,11 +463,15 @@ textarea:disabled {
 }
 `;
 
+let _cachedLoginStyles = null;
+let _cachedAppStyles = null;
+
 /**
  * Complete CSS for the login page.
  */
 export function getLoginStyles() {
-  return `${BASE_TOKENS_AND_COMMON}
+  if (_cachedLoginStyles) return _cachedLoginStyles;
+  _cachedLoginStyles = `${BASE_TOKENS_AND_COMMON}
 .login-wrap {
   min-height: 100dvh;
   display: flex;
@@ -567,13 +571,15 @@ export function getLoginStyles() {
   }
 }
 `;
+  return _cachedLoginStyles;
 }
 
 /**
  * Complete CSS for the authenticated operations dashboard.
  */
 export function getAppStyles() {
-  return `${BASE_TOKENS_AND_COMMON}
+  if (_cachedAppStyles) return _cachedAppStyles;
+  _cachedAppStyles = `${BASE_TOKENS_AND_COMMON}
 /* App Shell */
 .app {
   display: flex;
@@ -1869,16 +1875,27 @@ dialog.confirm-dialog {
   line-height: 1.45;
   white-space: normal;
   word-break: break-word;
+  visibility: hidden;
   opacity: 0;
   pointer-events: none;
   transform: translateY(-10px);
-  transition: opacity 0.2s ease, transform 0.2s ease;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s ease;
 }
 
 .toast.show {
+  visibility: visible;
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
+}
+
+.cell-err-wrap {
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.4;
+  max-width: 280px;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .toast-dot {
@@ -1981,6 +1998,14 @@ dialog.confirm-dialog {
     width: 100%;
   }
 
+  .pass-row {
+    flex-wrap: wrap;
+  }
+
+  .pass-row input {
+    flex: 1 1 100%;
+  }
+
   .card-body {
     padding: 14px;
   }
@@ -2023,4 +2048,5 @@ dialog.confirm-dialog {
   }
 }
 `;
+  return _cachedAppStyles;
 }

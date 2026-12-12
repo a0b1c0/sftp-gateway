@@ -174,7 +174,18 @@ function loginClientRuntime() {
     const token = String(tokenInput?.value || "").trim();
     lastErrState = null;
     renderLoginError();
-    if (!username || !token) return;
+    if (!username && !token) {
+      lastErrState = { kind: "key", key: "login.errMissing" };
+      renderLoginError();
+      if (userInput) userInput.focus();
+      return;
+    }
+    if (!token) {
+      lastErrState = { kind: "key", key: "login.errMissingPass" };
+      renderLoginError();
+      if (tokenInput) tokenInput.focus();
+      return;
+    }
 
     isBusy = true;
     if (btn) {
@@ -320,6 +331,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   let HANDOFF_DATA = null;
   let SELECTED_ROLE_PRESET = "receiver";
   let usernameUserEdited = false;
+  let DIALOG_SESSION_ID = 0;
+  let DIALOG_SUBMITTING = false;
+  let FW_LOADED = false;
 
   let dialogTriggerEl = null;
   let confirmTriggerEl = null;
@@ -329,7 +343,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
   let PORTS_EDITING = false;
   let PORTS_DRAIN = null; // { targetPorts, totalSecs, startedAt, tickId, pollId, checking }
-  let PORTS_BANNER = null; // { kind: "drain"|"ready"|"timeout"|"error", detail?: string, total?: number, remain?: number }
+  let PORTS_BANNER = null; // { kind: "drain"|"ready"|"timeout"|"error", ... }
 
   /* ---------------- Utilities ---------------- */
 
@@ -388,6 +402,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (!el || !txt) return;
     txt.textContent = String(text || "");
     el.className = "toast " + type;
+    el.setAttribute("aria-hidden", "false");
+    const closeBtn = document.getElementById("toastCloseBtn");
+    if (closeBtn) closeBtn.tabIndex = 0;
     if (typeof el.showPopover === "function") {
       try {
         if (typeof el.hidePopover === "function") el.hidePopover();
@@ -410,6 +427,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const el = document.getElementById("toast");
     if (!el) return;
     el.classList.remove("show");
+    el.setAttribute("aria-hidden", "true");
+    const closeBtn = document.getElementById("toastCloseBtn");
+    if (closeBtn) closeBtn.tabIndex = -1;
     if (typeof el.hidePopover === "function") {
       try {
         el.hidePopover();
@@ -496,6 +516,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       setConnStatus("error");
+      clearAdminPassField();
+      wipeDialogMemory();
       if (!sessionExpiredHandled) {
         sessionExpiredHandled = true;
         toast(t("common.sessionExpired"), "warn", 4500);
@@ -509,6 +531,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
 
     if (!res.ok) {
+      if (res.status === 429) {
+        clearAdminPassField();
+        wipeDialogMemory();
+      }
       if (res.status >= 500) setConnStatus("error");
       const raw = data.error || ("HTTP " + res.status);
       const err = new Error(translateError(res.status, raw));
@@ -523,6 +549,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   }
 
   async function logout() {
+    clearAdminPassField();
+    wipeDialogMemory();
     const btn = document.getElementById("logoutBtn");
     if (btn) {
       btn.disabled = true;
@@ -597,11 +625,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   function openDialog({ title, bodyHtml, submitLabel, cancelLabel, hideSubmit = false, hideCancel = false, triggerEl }) {
     const dlg = document.getElementById("appDialog");
     if (!dlg) return;
+    DIALOG_SESSION_ID++;
+    DIALOG_SUBMITTING = false;
     dialogTriggerEl = triggerEl || document.activeElement;
     const titleEl = document.getElementById("modalTitle");
     const bodyEl = document.getElementById("modalBody");
     const submitBtn = document.getElementById("modalSubmitBtn");
     const cancelBtn = document.getElementById("modalCancelBtn");
+    const closeX = document.getElementById("modalCloseBtn");
 
     if (titleEl) titleEl.textContent = title || "";
     clearModalError();
@@ -615,9 +646,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
     if (cancelBtn) {
       cancelBtn.classList.toggle("hidden", Boolean(hideCancel));
+      cancelBtn.disabled = false;
       cancelBtn.className = hideSubmit ? "btn btn-primary" : "btn btn-ghost";
       cancelBtn.textContent = cancelLabel || t("btn.cancel");
     }
+    if (closeX) closeX.disabled = false;
 
     if (!dlg.open) {
       if (typeof dlg.showModal === "function") dlg.showModal();
@@ -643,7 +676,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     usernameUserEdited = false;
   }
 
-  function closeDialog() {
+  function closeDialog(force = false) {
+    if (DIALOG_SUBMITTING && !force) return;
+    DIALOG_SESSION_ID++;
+    DIALOG_SUBMITTING = false;
     const dlg = document.getElementById("appDialog");
     wipeDialogMemory();
     if (dlg && dlg.open) {
@@ -758,6 +794,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       footEl.classList.toggle("hidden", !footHtml);
     }
     if (bd) bd.classList.remove("hidden");
+    const appRoot = document.getElementById("appRoot");
+    if (appRoot) appRoot.inert = true;
     if (dr) {
       dr.classList.remove("hidden");
       void dr.offsetWidth;
@@ -778,6 +816,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const subEl = document.getElementById("drawerSub");
     const bodyEl = document.getElementById("drawerBody");
     const footEl = document.getElementById("drawerFoot");
+    const appRoot = document.getElementById("appRoot");
+    if (appRoot) appRoot.inert = false;
     if (bd) bd.classList.add("hidden");
     if (dr) {
       dr.classList.remove("open");
@@ -884,7 +924,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     updatePrimaryActionBtn();
 
     if (CURRENT_TAB === "settings" && activeSub === "settings-ports") {
-      if (!STATE.portsInfo || STATE.portsInfo.managed_rules === null) {
+      if (!FW_LOADED) {
         loadFirewallRules(false);
       }
     }
@@ -916,6 +956,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   async function loadFirewallRules(showToast = false) {
     try {
       const gp = await api("/api/gateway-ports?include_firewall=1");
+      FW_LOADED = true;
       if (gp?.ports) GATEWAY_PORTS = gp.ports;
       STATE.portsInfo = gp || null;
       renderPortsPanel();
@@ -934,7 +975,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       const logQs = buildLogQueryString();
       // Probe auth first so an expired session never fires 10 concurrent invalid-cookie requests
       const aa = await api("/api/admin-auth");
-      const [u, r, tg, rt, p, j, l, b, gp, pk] = await Promise.all([
+      STATE.adminAuth = aa || null;
+      const results = await Promise.allSettled([
         api("/api/users"),
         api("/api/path-rules"),
         api("/api/targets"),
@@ -946,28 +988,47 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         api("/api/gateway-ports"),
         api("/api/passkeys"),
       ]);
-      if (gp?.ports) GATEWAY_PORTS = gp.ports;
-      LOG_PAGER.total = Number(l.total ?? (l.logs || []).length);
-      LOG_PAGER.page = Number(l.page || 1);
-      LOG_PAGER.total_pages = Number(l.total_pages || 1);
-      STATE = {
-        users: u.users || [],
-        rules: r.path_rules || [],
-        targets: tg.targets || [],
-        routes: rt.routes || [],
-        pulls: p.pulls || [],
-        jobs: j.jobs || [],
-        logs: l.logs || [],
-        bans: b.bans || [],
-        bansTotal: Number(b.total ?? (b.bans || []).length),
-        bansTruncated: Boolean(b.truncated),
-        viewerIp: String(b.viewer_ip || ""),
-        portsInfo: gp || null,
-        adminAuth: aa || null,
-        passkeys: pk.passkeys || [],
-      };
+      const authExpired = results.some((res) => res.status === "rejected" && res.reason?.isAuthExpired);
+      if (authExpired) return;
+
+      const [rU, rR, rTg, rRt, rP, rJ, rL, rB, rGp, rPk] = results;
+      if (rU.status === "fulfilled") STATE.users = rU.value.users || [];
+      if (rR.status === "fulfilled") STATE.rules = rR.value.path_rules || [];
+      if (rTg.status === "fulfilled") STATE.targets = rTg.value.targets || [];
+      if (rRt.status === "fulfilled") STATE.routes = rRt.value.routes || [];
+      if (rP.status === "fulfilled") STATE.pulls = rP.value.pulls || [];
+      if (rJ.status === "fulfilled") STATE.jobs = rJ.value.jobs || [];
+      if (rL.status === "fulfilled") {
+        const l = rL.value;
+        STATE.logs = l.logs || [];
+        LOG_PAGER.total = Number(l.total ?? STATE.logs.length);
+        LOG_PAGER.page = Number(l.page || 1);
+        LOG_PAGER.total_pages = Number(l.total_pages || 1);
+      }
+      if (rB.status === "fulfilled") {
+        const b = rB.value;
+        STATE.bans = b.bans || [];
+        STATE.bansTotal = Number(b.total ?? STATE.bans.length);
+        STATE.bansTruncated = Boolean(b.truncated);
+        STATE.viewerIp = String(b.viewer_ip || "");
+      }
+      if (rGp.status === "fulfilled") {
+        const gp = rGp.value;
+        if (gp?.ports) GATEWAY_PORTS = gp.ports;
+        STATE.portsInfo = gp || null;
+      }
+      if (rPk.status === "fulfilled") STATE.passkeys = rPk.value.passkeys || [];
+
+      const failedCount = results.filter((res) => res.status === "rejected").length;
       renderAll();
-      if (showToast) toast(t("common.dataRefreshed"), "ok");
+      refreshOpenDrawer();
+      if (failedCount > 0) {
+        setConnStatus("warn");
+        toast(t("common.partialLoadWarn", { failed: failedCount, total: results.length }), "warn", 5500);
+      } else {
+        setConnStatus("ok");
+        if (showToast) toast(t("common.dataRefreshed"), "ok");
+      }
     } catch (e) {
       if (!e.isAuthExpired) {
         toast(t("common.loadFailed", { reason: e.message }), "err");
@@ -1004,8 +1065,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         STATE.jobs = j.jobs || [];
         STATE.targets = tg.targets || [];
       } else if (target === "security-logs") {
-        await fetchLogsPage();
-        if (showToast) toast(t("common.dataRefreshed"), "ok");
+        const ok = await fetchLogsPage();
+        if (ok && showToast) toast(t("common.dataRefreshed"), "ok");
         return;
       } else if (target === "security-bans") {
         const b = await api("/api/ip-bans");
@@ -1019,6 +1080,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         STATE.passkeys = pk.passkeys || [];
       } else if (target === "settings-ports") {
         const gp = await api("/api/gateway-ports?include_firewall=1");
+        FW_LOADED = true;
         if (gp?.ports) GATEWAY_PORTS = gp.ports;
         STATE.portsInfo = gp || null;
       } else {
@@ -1062,19 +1124,22 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     logAbortCtrl = ctrl;
     try {
       const l = await api("/api/audit-logs?" + buildLogQueryString(), ctrl ? { signal: ctrl.signal } : {});
-      if (seq !== logReqSeq) return; // Discard stale out-of-order response
+      if (seq !== logReqSeq) return false; // Discard stale out-of-order response
       STATE.logs = l.logs || [];
       LOG_PAGER.total = Number(l.total || 0);
       LOG_PAGER.page = Number(l.page || 1);
       LOG_PAGER.total_pages = Number(l.total_pages || 1);
       renderCounts();
       renderLogs();
+      if (DRAWER_CONTEXT?.kind === "log") refreshOpenDrawer();
+      return true;
     } catch (e) {
-      if (e && e.name === "AbortError") return;
-      if (seq !== logReqSeq) return;
+      if (e && e.name === "AbortError") return false;
+      if (seq !== logReqSeq) return false;
       if (!e.isAuthExpired) {
         toast(t("common.loadFailed", { reason: e.message }), "err");
       }
+      return false;
     }
   }
 
@@ -1490,7 +1555,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         const tgName = targetMap[x.target_id]?.name || x.target_id;
         const s3Clean = String(x.s3_prefix || "").replace(/^\/+/, "");
         const lastInfo = x.last_error
-          ? '<span class="badge badge-err">' + esc(x.last_error) + "</span>"
+          ? '<div class="cell-err-wrap">' + esc(x.last_error) + "</div>"
           : (x.last_run_at ? fmtTime(x.last_run_at) : t("pulls.neverRun"));
         return (
           "<tr>" +
@@ -1663,7 +1728,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           ? '<span class="badge badge-warn">' + esc(t("bans.autoLevel", { level: x.strike_level })) + "</span>"
           : '<span class="badge badge-err">' + esc(t("bans.manualType")) + "</span>";
         const expHtml = isPerm
-          ? '<span class="badge badge-err">' + esc(t("common.active")) + "</span>"
+          ? '<span class="badge badge-err">' + esc(t("dur.perm")) + "</span>"
           : isExpired
             ? '<span class="badge badge-gray">' + esc(t("common.expired")) + "</span>"
             : '<div class="cell-main num">' + esc(fmtTime(x.banned_until)) + "</div>";
@@ -1736,10 +1801,38 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
   }
 
+  function formatPortsErrorDetail(b) {
+    const lines = [translateError(b.status || 500, b.raw || "")];
+    const d = b.data;
+    if (d && typeof d === "object") {
+      const isEn = getLang() === "en";
+      const flags = [];
+      if (d.rolled_back !== undefined) {
+        flags.push(isEn ? "Config rollback: " + (d.rolled_back ? "done" : "failed") : "配置回滚：" + (d.rolled_back ? "已回滚" : "未回滚"));
+      }
+      if (d.firewall_rolled_back !== undefined) {
+        flags.push(isEn ? "Firewall cleanup: " + (d.firewall_rolled_back ? "done" : "skipped") : "防火墙回滚：" + (d.firewall_rolled_back ? "已清理" : "未清理"));
+      }
+      if (d.late_restart_sent !== undefined) {
+        flags.push(isEn ? "Recovery restart: " + (d.late_restart_sent ? "sent" : "not needed") : "补偿重启：" + (d.late_restart_sent ? "已发送" : "无需触发"));
+      }
+      if (flags.length) lines.push(flags.join(" · "));
+    }
+    return lines.join("\n");
+  }
+
   function renderPortsStatusBanner() {
     const el = document.getElementById("portsStatusBanner");
     if (!el) return;
     if (!PORTS_BANNER) {
+      const fwErr = STATE.portsInfo?.firewall_error;
+      if (fwErr) {
+        el.className = "status-banner banner-err";
+        el.innerHTML =
+          '<div class="banner-head"><span>' + esc(t("ports.fwErrBadge")) + "</span></div>" +
+          '<div class="banner-body">' + esc(translateError(502, fwErr)) + "</div>";
+        return;
+      }
       el.className = "status-banner hidden";
       el.innerHTML = "";
       return;
@@ -1749,7 +1842,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       el.className = "status-banner banner-warn";
       el.innerHTML =
         '<div class="banner-head"><span>' + esc(t("ports.drainTitle")) + "</span></div>" +
-        '<div class="banner-body">' + esc(t("ports.drainDesc", { total: PORTS_BANNER.total, remain: PORTS_BANNER.remain })) + "</div>" +
+        '<div class="banner-body" id="portsDrainDesc">' + esc(t("ports.drainDesc", { total: PORTS_BANNER.total, remain: PORTS_BANNER.remain })) + "</div>" +
         '<div class="banner-actions">' +
         '<button type="button" class="btn btn-ghost btn-sm" data-action="verify-ports-now">' + esc(t("ports.drainVerifyNow")) + "</button>" +
         "</div>";
@@ -1763,17 +1856,29 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         '<button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-ports-banner">' + esc(t("btn.close")) + "</button>" +
         "</div>";
     } else if (PORTS_BANNER.kind === "ready") {
-      el.className = "status-banner banner-ok";
-      el.innerHTML =
-        '<div class="banner-head"><span>' + esc(t("ports.drainReady")) + "</span></div>" +
-        '<div class="banner-actions">' +
-        '<button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-ports-banner">' + esc(t("btn.close")) + "</button>" +
-        "</div>";
+      if (PORTS_BANNER.pruneWarn) {
+        el.className = "status-banner banner-warn";
+        const extraErr = PORTS_BANNER.fwErr ? "\n" + translateError(502, PORTS_BANNER.fwErr) : "";
+        el.innerHTML =
+          '<div class="banner-head"><span>' + esc(t("ports.drainPrunedNoTitle")) + "</span></div>" +
+          '<div class="banner-body">' + esc(t("ports.drainPrunedNo") + extraErr) + "</div>" +
+          '<div class="banner-actions">' +
+          '<button type="button" class="btn btn-primary btn-sm" data-action="verify-ports-now">' + esc(t("ports.drainVerifyNow")) + "</button>" +
+          '<button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-ports-banner">' + esc(t("btn.close")) + "</button>" +
+          "</div>";
+      } else {
+        el.className = "status-banner banner-ok";
+        el.innerHTML =
+          '<div class="banner-head"><span>' + esc(t("ports.drainReady")) + "</span></div>" +
+          '<div class="banner-actions">' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-ports-banner">' + esc(t("btn.close")) + "</button>" +
+          "</div>";
+      }
     } else if (PORTS_BANNER.kind === "error") {
       el.className = "status-banner banner-err";
       el.innerHTML =
         '<div class="banner-head"><span>' + esc(t("ports.rollbackTitle")) + "</span></div>" +
-        '<div class="banner-body">' + esc(PORTS_BANNER.detail || "") + "</div>" +
+        '<div class="banner-body">' + esc(formatPortsErrorDetail(PORTS_BANNER)) + "</div>" +
         '<div class="banner-actions">' +
         '<button type="button" class="btn btn-ghost btn-sm" data-action="verify-ports-now">' + esc(t("ports.drainVerifyNow")) + "</button>" +
         '<button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-ports-banner">' + esc(t("btn.close")) + "</button>" +
@@ -1793,7 +1898,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const editPanel = document.getElementById("portsEditPanel");
     const unlockBtn = document.getElementById("unlockPortsBtn");
     if (editPanel) editPanel.classList.toggle("hidden", !PORTS_EDITING);
-    if (unlockBtn) unlockBtn.classList.toggle("hidden", PORTS_EDITING);
+    if (unlockBtn) {
+      unlockBtn.classList.toggle("hidden", PORTS_EDITING);
+      unlockBtn.disabled = Boolean(PORTS_DRAIN);
+    }
 
     ["p_sftp_en", "p_sftp", "p_ftp_en", "p_ftp", "p_pasv_s", "p_pasv_e"].forEach((fid) => {
       const el = document.getElementById(fid);
@@ -1825,7 +1933,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         badge.textContent = t("ports.fwChecking");
       } else if (info.firewall_error) {
         badge.className = "badge badge-err";
-        badge.textContent = translateError(502, info.firewall_error);
+        badge.textContent = t("ports.fwErrBadge");
       } else if (info.firewall_linked) {
         badge.className = "badge badge-ok";
         badge.textContent = t("ports.fwLinked");
@@ -2193,9 +2301,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   function updateKeyscanPreview() {
     const pre = document.getElementById("keyscanCmdPreview");
     if (!pre) return;
-    const host = (document.getElementById("f_thost")?.value || "").trim() || "sftp.partner.com";
-    const port = (document.getElementById("f_tport")?.value || "").trim() || "22";
-    pre.textContent = "ssh-keyscan -p " + port + " " + host + " | ssh-keygen -lf -";
+    const rawHost = (document.getElementById("f_thost")?.value || "").trim() || "sftp.partner.com";
+    const safeHost = /^[a-zA-Z0-9\[][a-zA-Z0-9._:\-\[\]]{0,252}$/.test(rawHost) ? rawHost : shellQuote(rawHost);
+    const portNum = parseInt((document.getElementById("f_tport")?.value || "22").trim(), 10);
+    const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? String(portNum) : "22";
+    pre.textContent = "ssh-keyscan -p " + safePort + " " + safeHost + " | ssh-keygen -lf -";
   }
 
   function updatePullIntervalPreview() {
@@ -2420,7 +2530,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       '<button type="button" class="btn btn-ghost btn-sm" data-action="copy-keyscan">' + esc(t("form.targetCopyKeyscan")) + "</button>" +
       "</div></div></details>" +
       '<div class="field"><label for="f_tkey">' + esc(t("form.targetSshKey")) + "</label>" +
-      '<textarea id="f_tkey" rows="3" placeholder="' + esc(isEdit ? t("form.targetSshKeyEditPh") : t("form.targetSshKeyPh")) + '"></textarea></div>' +
+      '<textarea id="f_tkey" rows="3" autocomplete="off" spellcheck="false" placeholder="' + esc(isEdit ? t("form.targetSshKeyEditPh") : t("form.targetSshKeyPh")) + '"></textarea></div>' +
       "</div>" +
       '<details class="advanced-box">' +
       "<summary>" + esc(t("common.advanced")) + "</summary>" +
@@ -2446,6 +2556,15 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const r = routeOrNull || {};
     EDIT_CONTEXT = isEdit ? { kind: "route", mode: "edit", id: r.id } : { kind: "route", mode: "create" };
 
+    const hasOrphanUser = Boolean(
+      isEdit &&
+      r.source_user_id &&
+      r.source_user_id !== "*" &&
+      !STATE.users.some((u) => u.id === r.source_user_id)
+    );
+    const orphanOpt = hasOrphanUser
+      ? '<option value="__orphan__" selected>' + esc(t("form.routeOrphan", { id: r.source_user_id })) + "</option>"
+      : "";
     const userOpts = STATE.users
       .map((u) => {
         const label = u.managed_by === "xshipping"
@@ -2464,7 +2583,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       '<input id="f_rname" type="text" value="' + esc(r.name || "") + '" placeholder="' + esc(t("form.routeNamePh")) + '" required /></div>' +
       '<div class="form-row">' +
       '<div class="field"><label for="f_ruser">' + esc(t("form.routeSource")) + "</label>" +
-      '<select id="f_ruser"><option value="*"' + (!r.source_user_id || r.source_user_id === "*" ? " selected" : "") + ">" + esc(t("routes.anyAccount")) + "</option>" + userOpts + "</select></div>" +
+      '<select id="f_ruser">' + orphanOpt + '<option value="*"' + (!hasOrphanUser && (!r.source_user_id || r.source_user_id === "*") ? " selected" : "") + ">" + esc(t("routes.anyAccount")) + "</option>" + userOpts + "</select></div>" +
       '<div class="field"><label for="f_rtarget">' + esc(t("form.routeTarget")) + " *</label>" +
       '<select id="f_rtarget">' + targetOpts + "</select></div>" +
       "</div>" +
@@ -2576,6 +2695,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       '<option value="86400">' + esc(t("dur.24h")) + "</option>" +
       '<option value="604800">' + esc(t("dur.7d")) + "</option>" +
       '<option value="2592000">' + esc(t("dur.30d")) + "</option>" +
+      '<option value="-1">' + esc(t("dur.perm")) + "</option>" +
       "</select></div>" +
       '<div class="field"><label for="f_breason">' + esc(t("form.banReason")) + "</label>" +
       '<input id="f_breason" type="text" value="' + esc(t("form.banDefaultReason")) + '" placeholder="' + esc(t("form.banReasonPh")) + '" /></div>';
@@ -2619,14 +2739,20 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   async function submitModal() {
     if (!EDIT_CONTEXT) return;
     const btn = document.getElementById("modalSubmitBtn");
-    if (btn && btn.disabled) return;
+    const cancelBtn = document.getElementById("modalCancelBtn");
+    const closeX = document.getElementById("modalCloseBtn");
+    if ((btn && btn.disabled) || DIALOG_SUBMITTING) return;
     clearModalError();
 
+    const sessionId = DIALOG_SESSION_ID;
     const { kind, mode, id } = EDIT_CONTEXT;
+    DIALOG_SUBMITTING = true;
     if (btn) {
       btn.disabled = true;
       btn.textContent = t("btn.saving");
     }
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (closeX) closeX.disabled = true;
 
     try {
       if (kind === "user" && mode === "create") {
@@ -2639,9 +2765,15 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         const allowedProtocols = protos || "sftp";
         const allowedIps = String(document.getElementById("f_ips")?.value || "").trim();
         const sshKeys = String(document.getElementById("f_keys")?.value || "").trim();
+        const rawPresetS3 = String(document.getElementById("f_preset_s3")?.value || "")
+          .trim()
+          .replace(/^\/+|\/+$/g, "");
+        const rolePreset = SELECTED_ROLE_PRESET;
+
+        let createdUser = PENDING_CREATED_USER;
 
         // Step 1: Create user once; skip if retrying after partial path-rule failure
-        if (!PENDING_CREATED_USER) {
+        if (!createdUser) {
           const created = await api("/api/users", {
             method: "POST",
             body: JSON.stringify({
@@ -2653,7 +2785,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
               note,
             }),
           });
-          PENDING_CREATED_USER = {
+          createdUser = {
             id: created.id,
             username: created.username || username,
             note,
@@ -2661,6 +2793,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
             allowed_protocols: allowedProtocols,
             rulesCreated: { inbox: false, outbox: false },
           };
+          if (sessionId === DIALOG_SESSION_ID) {
+            PENDING_CREATED_USER = createdUser;
+          }
           // Immediately refresh users so newly created account is visible in state
           try {
             const uRes = await api("/api/users");
@@ -2668,76 +2803,90 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
             renderCounts();
             renderUsers();
           } catch {}
+          if (sessionId !== DIALOG_SESSION_ID) return;
         }
 
         // Step 2: Create preset folder rules (idempotent retry on partial failure)
-        const baseDir =
-          String(document.getElementById("f_preset_s3")?.value || "")
-            .trim()
-            .replace(/^\/+|\/+$/g, "") || PENDING_CREATED_USER.username;
+        const baseDir = rawPresetS3 || createdUser.username;
 
-        const createdFolders = [];
         try {
-          if (SELECTED_ROLE_PRESET === "receiver" || SELECTED_ROLE_PRESET === "both") {
-            if (!PENDING_CREATED_USER.rulesCreated.inbox) {
+          if (rolePreset === "receiver" || rolePreset === "both") {
+            if (!createdUser.rulesCreated.inbox) {
               await api("/api/path-rules", {
                 method: "POST",
                 body: JSON.stringify({
-                  user_id: PENDING_CREATED_USER.id,
+                  user_id: createdUser.id,
                   virtual_path: "/inbox",
                   s3_prefix: baseDir + "/inbox/",
                   permissions: "list,write,rename",
                 }),
               });
-              PENDING_CREATED_USER.rulesCreated.inbox = true;
+              createdUser.rulesCreated.inbox = true;
             }
-            createdFolders.push({ virtual_path: "/inbox", perms: ["list", "write", "rename"] });
           }
-          if (SELECTED_ROLE_PRESET === "sender" || SELECTED_ROLE_PRESET === "both") {
-            if (!PENDING_CREATED_USER.rulesCreated.outbox) {
+          if (sessionId !== DIALOG_SESSION_ID) return;
+          if (rolePreset === "sender" || rolePreset === "both") {
+            if (!createdUser.rulesCreated.outbox) {
               await api("/api/path-rules", {
                 method: "POST",
                 body: JSON.stringify({
-                  user_id: PENDING_CREATED_USER.id,
+                  user_id: createdUser.id,
                   virtual_path: "/outbox",
                   s3_prefix: baseDir + "/outbox/",
                   permissions: "list,read",
                 }),
               });
-              PENDING_CREATED_USER.rulesCreated.outbox = true;
+              createdUser.rulesCreated.outbox = true;
             }
-            createdFolders.push({ virtual_path: "/outbox", perms: ["list", "read"] });
           }
         } catch (ruleErr) {
-          // Partial failure: keep PENDING_CREATED_USER, lock already-created account fields, open advanced box
-          ["f_name", "f_pass", "f_note"].forEach((fid) => {
+          if (sessionId !== DIALOG_SESSION_ID) return;
+          // Partial failure: keep PENDING_CREATED_USER, lock ALL already-committed Step-1 account controls, open advanced box
+          ["f_name", "f_pass", "f_note", "f_ips", "f_keys"].forEach((fid) => {
             const el = document.getElementById(fid);
             if (el) el.disabled = true;
           });
+          document
+            .querySelectorAll('#modalBody input[name="f_proto"], #modalBody [data-action="gen-username"], #modalBody [data-action="gen-pass"]')
+            .forEach((el) => {
+              el.disabled = true;
+            });
           const advBox = document.getElementById("partnerAdvBox");
           if (advBox) advBox.open = true;
           showModalError(
-            t("form.partialRuleNotice", { username: PENDING_CREATED_USER.username }) + " — " + ruleErr.message
+            t("form.partialRuleNotice", { username: createdUser.username }) + " — " + ruleErr.message
           );
           await refreshView("partners-accounts", false);
           return;
         }
 
+        if (sessionId !== DIALOG_SESSION_ID) return;
+
+        // Build handoff folders strictly from actually created rules
+        const createdFolders = [];
+        if (createdUser.rulesCreated.inbox) {
+          createdFolders.push({ virtual_path: "/inbox", perms: ["list", "write", "rename"] });
+        }
+        if (createdUser.rulesCreated.outbox) {
+          createdFolders.push({ virtual_path: "/outbox", perms: ["list", "read"] });
+        }
+
         // Step 3: Refresh and flip dialog into Handoff Delivery Card (do NOT close!)
         const snapshot = {
-          note: PENDING_CREATED_USER.note,
+          note: createdUser.note,
           host: GATEWAY_HOST,
           protocolLines: buildProtocolLines({
-            username: PENDING_CREATED_USER.username,
-            allowed_protocols: PENDING_CREATED_USER.allowed_protocols,
+            username: createdUser.username,
+            allowed_protocols: createdUser.allowed_protocols,
           }),
-          username: PENDING_CREATED_USER.username,
-          password: PENDING_CREATED_USER.password,
+          username: createdUser.username,
+          password: createdUser.password,
           folders: createdFolders,
         };
         PENDING_CREATED_USER = null;
         EDIT_CONTEXT = null;
         await refreshView("partners-accounts", false);
+        if (sessionId !== DIALOG_SESSION_ID) return;
         toast(t("common.saved"), "ok");
         showHandoffDeliveryCard(snapshot);
         return;
@@ -2760,7 +2909,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           }),
         });
         toast(t("common.updated"), "ok");
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("partners-accounts", false);
         return;
       }
@@ -2793,7 +2942,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           });
           toast(t("common.saved"), "ok");
         }
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("partners-rules", false);
         return;
       }
@@ -2823,17 +2972,23 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           await api("/api/targets", { method: "POST", body: JSON.stringify(payload) });
           toast(t("common.saved"), "ok");
         }
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("transfers-targets", false);
         return;
       }
 
       if (kind === "route") {
+        const srcUserId = String(document.getElementById("f_ruser")?.value || "*");
+        if (srcUserId === "__orphan__") {
+          showModalError(t("form.routeOrphanErr"));
+          return;
+        }
+        const rawPrefix = String(document.getElementById("f_rprefix")?.value || "").trim();
         const payload = {
           name: String(document.getElementById("f_rname")?.value || "").trim(),
-          source_user_id: String(document.getElementById("f_ruser")?.value || "*"),
+          source_user_id: srcUserId,
           target_id: String(document.getElementById("f_rtarget")?.value || ""),
-          source_path_prefix: String(document.getElementById("f_rprefix")?.value || "/inbox").trim(),
+          source_path_prefix: rawPrefix || "/",
           filename_glob: String(document.getElementById("f_rglob")?.value || "*").trim() || "*",
           target_subpath: String(document.getElementById("f_rsub")?.value || "").trim(),
         };
@@ -2846,7 +3001,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           await api("/api/routes", { method: "POST", body: JSON.stringify(payload) });
           toast(t("common.saved"), "ok");
         }
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("transfers-routes", false);
         return;
       }
@@ -2870,7 +3025,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           await api("/api/pulls", { method: "POST", body: JSON.stringify(payload) });
           toast(t("common.saved"), "ok");
         }
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("transfers-pulls", false);
         return;
       }
@@ -2886,7 +3041,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           }),
         });
         toast(t("common.saved"), "ok");
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("transfers-jobs", false);
         return;
       }
@@ -2906,7 +3061,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           }),
         });
         toast(t("common.saved"), "ok");
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("security-bans", false);
         return;
       }
@@ -2917,6 +3072,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         }
         const pkName = String(document.getElementById("f_pkname")?.value || "").trim() || t("form.passkeyDefaultName");
         const opts = await api("/api/passkeys/register/options", { method: "POST" });
+        if (sessionId !== DIALOG_SESSION_ID) return;
         const publicKey = {
           challenge: b64uToBuf(opts.challenge),
           rp: opts.rp,
@@ -2935,6 +3091,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           })),
         };
         const cred = await navigator.credentials.create({ publicKey });
+        if (sessionId !== DIALOG_SESSION_ID) return;
         if (!cred) throw new Error(t("login.passkeyNoCred"));
         const spki = cred.response.getPublicKey?.();
         const authData = cred.response.getAuthenticatorData?.();
@@ -2955,21 +3112,26 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           }),
         });
         toast(t("passkey.registerOk"), "ok");
-        closeDialog();
+        if (sessionId === DIALOG_SESSION_ID) closeDialog(true);
         await refreshView("settings-admin", false);
         return;
       }
     } catch (e) {
-      if (!e.isAuthExpired) {
+      if (sessionId === DIALOG_SESSION_ID && !e.isAuthExpired) {
         const msg = e?.name === "NotAllowedError" || e?.name === "InvalidStateError"
           ? translateError(0, e.name)
           : (e?.message || String(e));
         showModalError(msg);
       }
     } finally {
-      if (btn && btn.isConnected) {
-        btn.disabled = false;
-        btn.textContent = btn.dataset.defaultLabel || t("btn.save");
+      if (sessionId === DIALOG_SESSION_ID) {
+        DIALOG_SUBMITTING = false;
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = btn.dataset.defaultLabel || t("btn.save");
+        }
+        if (cancelBtn && cancelBtn.isConnected) cancelBtn.disabled = false;
+        if (closeX && closeX.isConnected) closeX.disabled = false;
       }
     }
   }
@@ -2989,22 +3151,24 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       });
       if (!ok) return;
     }
-    try {
-      await api("/api/users/" + id, {
-        method: "PUT",
-        body: JSON.stringify({
-          enabled: Boolean(nextEnabled),
-          allowed_protocols: u.allowed_protocols,
-          ssh_public_keys: u.ssh_public_keys,
-          allowed_ips: u.allowed_ips,
-          note: u.note,
-        }),
-      });
-      toast(t("common.updated"), "ok");
-      await refreshView("partners-accounts", false);
-    } catch (e) {
-      if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
-    }
+    await withButtonBusy(triggerEl, async () => {
+      try {
+        await api("/api/users/" + id, {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: Boolean(nextEnabled),
+            allowed_protocols: u.allowed_protocols,
+            ssh_public_keys: u.ssh_public_keys,
+            allowed_ips: u.allowed_ips,
+            note: u.note,
+          }),
+        });
+        toast(t("common.updated"), "ok");
+        await refreshView("partners-accounts", false);
+      } catch (e) {
+        if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    });
   }
 
   async function toggleTarget(id, nextEnabled, triggerEl) {
@@ -3020,28 +3184,30 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       });
       if (!ok) return;
     }
-    try {
-      await api("/api/targets/" + id, {
-        method: "PUT",
-        body: JSON.stringify({
-          name: tg.name,
-          protocol: tg.protocol,
-          host: tg.host,
-          port: Number(tg.port),
-          username: tg.username,
-          password: "",
-          ssh_private_key: "",
-          ssh_host_key_fingerprint: tg.ssh_host_key_fingerprint || "",
-          remote_dir: tg.remote_dir || "/",
-          use_temp_suffix: Boolean(tg.use_temp_suffix),
-          enabled: Boolean(nextEnabled),
-        }),
-      });
-      toast(t("common.updated"), "ok");
-      await refreshView("transfers-targets", false);
-    } catch (e) {
-      if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
-    }
+    await withButtonBusy(triggerEl, async () => {
+      try {
+        await api("/api/targets/" + id, {
+          method: "PUT",
+          body: JSON.stringify({
+            name: tg.name,
+            protocol: tg.protocol,
+            host: tg.host,
+            port: Number(tg.port),
+            username: tg.username,
+            password: "",
+            ssh_private_key: "",
+            ssh_host_key_fingerprint: tg.ssh_host_key_fingerprint || "",
+            remote_dir: tg.remote_dir || "/",
+            use_temp_suffix: Boolean(tg.use_temp_suffix),
+            enabled: Boolean(nextEnabled),
+          }),
+        });
+        toast(t("common.updated"), "ok");
+        await refreshView("transfers-targets", false);
+      } catch (e) {
+        if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    });
   }
 
   async function toggleRoute(id, nextEnabled, triggerEl) {
@@ -3057,16 +3223,18 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       });
       if (!ok) return;
     }
-    try {
-      await api("/api/routes/" + id, {
-        method: "PUT",
-        body: JSON.stringify({ ...r, enabled: Boolean(nextEnabled) }),
-      });
-      toast(t("common.updated"), "ok");
-      await refreshView("transfers-routes", false);
-    } catch (e) {
-      if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
-    }
+    await withButtonBusy(triggerEl, async () => {
+      try {
+        await api("/api/routes/" + id, {
+          method: "PUT",
+          body: JSON.stringify({ ...r, enabled: Boolean(nextEnabled) }),
+        });
+        toast(t("common.updated"), "ok");
+        await refreshView("transfers-routes", false);
+      } catch (e) {
+        if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    });
   }
 
   async function togglePull(id, nextEnabled, triggerEl) {
@@ -3082,16 +3250,18 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       });
       if (!ok) return;
     }
-    try {
-      await api("/api/pulls/" + id, {
-        method: "PUT",
-        body: JSON.stringify({ ...p, enabled: Boolean(nextEnabled) }),
-      });
-      toast(t("common.updated"), "ok");
-      await refreshView("transfers-pulls", false);
-    } catch (e) {
-      if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
-    }
+    await withButtonBusy(triggerEl, async () => {
+      try {
+        await api("/api/pulls/" + id, {
+          method: "PUT",
+          body: JSON.stringify({ ...p, enabled: Boolean(nextEnabled) }),
+        });
+        toast(t("common.updated"), "ok");
+        await refreshView("transfers-pulls", false);
+      } catch (e) {
+        if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    });
   }
 
   async function deleteResource({ url, name, subtab, titleKey, descKey, descVars, confirmBtnKey, successToast, closeDrawerAfter, triggerEl }) {
@@ -3103,14 +3273,16 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       triggerEl,
     });
     if (!ok) return;
-    try {
-      await api(url, { method: "DELETE" });
-      toast(successToast || t("common.deleted"), "ok");
-      if (closeDrawerAfter) closeDrawer();
-      await refreshView(subtab, false);
-    } catch (e) {
-      if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
-    }
+    await withButtonBusy(triggerEl, async () => {
+      try {
+        await api(url, { method: "DELETE" });
+        toast(successToast || t("common.deleted"), "ok");
+        if (closeDrawerAfter) closeDrawer();
+        await refreshView(subtab, false);
+      } catch (e) {
+        if (!e.isAuthExpired) toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    });
   }
 
   /* ---------------- Admin Credentials ---------------- */
@@ -3186,26 +3358,68 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     PORTS_DRAIN = null;
   }
 
+  function validatePortsClient(p) {
+    if (!p.sftp_enabled && !p.ftp_enabled) {
+      return t("ports.errNoneEnabled");
+    }
+    const reserved = [22, 25, 53, 80, 443, 26379];
+    const isPort = (v) => Number.isInteger(v) && v >= 1 && v <= 65535;
+    if (!isPort(p.sftp_port) || !isPort(p.ftp_port) || !isPort(p.pasv_start) || !isPort(p.pasv_end)) {
+      return translateError(400, "port must be 1-65535");
+    }
+    if (p.pasv_start < 1024 || p.pasv_end < 1024 || p.pasv_end < p.pasv_start || p.pasv_end - p.pasv_start + 1 > 10) {
+      return t("ports.errPasvRange");
+    }
+    if (p.sftp_enabled && reserved.includes(p.sftp_port)) return t("ports.errReservedPort");
+    if (p.ftp_enabled && reserved.includes(p.ftp_port)) return t("ports.errReservedPort");
+    if (p.ftp_enabled && reserved.some((rp) => rp >= p.pasv_start && rp <= p.pasv_end)) {
+      return t("ports.errReservedPort");
+    }
+    if (p.sftp_enabled && p.sftp_port === 8443) return t("ports.errPortConflict");
+    if (p.ftp_enabled && p.ftp_port === 8443) return t("ports.errPortConflict");
+    if (p.ftp_enabled && 8443 >= p.pasv_start && 8443 <= p.pasv_end) return t("ports.errPortConflict");
+    if (p.sftp_enabled && p.ftp_enabled) {
+      if (p.sftp_port === p.ftp_port) return t("ports.errPortConflict");
+      if (p.sftp_port >= p.pasv_start && p.sftp_port <= p.pasv_end) return t("ports.errPortConflict");
+    }
+    if (p.ftp_enabled && p.ftp_port >= p.pasv_start && p.ftp_port <= p.pasv_end) {
+      return t("ports.errPortConflict");
+    }
+    return "";
+  }
+
   async function verifyPortsNow(manual = false) {
     if (PORTS_DRAIN && PORTS_DRAIN.checking) return;
     if (PORTS_DRAIN) PORTS_DRAIN.checking = true;
     try {
-      const gp = await api("/api/gateway-ports?include_firewall=1&probe_live=1");
+      const gp = await api("/api/gateway-ports/verify", { method: "POST" });
+      FW_LOADED = true;
       if (gp?.ports) GATEWAY_PORTS = gp.ports;
       STATE.portsInfo = gp || null;
+      const pruneWarn = Boolean(gp?.firewall_linked && gp?.firewall_pruned === false);
+      const liveStatus = gp?.live_status || "unreachable";
+
       if (PORTS_DRAIN) {
         if (gp?.live_verified === true && portsEqual(gp.live_ports, PORTS_DRAIN.targetPorts)) {
           stopPortsDrain();
-          PORTS_BANNER = { kind: "ready" };
-          toast(t("ports.drainReady"), "ok");
+          PORTS_BANNER = { kind: "ready", pruneWarn, fwErr: gp?.firewall_error || "" };
+          toast(pruneWarn ? t("ports.drainPrunedNo") : t("ports.drainReady"), pruneWarn ? "warn" : "ok", pruneWarn ? 6500 : undefined);
         } else if (manual) {
-          toast(t("ports.drainTitle"), "warn");
+          toast(t("ports.verifyNotReady", { status: liveStatus }), "warn");
         }
-      } else if (PORTS_BANNER?.kind === "timeout" && gp?.live_verified === true) {
-        PORTS_BANNER = { kind: "ready" };
-        toast(t("ports.drainReady"), "ok");
+      } else if (PORTS_BANNER?.kind === "timeout" || PORTS_BANNER?.kind === "error" || (PORTS_BANNER?.kind === "ready" && PORTS_BANNER.pruneWarn)) {
+        if (gp?.live_verified === true) {
+          PORTS_BANNER = { kind: "ready", pruneWarn, fwErr: gp?.firewall_error || "" };
+          toast(pruneWarn ? t("ports.drainPrunedNo") : t("ports.drainReady"), pruneWarn ? "warn" : "ok", pruneWarn ? 6500 : undefined);
+        } else if (manual) {
+          toast(t("ports.verifyNotReady", { status: liveStatus }), "warn");
+        }
       } else if (manual) {
-        toast(gp?.live_verified === true ? t("ports.drainReady") : t("ports.fwRefreshed"), "ok");
+        if (gp?.live_verified === true) {
+          toast(pruneWarn ? t("ports.drainPrunedNo") : t("ports.drainReady"), pruneWarn ? "warn" : "ok", pruneWarn ? 6500 : undefined);
+        } else {
+          toast(t("ports.verifyNotReady", { status: liveStatus }), "warn");
+        }
       }
       renderPortsPanel();
       renderEndpoints();
@@ -3230,11 +3444,16 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       const elapsed = Math.floor((Date.now() - PORTS_DRAIN.startedAt) / 1000);
       const remain = Math.max(0, PORTS_DRAIN.totalSecs - elapsed);
       PORTS_BANNER = { kind: "drain", total: PORTS_DRAIN.totalSecs, remain };
-      renderPortsStatusBanner();
+      const descEl = document.getElementById("portsDrainDesc");
+      if (descEl) {
+        descEl.textContent = t("ports.drainDesc", { total: PORTS_DRAIN.totalSecs, remain });
+      } else {
+        renderPortsStatusBanner();
+      }
       if (remain <= 0) {
         stopPortsDrain();
         PORTS_BANNER = { kind: "timeout" };
-        renderPortsStatusBanner();
+        renderPortsPanel();
       }
     }, 1000);
 
@@ -3243,9 +3462,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }, 5000);
 
     PORTS_DRAIN = { targetPorts, totalSecs, startedAt, tickId, pollId, checking: false };
+    renderPortsPanel();
   }
 
   async function saveGatewayPorts(triggerEl) {
+    if (PORTS_DRAIN) {
+      toast(t("ports.drainTitle"), "warn");
+      return;
+    }
     const cur = STATE.portsInfo?.ports || GATEWAY_PORTS;
     const nextPayload = {
       sftp_enabled: Boolean(document.getElementById("p_sftp_en")?.checked),
@@ -3256,6 +3480,12 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       pasv_end: Number(document.getElementById("p_pasv_e")?.value),
       reload_port: 8443,
     };
+
+    const clientErr = validatePortsClient(nextPayload);
+    if (clientErr) {
+      toast(clientErr, "err", 5500);
+      return;
+    }
 
     const diffs = [];
     const fmtSvc = (en, port) => (en ? t("ports.serviceOn", { port }) : t("ports.serviceOff"));
@@ -3308,32 +3538,19 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       } else {
         stopPortsDrain();
         if (res.ports) GATEWAY_PORTS = res.ports;
-        PORTS_BANNER = { kind: "ready" };
+        PORTS_BANNER = { kind: "ready", pruneWarn: false };
         toast(t("ports.drainReady"), "ok");
       }
       await refreshView("settings-ports", false);
     } catch (e) {
       if (!e.isAuthExpired) {
-        stopPortsDrain();
-        const lines = [e.message];
-        const d = e.data;
-        if (d && typeof d === "object") {
-          if (d.error && d.error !== e.message) lines.push(d.error);
-          const isEn = getLang() === "en";
-          const flags = [];
-          if (d.rolled_back !== undefined) {
-            flags.push(isEn ? "Config rollback: " + (d.rolled_back ? "done" : "failed") : "配置回滚：" + (d.rolled_back ? "已回滚" : "未回滚"));
-          }
-          if (d.firewall_rolled_back !== undefined) {
-            flags.push(isEn ? "Firewall cleanup: " + (d.firewall_rolled_back ? "done" : "skipped") : "防火墙回滚：" + (d.firewall_rolled_back ? "已清理" : "未清理"));
-          }
-          if (d.late_restart_sent !== undefined) {
-            flags.push(isEn ? "Recovery restart: " + (d.late_restart_sent ? "sent" : "not needed") : "补偿重启：" + (d.late_restart_sent ? "已发送" : "无需触发"));
-          }
-          if (flags.length) lines.push(flags.join(" · "));
+        if (e.status === 400) {
+          toast(e.message, "err", 5500);
+          return;
         }
-        PORTS_BANNER = { kind: "error", detail: lines.join("\n") };
-        renderPortsStatusBanner();
+        stopPortsDrain();
+        PORTS_BANNER = { kind: "error", status: e.status || 500, raw: e.raw || e.message, data: e.data || null };
+        renderPortsPanel();
         await refreshView("settings-ports", false);
       }
     } finally {
@@ -3355,6 +3572,12 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (langBtn) {
       langBtn.textContent = t("lang.switchLabel");
       langBtn.setAttribute("aria-label", t("lang.switchAria"));
+    }
+
+    const aPass = document.getElementById("a_pass");
+    const aPassBtn = document.getElementById("toggleAdminPassBtn");
+    if (aPass && aPassBtn) {
+      aPassBtn.textContent = aPass.type === "text" ? t("btn.hide") : t("btn.show");
     }
 
     setConnStatus(connMode);
@@ -3409,6 +3632,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       setActiveChip("jobs", "all");
       renderJobs();
     } else if (group === "logs") {
+      clearTimeout(logFilterTimer);
       FILTERS.logsChip = "all";
       LOG_PAGER.q = "";
       LOG_PAGER.status = "";
@@ -3450,8 +3674,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       if (j === "partners") switchWorkspace("partners", "partners-accounts");
       else if (j === "transfers") switchWorkspace("transfers", "transfers-targets");
       else if (j === "jobs-fail") {
-        FILTERS.jobsStatus = "failed";
-        setActiveChip("jobs", "failed");
+        const failedCount = STATE.jobs.filter((x) => x.status === "failed").length;
+        const pendingCount = STATE.jobs.filter((x) => x.status === "pending" || x.status === "running").length;
+        const nextFilter = failedCount > 0 ? "failed" : (pendingCount > 0 ? "pending" : "all");
+        FILTERS.jobsStatus = nextFilter;
+        setActiveChip("jobs", nextFilter);
         switchWorkspace("transfers", "transfers-jobs");
         renderJobs();
       } else if (j === "bans") {
@@ -3474,6 +3701,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         FILTERS.jobsStatus = val;
         renderJobs();
       } else if (group === "logs") {
+        clearTimeout(logFilterTimer);
         FILTERS.logsChip = val;
         LOG_PAGER.status = val === "fail" ? "fail" : "";
         LOG_PAGER.protocol = val === "partner" ? "partner" : (val === "admin" ? "admin" : "");
@@ -3526,6 +3754,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     } else if (action === "open-job-drawer") {
       openJobDrawer(id, btn);
     } else if (action === "jump-user-logs") {
+      clearTimeout(logFilterTimer);
       const uname = String(username || "");
       closeDrawer();
       FILTERS.logsChip = "all";
@@ -3562,19 +3791,17 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     } else if (action === "edit-user") {
       openEditUserModal(id, btn);
     } else if (action === "toggle-user") {
-      withButtonBusy(btn, () => toggleUser(id, Number(next), btn));
+      toggleUser(id, Number(next), btn);
     } else if (action === "del-user") {
       const u = STATE.users.find((x) => x.id === id);
       if (u) {
-        withButtonBusy(btn, () =>
-          deleteResource({
-            url: "/api/users/" + id,
-            name: u.username,
-            subtab: "partners-accounts",
-            closeDrawerAfter: true,
-            triggerEl: btn,
-          })
-        );
+        deleteResource({
+          url: "/api/users/" + id,
+          name: u.username,
+          subtab: "partners-accounts",
+          closeDrawerAfter: true,
+          triggerEl: btn,
+        });
       }
     } else if (action === "edit-rule") {
       const r = STATE.rules.find((x) => x.id === id);
@@ -3582,65 +3809,57 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     } else if (action === "del-rule") {
       const r = STATE.rules.find((x) => x.id === id);
       if (r) {
-        withButtonBusy(btn, () =>
-          deleteResource({
-            url: "/api/path-rules/" + id,
-            name: r.virtual_path,
-            subtab: "partners-rules",
-            triggerEl: btn,
-          })
-        );
+        deleteResource({
+          url: "/api/path-rules/" + id,
+          name: r.virtual_path,
+          subtab: "partners-rules",
+          triggerEl: btn,
+        });
       }
     } else if (action === "edit-target") {
       const tg = STATE.targets.find((x) => x.id === id);
       if (tg) openTargetModal(tg, btn);
     } else if (action === "toggle-target") {
-      withButtonBusy(btn, () => toggleTarget(id, Number(next), btn));
+      toggleTarget(id, Number(next), btn);
     } else if (action === "del-target") {
       const tg = STATE.targets.find((x) => x.id === id);
       if (tg) {
-        withButtonBusy(btn, () =>
-          deleteResource({
-            url: "/api/targets/" + id,
-            name: tg.name,
-            subtab: "transfers-targets",
-            triggerEl: btn,
-          })
-        );
+        deleteResource({
+          url: "/api/targets/" + id,
+          name: tg.name,
+          subtab: "transfers-targets",
+          triggerEl: btn,
+        });
       }
     } else if (action === "edit-route") {
       const r = STATE.routes.find((x) => x.id === id);
       if (r) openRouteModal(r, btn);
     } else if (action === "toggle-route") {
-      withButtonBusy(btn, () => toggleRoute(id, Number(next), btn));
+      toggleRoute(id, Number(next), btn);
     } else if (action === "del-route") {
       const r = STATE.routes.find((x) => x.id === id);
       if (r) {
-        withButtonBusy(btn, () =>
-          deleteResource({
-            url: "/api/routes/" + id,
-            name: r.name,
-            subtab: "transfers-routes",
-            triggerEl: btn,
-          })
-        );
+        deleteResource({
+          url: "/api/routes/" + id,
+          name: r.name,
+          subtab: "transfers-routes",
+          triggerEl: btn,
+        });
       }
     } else if (action === "edit-pull") {
       const p = STATE.pulls.find((x) => x.id === id);
       if (p) openPullModal(p, btn);
     } else if (action === "toggle-pull") {
-      withButtonBusy(btn, () => togglePull(id, Number(next), btn));
+      togglePull(id, Number(next), btn);
     } else if (action === "del-pull") {
       const p = STATE.pulls.find((x) => x.id === id);
       if (p) {
-        withButtonBusy(btn, () =>
-          deleteResource({
-            url: "/api/pulls/" + id,
-            name: p.name,
-            subtab: "transfers-pulls",
-            triggerEl: btn,
-          })
-        );
+        deleteResource({
+          url: "/api/pulls/" + id,
+          name: p.name,
+          subtab: "transfers-pulls",
+          triggerEl: btn,
+        });
       }
     } else if (action === "run-pull") {
       withButtonBusy(btn, async () => {
@@ -3663,33 +3882,29 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         }
       });
     } else if (action === "unban-ip") {
-      withButtonBusy(btn, () =>
-        deleteResource({
-          url: "/api/ip-bans/" + id,
-          name: ip || "",
-          subtab: "security-bans",
-          titleKey: "confirm.unbanTitle",
-          descKey: "confirm.unbanDesc",
-          descVars: { ip: ip || "" },
-          confirmBtnKey: "confirm.unbanBtn",
-          successToast: t("bans.unbanned", { ip: ip || "" }),
-          triggerEl: btn,
-        })
-      );
+      deleteResource({
+        url: "/api/ip-bans/" + id,
+        name: ip || "",
+        subtab: "security-bans",
+        titleKey: "confirm.unbanTitle",
+        descKey: "confirm.unbanDesc",
+        descVars: { ip: ip || "" },
+        confirmBtnKey: "confirm.unbanBtn",
+        successToast: t("bans.unbanned", { ip: ip || "" }),
+        triggerEl: btn,
+      });
     } else if (action === "del-passkey") {
-      withButtonBusy(btn, () =>
-        deleteResource({
-          url: "/api/passkeys/" + id,
-          name: name || "",
-          subtab: "settings-admin",
-          titleKey: "confirm.deleteTitle",
-          descKey: "confirm.passkeyDeleteDesc",
-          descVars: { name: name || "" },
-          confirmBtnKey: "confirm.deleteBtn",
-          successToast: t("passkey.deleteOk"),
-          triggerEl: btn,
-        })
-      );
+      deleteResource({
+        url: "/api/passkeys/" + id,
+        name: name || "",
+        subtab: "settings-admin",
+        titleKey: "confirm.deleteTitle",
+        descKey: "confirm.passkeyDeleteDesc",
+        descVars: { name: name || "" },
+        confirmBtnKey: "confirm.deleteBtn",
+        successToast: t("passkey.deleteOk"),
+        triggerEl: btn,
+      });
     } else if (action === "toggle-pass") {
       togglePassVis(target, btn);
     } else if (action === "gen-pass") {
@@ -3745,7 +3960,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     } else if (action === "dismiss-ports-banner") {
       stopPortsDrain();
       PORTS_BANNER = null;
-      renderPortsStatusBanner();
+      renderPortsPanel();
     } else if (action === "log-page") {
       let targetPage = LOG_PAGER.page;
       if (page === "first") targetPage = 1;
@@ -3839,9 +4054,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   if (appDialog) {
     appDialog.addEventListener("cancel", (ev) => {
       ev.preventDefault();
-      closeDialog();
+      if (!DIALOG_SUBMITTING) closeDialog();
     });
   }
+
+  window.addEventListener("pagehide", () => {
+    clearAdminPassField();
+    wipeDialogMemory();
+  });
 
   const confirmForm = document.getElementById("confirmForm");
   if (confirmForm) {
@@ -3881,8 +4101,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   refreshAll(false);
 }
 
+let _cachedLoginScript = null;
+let _cachedAppRuntimeSrc = null;
+
 export function getLoginClientScript() {
-  return serializeRuntime(loginClientRuntime);
+  if (!_cachedLoginScript) {
+    _cachedLoginScript = serializeRuntime(loginClientRuntime);
+  }
+  return _cachedLoginScript;
 }
 
 export function getAppClientScript({ gatewayHost = "", ports = {} } = {}) {
@@ -3896,8 +4122,16 @@ export function getAppClientScript({ gatewayHost = "", ports = {} } = {}) {
     pasv_end: Number(ports.pasv_end || 50009),
     reload_port: Number(ports.reload_port || 8443),
   };
-  return serializeRuntime(
-    appClientRuntime,
-    safeJsonForScript(safeHost) + ", " + safeJsonForScript(initialPorts)
+  if (!_cachedAppRuntimeSrc) {
+    _cachedAppRuntimeSrc = appClientRuntime.toString().replace(/<\/script/gi, "<\\/script");
+  }
+  return (
+    "(" +
+    _cachedAppRuntimeSrc +
+    ")(" +
+    safeJsonForScript(safeHost) +
+    ", " +
+    safeJsonForScript(initialPorts) +
+    ");"
   );
 }
