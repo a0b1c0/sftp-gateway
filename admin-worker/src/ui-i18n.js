@@ -17,6 +17,9 @@ export const I18N_DICT = {
     "nav.menuOpen": "打开导航菜单",
     "nav.menuClose": "关闭导航菜单",
     "nav.aria": "主工作区导航",
+    "nav.groupBusiness": "业务运营",
+    "nav.groupSystem": "安全与系统",
+    "nav.systemControls": "系统控制",
 
     // Connection Status (real dynamic state)
     "conn.connecting": "正在连接后台...",
@@ -132,13 +135,13 @@ export const I18N_DICT = {
     "cta.addPasskey": "+ 绑定免密设备",
 
     // Workspace 1: Guide & KPIs
-    "guide.summary": "对外传输地址与 3 步快速上手",
-    "guide.endpointsLabel": "给合作方连接的地址",
-    "guide.sftpLabel": "SFTP 加密地址",
-    "guide.ftpLabel": "FTPS / FTP 地址",
+    "guide.toggleLabel": "使用指引",
+    "guide.endpointsLabel": "对外连接地址",
+    "guide.sftpLabel": "SFTP",
+    "guide.ftpLabel": "FTPS / FTP",
     "guide.copyTip": "点击复制地址",
     "guide.copiedEp": "已复制对外连接地址：{value}",
-    "guide.isolatedHint": "本后台仅限内部管理，与外部文件传输入口隔离",
+    "guide.isolatedHint": "内部管理后台 · 与外部文件传输入口隔离",
     "guide.step1Title": "1. 接收对方文件",
     "guide.step1Desc": "新建合作方时选「仅接收文件」，对方上传到 /inbox，系统自动归档。",
     "guide.step2Title": "2. 给对方下载文件",
@@ -175,8 +178,8 @@ export const I18N_DICT = {
     "partners.authBoth": "密码 + 密钥",
     "partners.authNone": "未设凭据",
     "partners.ipAny": "不限 IP",
-    "partners.ipCount": "限 {n} 条 IP 规则",
-    "partners.ipCountOne": "限 1 条 IP 规则",
+    "partners.ipCount": "限 {n} 条 IP",
+    "partners.ipCountOne": "限 1 条 IP",
     "partners.noFolders": "尚未配置文件夹",
     "partners.moreFolders": "+{n} 个",
     "partners.empty": "还没有任何合作方账号",
@@ -659,6 +662,9 @@ export const I18N_DICT = {
     "nav.menuOpen": "Open navigation menu",
     "nav.menuClose": "Close navigation menu",
     "nav.aria": "Primary workspace navigation",
+    "nav.groupBusiness": "Operations",
+    "nav.groupSystem": "Security & System",
+    "nav.systemControls": "System controls",
 
     // Connection Status
     "conn.connecting": "Connecting...",
@@ -748,7 +754,7 @@ export const I18N_DICT = {
 
     // 4 Workspaces & Sub-tabs
     "ws.partners": "Partner Access",
-    "ws.transfers": "Automated Transfers",
+    "ws.transfers": "Auto Transfers",
     "ws.security": "Security & Logs",
     "ws.settings": "System Settings",
 
@@ -774,13 +780,13 @@ export const I18N_DICT = {
     "cta.addPasskey": "+ Add Passkey Device",
 
     // Workspace 1: Guide & KPIs
-    "guide.summary": "Partner Connection Endpoints & 3-Step Quick Start",
-    "guide.endpointsLabel": "Public transfer endpoints",
-    "guide.sftpLabel": "SFTP (Encrypted)",
+    "guide.toggleLabel": "Quick Guide",
+    "guide.endpointsLabel": "Transfer endpoints",
+    "guide.sftpLabel": "SFTP",
     "guide.ftpLabel": "FTPS / FTP",
     "guide.copyTip": "Click to copy endpoint",
     "guide.copiedEp": "Copied endpoint: {value}",
-    "guide.isolatedHint": "Admin console is isolated from external partner transfer ports",
+    "guide.isolatedHint": "Internal console · Isolated from external transfer ports",
     "guide.step1Title": "1. Receive files",
     "guide.step1Desc": "Create a Receive-Only partner account. Partners upload to /inbox and files archive automatically.",
     "guide.step2Title": "2. Share files for download",

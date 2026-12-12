@@ -274,6 +274,30 @@ textarea:disabled {
   color: var(--text);
 }
 
+.btn-subtle {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.btn-subtle:hover:not(:disabled),
+.btn-subtle:focus-visible:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.btn-subtle-danger:hover:not(:disabled),
+.btn-subtle-danger:focus-visible:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.btn-svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
 .btn-danger {
   background: var(--danger-soft);
   color: var(--danger-text);
@@ -597,7 +621,7 @@ export function getAppStyles() {
 .sidebar {
   width: var(--sidebar-w);
   flex-shrink: 0;
-  background: var(--surface);
+  background: var(--bg);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -662,9 +686,24 @@ export function getAppStyles() {
 .nav-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   flex: 1;
   overflow-y: auto;
+}
+
+.nav-group-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  padding: 4px 12px 4px;
+  user-select: none;
+}
+
+.nav-group-gap {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 
 .nav-item {
@@ -673,8 +712,8 @@ export function getAppStyles() {
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  min-height: 40px;
-  padding: 8px 12px;
+  min-height: 38px;
+  padding: 7px 12px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
@@ -687,6 +726,20 @@ export function getAppStyles() {
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
+.nav-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.nav-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
 .nav-item:hover,
 .nav-item:focus-visible {
   background: var(--surface-2);
@@ -694,10 +747,15 @@ export function getAppStyles() {
 }
 
 .nav-item.active {
-  background: var(--primary-soft);
+  background: var(--surface);
   color: var(--primary-text);
   border-color: var(--primary-border);
+  box-shadow: var(--shadow-sm);
   font-weight: 600;
+}
+
+.nav-item.active .nav-icon {
+  opacity: 1;
 }
 
 .nav-badge {
@@ -705,31 +763,36 @@ export function getAppStyles() {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   background: var(--surface-2);
-  color: var(--text-secondary);
-  padding: 2px 8px;
+  color: var(--muted);
+  padding: 1px 8px;
   border-radius: var(--radius-pill);
   flex-shrink: 0;
 }
 
 .nav-item.active .nav-badge {
-  background: var(--surface);
+  background: var(--primary-soft);
   color: var(--primary-text);
 }
 
-.nav-badge-danger {
+.nav-item .nav-badge.nav-badge-danger,
+.nav-item.active .nav-badge.nav-badge-danger {
   background: var(--danger-soft);
   color: var(--danger-text);
 }
 
 .sidebar-footer {
   border-top: 1px solid var(--border);
-  padding-top: 12px;
+  padding-top: 10px;
   margin-top: 12px;
   font-size: 12px;
   color: var(--muted);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+}
+
+.sidebar-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  padding: 0 4px;
 }
 
 .status-pill {
@@ -821,7 +884,19 @@ export function getAppStyles() {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px;
+}
+
+.topbar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+.topbar-actions .status-pill {
+  margin-right: 4px;
 }
 
 .mobile-menu-btn {
@@ -897,73 +972,45 @@ export function getAppStyles() {
   color: var(--danger-text);
 }
 
-/* Collapsible Quick-Start Guide Card */
-.guide-card {
+/* Compact Endpoint Bar + Collapsible Quick Guide */
+.endpoint-bar {
   background: var(--surface);
-  border: 1px solid var(--primary-border);
+  border: 1px solid var(--border);
   border-radius: var(--radius);
-  margin-bottom: 16px;
+  padding: 6px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   box-shadow: var(--shadow-sm);
 }
 
-.guide-summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 12px 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
-  border-radius: var(--radius);
-  transition: background-color 0.15s ease;
-}
-
-.guide-summary::-webkit-details-marker {
-  display: none;
-}
-
-.guide-summary:hover,
-.guide-summary:focus-visible {
-  background: var(--primary-soft);
-}
-
-.guide-body {
-  padding: 12px 16px 16px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.guide-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.guide-endpoints {
+.endpoint-bar-left {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  font-size: 13px;
+  min-width: 0;
+}
+
+.endpoint-bar-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
 }
 
 .ep-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
+  min-height: 30px;
+  background: var(--surface-2);
+  border: 1px solid transparent;
   border-radius: 7px;
-  padding: 4px 10px;
+  padding: 3px 10px;
   font-family: inherit;
   font-size: 12.5px;
   color: var(--text);
@@ -971,11 +1018,49 @@ export function getAppStyles() {
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
+.ep-proto {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.ep-pill code {
+  background: transparent;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: inherit;
+}
+
 .ep-pill:hover,
 .ep-pill:focus-visible {
-  border-color: var(--primary);
+  border-color: var(--primary-border);
   background: var(--primary-soft);
   color: var(--primary-text);
+}
+
+.ep-pill:hover .ep-proto,
+.ep-pill:focus-visible .ep-proto {
+  color: var(--primary-text);
+}
+
+.guide-toggle-btn .guide-caret {
+  display: inline-block;
+  font-size: 11px;
+  transition: transform 0.15s ease;
+}
+
+.guide-toggle-btn[aria-expanded="true"] .guide-caret {
+  transform: rotate(180deg);
+}
+
+.quick-guide-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-top: -6px;
+  margin-bottom: 12px;
 }
 
 .guide-flows {
@@ -989,7 +1074,6 @@ export function getAppStyles() {
 
 .guide-flow-item {
   background: var(--bg);
-  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
 }
@@ -1025,24 +1109,25 @@ export function getAppStyles() {
   font-weight: 600;
 }
 
-/* Clickable KPI Grid */
+/* Clickable KPI Strip (Compact 2-Line) */
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 .kpi-btn {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  gap: 4px;
   text-align: left;
   width: 100%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 14px 16px;
+  padding: 11px 14px;
   box-shadow: var(--shadow-sm);
   cursor: pointer;
   font-family: inherit;
@@ -1051,22 +1136,44 @@ export function getAppStyles() {
 
 .kpi-btn:hover,
 .kpi-btn:focus-visible {
-  border-color: var(--primary);
+  border-color: var(--primary-border);
   box-shadow: var(--shadow-md);
   background: var(--surface-hover);
+}
+
+.kpi-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .kpi-label {
   font-size: 12.5px;
   color: var(--muted);
   font-weight: 600;
-  margin-bottom: 4px;
+}
+
+.kpi-arrow {
+  font-size: 15px;
+  line-height: 1;
+  color: var(--muted);
+  opacity: 0.55;
+  transition: transform 0.15s ease, opacity 0.15s ease, color 0.15s ease;
+}
+
+.kpi-btn:hover .kpi-arrow,
+.kpi-btn:focus-visible .kpi-arrow {
+  opacity: 1;
+  color: var(--primary-text);
+  transform: translateX(2px);
 }
 
 .kpi-val {
-  font-size: 24px;
+  font-size: 22px;
   font-weight: 700;
-  line-height: 1.2;
+  line-height: 1.15;
   letter-spacing: -0.02em;
   color: var(--text);
   font-variant-numeric: tabular-nums;
@@ -1074,12 +1181,6 @@ export function getAppStyles() {
 
 .kpi-val.is-danger {
   color: var(--danger-text);
-}
-
-.kpi-sub {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--muted);
 }
 
 /* Cards & Toolbars */
@@ -1154,8 +1255,15 @@ export function getAppStyles() {
 }
 
 input.search-input {
-  width: 310px;
+  width: 300px;
   max-width: 100%;
+}
+
+input.search-input-inline {
+  width: 240px;
+  min-height: var(--control-h-sm);
+  padding: 4px 10px;
+  font-size: 13px;
 }
 
 /* Filter Chip Bar */
@@ -1205,8 +1313,14 @@ input.search-input {
 
 table {
   width: 100%;
+  min-width: 680px;
   border-collapse: collapse;
   font-size: 13px;
+}
+
+table.table-narrow,
+table:has(td.empty) {
+  min-width: 0;
 }
 
 thead th {
@@ -1231,10 +1345,9 @@ tbody tr {
 
 tbody td {
   text-align: left;
-  padding: 10px 14px;
-  height: var(--row-h);
+  padding: 11px 14px;
   border-bottom: 1px solid var(--border);
-  vertical-align: middle;
+  vertical-align: top;
   color: var(--text);
 }
 
@@ -1980,13 +2093,44 @@ dialog.confirm-dialog {
     font-size: 15.5px;
   }
 
+  .topbar-actions #connStatusText {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .topbar-actions .status-pill {
+    padding: 6px;
+    margin-right: 0;
+  }
+
   .content {
     padding: 12px 12px 28px;
+  }
+
+  .endpoint-bar {
+    padding: 8px 12px;
   }
 
   .card-head {
     padding: 12px 14px;
     flex-wrap: wrap;
+  }
+
+  .card-head-actions {
+    width: 100%;
+  }
+
+  input.search-input-inline {
+    flex: 1 1 100%;
+    width: 100%;
+    order: 3;
   }
 
   .card-toolbar {

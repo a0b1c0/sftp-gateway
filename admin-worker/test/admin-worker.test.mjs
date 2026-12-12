@@ -13,6 +13,7 @@ import { encryptAes256Gcm, signSessionCookie } from "../src/crypto.js";
 import { renderAppHtml, renderLoginHtml } from "../src/ui.js";
 import { getI18nClientSource } from "../src/ui-i18n.js";
 import { getAppClientScript, getLoginClientScript } from "../src/ui-client.js";
+import { getAppStyles } from "../src/ui-styles.js";
 
 test("validatePortConfig locks reload_port to 8443 and rejects changes", () => {
   const ok = validatePortConfig({
@@ -1530,4 +1531,46 @@ test("Client scripts parse cleanly, shellQuote escapes quotes safely, and zh/en 
   });
   assert.equal(typeof listeners.get("loginForm:submit"), "function");
   assert.equal(typeof listeners.get("passkeyBtn:click"), "function");
+});
+
+test("App UI enforces strict system-vs-business separation, grouped sidebar, compact endpoint bar, and zero non-token hex colors", () => {
+  const html = renderAppHtml({ gatewayHost: "sftp.example.com", nonce: "nonce-app-1" });
+  const topbarMatch = html.match(/<header class="topbar">([\s\S]*?)<\/header>/);
+  assert.ok(topbarMatch, "topbar must exist");
+  const topbarHtml = topbarMatch[1];
+
+  // Topbar holds ONLY system controls — never business primary CTA or table refresh
+  assert.ok(topbarHtml.includes('id="connStatusPill"'));
+  assert.ok(topbarHtml.includes('id="langToggleBtn"'));
+  assert.ok(topbarHtml.includes('id="logoutBtn"'));
+  assert.equal(topbarHtml.includes('id="primaryActionBtn"'), false);
+  assert.equal(topbarHtml.includes('id="refreshBtn"'), false);
+
+  // Business cards hold their own refresh & primary CTA buttons
+  for (const act of [
+    "open-new-partner",
+    "open-new-rule",
+    "open-new-target",
+    "open-new-route",
+    "open-new-pull",
+    "open-new-job",
+    "open-new-ban",
+  ]) {
+    assert.ok(html.includes(`data-action="${act}"`), `missing card-head action ${act}`);
+  }
+  assert.equal((html.match(/<button[^>]+data-action="refresh"/g) || []).length, 8);
+
+  // Sidebar groups & inline linear SVG icons
+  assert.ok(html.includes('data-i18n="nav.groupBusiness"'));
+  assert.ok(html.includes('data-i18n="nav.groupSystem"'));
+  assert.equal((html.match(/class="nav-icon"/g) || []).length, 4);
+
+  // Compact endpoint bar + default-hidden collapsible quick guide
+  assert.ok(html.includes('id="endpointBar"'));
+  assert.ok(html.includes('id="quickGuidePanel" class="quick-guide-panel hidden"'));
+
+  // Zero hardcoded hex literals outside :root in app stylesheet
+  const css = getAppStyles();
+  const afterRoot = css.slice(css.indexOf("}") + 1);
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(afterRoot), false, "hardcoded hex found outside :root");
 });

@@ -279,18 +279,19 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     settings: "settings-admin",
   };
 
-  const SUBTAB_CTA = {
-    "partners-accounts": "cta.newPartner",
-    "partners-rules": "cta.newRule",
-    "transfers-targets": "cta.newTarget",
-    "transfers-routes": "cta.newRoute",
-    "transfers-pulls": "cta.newPull",
-    "transfers-jobs": "cta.newJob",
-    "security-logs": null,
-    "security-bans": "cta.newBan",
-    "settings-admin": null,
-    "settings-ports": null,
-  };
+  const ALL_SUBTABS = [
+    "partners-accounts",
+    "partners-rules",
+    "transfers-targets",
+    "transfers-routes",
+    "transfers-pulls",
+    "transfers-jobs",
+    "security-logs",
+    "security-bans",
+    "settings-admin",
+    "settings-ports",
+  ];
+  const GUIDE_STORAGE_KEY = "sftp_gw_guide_open";
 
   let STATE = {
     users: [],
@@ -482,6 +483,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       pill.className = "status-pill";
       label.textContent = t("conn.connecting");
     }
+    pill.title = label.textContent;
   }
 
   function clearAdminPassField() {
@@ -883,16 +885,31 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     return "partners";
   }
 
-  function updatePrimaryActionBtn() {
-    const btn = document.getElementById("primaryActionBtn");
-    if (!btn) return;
-    const sub = ACTIVE_SUBTAB[CURRENT_TAB];
-    const key = SUBTAB_CTA[sub];
-    if (key) {
-      btn.textContent = t(key);
-      btn.classList.remove("hidden");
-    } else {
-      btn.classList.add("hidden");
+  function setQuickGuideOpen(isOpen, persist = false) {
+    const panel = document.getElementById("quickGuidePanel");
+    const btn = document.getElementById("guideToggleBtn");
+    const openBool = Boolean(isOpen);
+    if (panel) panel.classList.toggle("hidden", !openBool);
+    if (btn) btn.setAttribute("aria-expanded", openBool ? "true" : "false");
+    if (persist) {
+      try {
+        localStorage.setItem(GUIDE_STORAGE_KEY, openBool ? "1" : "0");
+      } catch {}
+    }
+  }
+
+  function syncQuickGuideDefault(usersLoaded = false) {
+    let saved = null;
+    try {
+      saved = localStorage.getItem(GUIDE_STORAGE_KEY);
+    } catch {}
+    if (saved === "1") {
+      setQuickGuideOpen(true, false);
+    } else if (saved === "0") {
+      setQuickGuideOpen(false, false);
+    } else if (usersLoaded) {
+      // Auto-expand only for true first-time onboarding (0 partners verified)
+      setQuickGuideOpen(STATE.users.length === 0, false);
     }
   }
 
@@ -919,7 +936,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       btn.setAttribute("aria-selected", isSelected ? "true" : "false");
     });
 
-    Object.keys(SUBTAB_CTA).forEach((sub) => {
+    ALL_SUBTABS.forEach((sub) => {
       const ws = workspaceForSubtab(sub);
       const sec = document.getElementById("sec-" + sub);
       if (sec) sec.classList.toggle("hidden", sub !== ACTIVE_SUBTAB[ws]);
@@ -933,8 +950,6 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     };
     const titleEl = document.getElementById("pageTitle");
     if (titleEl) titleEl.textContent = titleMap[CURRENT_TAB] || t("ws.partners");
-
-    updatePrimaryActionBtn();
 
     if (CURRENT_TAB === "settings" && activeSub === "settings-ports") {
       if (!FW_LOADED) {
@@ -1034,6 +1049,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
       const failedCount = results.filter((res) => res.status === "rejected").length;
       renderAll();
+      syncQuickGuideDefault(rU.status === "fulfilled");
       refreshOpenDrawer();
       if (failedCount > 0) {
         setConnStatus("warn");
@@ -1049,12 +1065,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
   }
 
-  async function refreshView(subtab, showToast = false) {
+  async function refreshView(subtab, showToast = false, triggerBtn = null) {
     const target = subtab || ACTIVE_SUBTAB[CURRENT_TAB];
-    const btn = document.getElementById("refreshBtn");
+    const btn = triggerBtn || null;
+    const btnLabel = btn ? btn.querySelector(".btn-label") : null;
     if (showToast && btn) {
       btn.disabled = true;
-      btn.textContent = t("btn.refreshing");
+      if (btnLabel) btnLabel.textContent = t("btn.refreshing");
+      else btn.textContent = t("btn.refreshing");
     }
     try {
       if (target === "partners-accounts" || target === "partners-rules") {
@@ -1108,9 +1126,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         toast(t("common.loadFailed", { reason: e.message }), "err");
       }
     } finally {
-      if (showToast && btn) {
+      if (showToast && btn && btn.isConnected) {
         btn.disabled = false;
-        btn.textContent = t("btn.refresh");
+        if (btnLabel) btnLabel.textContent = t("btn.refresh");
+        else btn.textContent = t("btn.refresh");
       }
     }
   }
@@ -1238,13 +1257,16 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const activeBans = STATE.bansTotal || STATE.bans.length;
 
     setText("cnt-partners", STATE.users.length);
-    setText("cnt-transfers", attentionJobs > 0 ? attentionJobs : STATE.targets.length);
+    setText("cnt-transfers", failedJobs > 0 ? failedJobs : STATE.targets.length);
     setText("cnt-security", activeBans);
 
     const cntTransfersEl = document.getElementById("cnt-transfers");
-    if (cntTransfersEl) cntTransfersEl.classList.toggle("nav-badge-danger", failedJobs > 0);
+    if (cntTransfersEl) {
+      cntTransfersEl.classList.toggle("nav-badge-danger", failedJobs > 0);
+      cntTransfersEl.title = failedJobs > 0 ? t("jobs.chipFailed") + ": " + failedJobs : t("kpi.targets") + ": " + STATE.targets.length;
+    }
     const cntSecEl = document.getElementById("cnt-security");
-    if (cntSecEl) cntSecEl.classList.toggle("nav-badge-danger", activeBans > 0);
+    if (cntSecEl) cntSecEl.classList.remove("nav-badge-danger");
 
     setText("cnt-users", STATE.users.length);
     setText("cnt-rules", STATE.rules.length);
@@ -1271,7 +1293,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const kpiJobsEl = document.getElementById("kpi-jobs-fail");
     if (kpiJobsEl) kpiJobsEl.classList.toggle("is-danger", failedJobs > 0);
     const kpiBansEl = document.getElementById("kpi-bans");
-    if (kpiBansEl) kpiBansEl.classList.toggle("is-danger", activeBans > 0);
+    if (kpiBansEl) kpiBansEl.classList.remove("is-danger");
   }
 
   function renderUsers() {
@@ -2736,17 +2758,6 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     });
   }
 
-  function handlePrimaryAction(triggerEl) {
-    const sub = ACTIVE_SUBTAB[CURRENT_TAB];
-    if (sub === "partners-accounts") openNewPartnerModal(triggerEl);
-    else if (sub === "partners-rules") openRuleModal(null, "", triggerEl);
-    else if (sub === "transfers-targets") openTargetModal(null, triggerEl);
-    else if (sub === "transfers-routes") openRouteModal(null, triggerEl);
-    else if (sub === "transfers-pulls") openPullModal(null, triggerEl);
-    else if (sub === "transfers-jobs") openNewJobModal(triggerEl);
-    else if (sub === "security-bans") openNewBanModal(triggerEl);
-  }
-
   /* ---------------- Modal Form Submission ---------------- */
 
   async function submitModal() {
@@ -3592,6 +3603,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (aPass && aPassBtn) {
       aPassBtn.textContent = aPass.type === "text" ? t("btn.hide") : t("btn.show");
     }
+    document.querySelectorAll('button[data-action="refresh"]:disabled .btn-label').forEach((el) => {
+      el.textContent = t("btn.refreshing");
+    });
 
     setConnStatus(connMode);
     syncWorkspaceDom();
@@ -3737,9 +3751,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     } else if (action === "close-sidebar") {
       closeSidebar();
     } else if (action === "refresh") {
-      refreshView(ACTIVE_SUBTAB[CURRENT_TAB], true);
-    } else if (action === "primary-action") {
-      handlePrimaryAction(btn);
+      refreshView(btn.dataset.refreshSubtab || ACTIVE_SUBTAB[CURRENT_TAB], true, btn);
+    } else if (action === "toggle-guide") {
+      const panel = document.getElementById("quickGuidePanel");
+      const nextOpen = panel ? panel.classList.contains("hidden") : true;
+      setQuickGuideOpen(nextOpen, true);
     } else if (action === "logout") {
       logout();
     } else if (action === "close-dialog") {
@@ -4110,6 +4126,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   });
 
   // Boot
+  syncQuickGuideDefault(false);
   syncAppI18n();
   refreshAll(false);
 }

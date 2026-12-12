@@ -80,6 +80,13 @@ ${getLoginClientScript()}
 </html>`;
 }
 
+const ICON_REFRESH =
+  '<svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+
+function renderRefreshBtn(subtab) {
+  return `<button type="button" class="btn btn-subtle btn-sm" data-action="refresh" data-refresh-subtab="${escAttr(subtab)}">${ICON_REFRESH}<span class="btn-label" data-i18n="btn.refresh">刷新</span></button>`;
+}
+
 export function renderAppHtml({ gatewayHost = "", bucketLabel = "sftp/", ports = {}, nonce = "" } = {}) {
   const hostRaw = sanitizeLabel(gatewayHost, "your-gateway-host");
   const bucketRaw = sanitizeLabel(bucketLabel, "sftp/");
@@ -125,108 +132,126 @@ ${getAppStyles()}
       </div>
 
       <nav class="nav-list" data-i18n-aria="nav.aria" aria-label="主工作区导航">
+        <div class="nav-group-label" data-i18n="nav.groupBusiness">业务运营</div>
         <button type="button" class="nav-item active" data-tab="partners" aria-current="page">
-          <span data-i18n="ws.partners">合作方接入</span>
+          <span class="nav-item-main">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span data-i18n="ws.partners">合作方接入</span>
+          </span>
           <span id="cnt-partners" class="nav-badge">0</span>
         </button>
         <button type="button" class="nav-item" data-tab="transfers">
-          <span data-i18n="ws.transfers">自动收发</span>
+          <span class="nav-item-main">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+            <span data-i18n="ws.transfers">自动收发</span>
+          </span>
           <span id="cnt-transfers" class="nav-badge">0</span>
         </button>
+
+        <div class="nav-group-label nav-group-gap" data-i18n="nav.groupSystem">安全与系统</div>
         <button type="button" class="nav-item" data-tab="security">
-          <span data-i18n="ws.security">安全与记录</span>
+          <span class="nav-item-main">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span data-i18n="ws.security">安全与记录</span>
+          </span>
           <span id="cnt-security" class="nav-badge">0</span>
         </button>
         <button type="button" class="nav-item" data-tab="settings">
-          <span data-i18n="ws.settings">系统设置</span>
+          <span class="nav-item-main">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span data-i18n="ws.settings">系统设置</span>
+          </span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
-        <div id="connStatusPill" class="status-pill" role="status" aria-live="polite">
-          <span class="dot" aria-hidden="true"></span>
-          <span id="connStatusText" data-i18n="conn.connecting">正在连接后台...</span>
-        </div>
-        <div>
-          <span data-i18n="guide.endpointsLabel">给合作方连接的地址</span>
-          <div><code class="mono">${safeHost}</code></div>
-        </div>
+        <div class="sidebar-note" data-i18n="guide.isolatedHint">内部管理后台 · 与外部文件传输入口隔离</div>
       </div>
     </aside>
 
     <div class="main-col">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="mobileMenuBtn" type="button" class="btn btn-ghost btn-sm btn-icon mobile-menu-btn" data-action="open-sidebar" data-i18n-aria="nav.menuOpen" aria-label="打开导航菜单" aria-expanded="false">☰</button>
+          <button id="mobileMenuBtn" type="button" class="btn btn-subtle btn-sm btn-icon mobile-menu-btn" data-action="open-sidebar" data-i18n-aria="nav.menuOpen" aria-label="打开导航菜单" aria-expanded="false">☰</button>
           <h1 id="pageTitle" data-i18n="ws.partners">合作方接入</h1>
         </div>
-        <div class="topbar-actions">
-          <button id="langToggleBtn" type="button" class="btn btn-ghost btn-sm" data-action="toggle-lang" data-i18n="lang.switchLabel" data-i18n-aria="lang.switchAria" aria-label="切换为英文界面">EN</button>
-          <button id="refreshBtn" type="button" class="btn btn-ghost btn-sm" data-action="refresh" data-i18n="btn.refresh">刷新</button>
-          <button id="primaryActionBtn" type="button" class="btn btn-primary btn-sm" data-action="primary-action" data-i18n="cta.newPartner">+ 新建合作方</button>
-          <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm" data-action="logout" data-i18n="btn.logout">退出登录</button>
+        <div class="topbar-actions" role="group" data-i18n-aria="nav.systemControls" aria-label="系统控制">
+          <div id="connStatusPill" class="status-pill" role="status" aria-live="polite">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="connStatusText" data-i18n="conn.connecting">正在连接后台...</span>
+          </div>
+          <button id="langToggleBtn" type="button" class="btn btn-subtle btn-sm" data-action="toggle-lang" data-i18n="lang.switchLabel" data-i18n-aria="lang.switchAria" aria-label="切换为英文界面">EN</button>
+          <span class="topbar-sep" aria-hidden="true"></span>
+          <button id="logoutBtn" type="button" class="btn btn-subtle btn-subtle-danger btn-sm" data-action="logout" data-i18n="btn.logout">退出登录</button>
         </div>
       </header>
 
       <main id="mainContent" class="content">
         <!-- Workspace 1: Partners -->
         <div id="ws-partners" class="workspace">
-          <details id="guideCard" class="guide-card" open>
-            <summary class="guide-summary">
-              <span data-i18n="guide.summary">对外传输地址与 3 步快速上手</span>
-              <span class="sub-hint" data-i18n="guide.isolatedHint">本后台仅限内部管理，与外部文件传输入口隔离</span>
-            </summary>
-            <div class="guide-body">
-              <div class="guide-top">
-                <div class="guide-endpoints">
-                  <strong data-i18n="guide.endpointsLabel">给合作方连接的地址</strong>
-                  <button id="epSftpPill" type="button" class="ep-pill" data-action="copy-ep" data-ep="sftp" data-i18n-title="guide.copyTip" title="点击复制地址">
-                    <span data-i18n="guide.sftpLabel">SFTP 加密地址</span>
-                    <code id="epSftpCode" class="mono">${safeHost}:${normalizedPorts.sftp_port}</code>
-                  </button>
-                  <button id="epFtpPill" type="button" class="ep-pill" data-action="copy-ep" data-ep="ftp" data-i18n-title="guide.copyTip" title="点击复制地址">
-                    <span data-i18n="guide.ftpLabel">FTPS / FTP 地址</span>
-                    <code id="epFtpCode" class="mono">${safeHost}:${normalizedPorts.ftp_port}</code>
-                  </button>
-                </div>
+          <div id="endpointBar" class="endpoint-bar">
+            <div class="endpoint-bar-left">
+              <span class="endpoint-bar-label" data-i18n="guide.endpointsLabel">对外连接地址</span>
+              <button id="epSftpPill" type="button" class="ep-pill" data-action="copy-ep" data-ep="sftp" data-i18n-title="guide.copyTip" title="点击复制地址">
+                <span class="ep-proto" data-i18n="guide.sftpLabel">SFTP</span>
+                <code id="epSftpCode" class="mono">${safeHost}:${normalizedPorts.sftp_port}</code>
+              </button>
+              <button id="epFtpPill" type="button" class="ep-pill" data-action="copy-ep" data-ep="ftp" data-i18n-title="guide.copyTip" title="点击复制地址">
+                <span class="ep-proto" data-i18n="guide.ftpLabel">FTPS / FTP</span>
+                <code id="epFtpCode" class="mono">${safeHost}:${normalizedPorts.ftp_port}</code>
+              </button>
+            </div>
+            <button id="guideToggleBtn" type="button" class="btn btn-subtle btn-sm guide-toggle-btn" data-action="toggle-guide" aria-expanded="false" aria-controls="quickGuidePanel">
+              <span data-i18n="guide.toggleLabel">使用指引</span>
+              <span class="guide-caret" aria-hidden="true">▾</span>
+            </button>
+          </div>
+
+          <div id="quickGuidePanel" class="quick-guide-panel hidden">
+            <div class="guide-flows">
+              <div class="guide-flow-item">
+                <strong data-i18n="guide.step1Title">1. 接收对方文件</strong>
+                <span data-i18n="guide.step1Desc">新建合作方时选「仅接收文件」，对方上传到 /inbox，系统自动归档。</span>
               </div>
-              <div class="guide-flows">
-                <div class="guide-flow-item">
-                  <strong data-i18n="guide.step1Title">1. 接收对方文件</strong>
-                  <span data-i18n="guide.step1Desc">新建合作方时选「仅接收文件」，对方上传到 /inbox，系统自动归档。</span>
-                </div>
-                <div class="guide-flow-item">
-                  <strong data-i18n="guide.step2Title">2. 给对方下载文件</strong>
-                  <span data-i18n="guide.step2Desc">新建合作方时选「仅发送文件」，对方从 /outbox 只读拉取。</span>
-                </div>
-                <div class="guide-flow-item">
-                  <strong data-i18n="guide.step3Title">3. 主动推送或定时拉取</strong>
-                  <span data-i18n="guide.step3Desc">前往「自动收发」先添加对方服务器，再配置自动转发或定时拉取。</span>
-                </div>
+              <div class="guide-flow-item">
+                <strong data-i18n="guide.step2Title">2. 给对方下载文件</strong>
+                <span data-i18n="guide.step2Desc">新建合作方时选「仅发送文件」，对方从 /outbox 只读拉取。</span>
+              </div>
+              <div class="guide-flow-item">
+                <strong data-i18n="guide.step3Title">3. 主动推送或定时拉取</strong>
+                <span data-i18n="guide.step3Desc">前往「自动收发」先添加对方服务器，再配置自动转发或定时拉取。</span>
               </div>
             </div>
-          </details>
+          </div>
 
           <div id="kpiGrid" class="kpi-grid">
-            <button type="button" class="kpi-btn" data-jump="partners">
-              <span class="kpi-label" data-i18n="kpi.partners">启用合作方</span>
+            <button type="button" class="kpi-btn" data-jump="partners" data-i18n-title="kpi.partnersSub" title="点击查看合作方账号">
+              <span class="kpi-top">
+                <span class="kpi-label" data-i18n="kpi.partners">启用合作方</span>
+                <span class="kpi-arrow" aria-hidden="true">›</span>
+              </span>
               <span id="kpi-partners" class="kpi-val">0</span>
-              <span class="kpi-sub" data-i18n="kpi.partnersSub">点击查看合作方账号</span>
             </button>
-            <button type="button" class="kpi-btn" data-jump="transfers">
-              <span class="kpi-label" data-i18n="kpi.targets">外部服务器</span>
+            <button type="button" class="kpi-btn" data-jump="transfers" data-i18n-title="kpi.targetsSub" title="点击管理外部对接">
+              <span class="kpi-top">
+                <span class="kpi-label" data-i18n="kpi.targets">外部服务器</span>
+                <span class="kpi-arrow" aria-hidden="true">›</span>
+              </span>
               <span id="kpi-transfers" class="kpi-val">0</span>
-              <span class="kpi-sub" data-i18n="kpi.targetsSub">点击管理外部对接</span>
             </button>
-            <button type="button" class="kpi-btn" data-jump="jobs-fail">
-              <span class="kpi-label" data-i18n="kpi.jobsFail">待处理 / 失败任务</span>
+            <button type="button" class="kpi-btn" data-jump="jobs-fail" data-i18n-title="kpi.jobsFailSub" title="点击排查传输任务">
+              <span class="kpi-top">
+                <span class="kpi-label" data-i18n="kpi.jobsFail">待处理 / 失败任务</span>
+                <span class="kpi-arrow" aria-hidden="true">›</span>
+              </span>
               <span id="kpi-jobs-fail" class="kpi-val">0</span>
-              <span class="kpi-sub" data-i18n="kpi.jobsFailSub">点击排查传输任务</span>
             </button>
-            <button type="button" class="kpi-btn" data-jump="bans">
-              <span class="kpi-label" data-i18n="kpi.bans">当前拦截 IP</span>
+            <button type="button" class="kpi-btn" data-jump="bans" data-i18n-title="kpi.bansSub" title="点击查看拦截列表">
+              <span class="kpi-top">
+                <span class="kpi-label" data-i18n="kpi.bans">当前拦截 IP</span>
+                <span class="kpi-arrow" aria-hidden="true">›</span>
+              </span>
               <span id="kpi-bans" class="kpi-val">0</span>
-              <span class="kpi-sub" data-i18n="kpi.bansSub">点击查看拦截列表</span>
             </button>
           </div>
 
@@ -245,6 +270,10 @@ ${getAppStyles()}
             <div class="card-head">
               <div class="card-head-left">
                 <h2 data-i18n="partners.title">合作方登录账号</h2>
+              </div>
+              <div class="card-head-actions">
+                ${renderRefreshBtn("partners-accounts")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-partner" data-i18n="cta.newPartner">+ 新建合作方</button>
               </div>
             </div>
             <div class="card-toolbar">
@@ -280,10 +309,10 @@ ${getAppStyles()}
                 <h2 data-i18n="rules.title">全部文件夹规则</h2>
                 <span class="sub-hint" data-i18n="rules.subHint">查看或调整合作方看到的文件夹及其读写权限</span>
               </div>
-            </div>
-            <div class="card-toolbar">
-              <div class="filter-bar">
-                <input id="ruleSearch" type="search" class="search-input" placeholder="搜索账号、文件夹路径或存储目录..." data-i18n-placeholder="rules.searchPh" data-i18n-aria="rules.searchAria" aria-label="搜索文件夹规则" />
+              <div class="card-head-actions">
+                <input id="ruleSearch" type="search" class="search-input search-input-inline" placeholder="搜索账号、文件夹路径或存储目录..." data-i18n-placeholder="rules.searchPh" data-i18n-aria="rules.searchAria" aria-label="搜索文件夹规则" />
+                ${renderRefreshBtn("partners-rules")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-rule" data-i18n="cta.newRule">+ 添加文件夹规则</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -339,10 +368,10 @@ ${getAppStyles()}
                 <h2 data-i18n="targets.title">外部合作方服务器</h2>
                 <span class="sub-hint" data-i18n="targets.subHint">用于我方主动推送文件或定时从对方服务器拉取文件</span>
               </div>
-            </div>
-            <div class="card-toolbar">
-              <div class="filter-bar">
-                <input id="targetSearch" type="search" class="search-input" placeholder="搜索服务器名称、地址或账号..." data-i18n-placeholder="targets.searchPh" data-i18n-aria="targets.searchAria" aria-label="搜索外部服务器" />
+              <div class="card-head-actions">
+                <input id="targetSearch" type="search" class="search-input search-input-inline" placeholder="搜索服务器名称、地址或账号..." data-i18n-placeholder="targets.searchPh" data-i18n-aria="targets.searchAria" aria-label="搜索外部服务器" />
+                ${renderRefreshBtn("transfers-targets")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-target" data-i18n="cta.newTarget">+ 新增外部服务器</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -368,10 +397,10 @@ ${getAppStyles()}
                 <h2 data-i18n="routes.title">收到文件后自动转发</h2>
                 <span class="sub-hint" data-i18n="routes.subHint">合作方上传文件后，自动转发到指定的外部服务器</span>
               </div>
-            </div>
-            <div class="card-toolbar">
-              <div class="filter-bar">
-                <input id="routeSearch" type="search" class="search-input" placeholder="搜索规则名称、来源账号或文件名..." data-i18n-placeholder="routes.searchPh" data-i18n-aria="routes.searchAria" aria-label="搜索自动转发规则" />
+              <div class="card-head-actions">
+                <input id="routeSearch" type="search" class="search-input search-input-inline" placeholder="搜索规则名称、来源账号或文件名..." data-i18n-placeholder="routes.searchPh" data-i18n-aria="routes.searchAria" aria-label="搜索自动转发规则" />
+                ${renderRefreshBtn("transfers-routes")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-route" data-i18n="cta.newRoute">+ 新增转发规则</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -397,10 +426,10 @@ ${getAppStyles()}
                 <h2 data-i18n="pulls.title">定时自动拉取</h2>
                 <span class="sub-hint" data-i18n="pulls.subHint">按固定周期从外部服务器拉取新文件并归档到内部存储</span>
               </div>
-            </div>
-            <div class="card-toolbar">
-              <div class="filter-bar">
-                <input id="pullSearch" type="search" class="search-input" placeholder="搜索任务名称、服务器或目录..." data-i18n-placeholder="pulls.searchPh" data-i18n-aria="pulls.searchAria" aria-label="搜索定时拉取任务" />
+              <div class="card-head-actions">
+                <input id="pullSearch" type="search" class="search-input search-input-inline" placeholder="搜索任务名称、服务器或目录..." data-i18n-placeholder="pulls.searchPh" data-i18n-aria="pulls.searchAria" aria-label="搜索定时拉取任务" />
+                ${renderRefreshBtn("transfers-pulls")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-pull" data-i18n="cta.newPull">+ 新增定时拉取</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -425,6 +454,10 @@ ${getAppStyles()}
               <div class="card-head-left">
                 <h2 data-i18n="jobs.title">传输任务记录</h2>
                 <span class="sub-hint" data-i18n="jobs.subHint">展示最近 100 条主动发送 / 自动转发任务的送达结果</span>
+              </div>
+              <div class="card-head-actions">
+                ${renderRefreshBtn("transfers-jobs")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-job" data-i18n="cta.newJob">+ 手动发送文件</button>
               </div>
             </div>
             <div class="card-toolbar">
@@ -474,6 +507,9 @@ ${getAppStyles()}
               <div class="card-head-left">
                 <h2 data-i18n="logs.title">操作与传输记录</h2>
                 <span id="logsTotalHint" class="sub-hint num"></span>
+              </div>
+              <div class="card-head-actions">
+                ${renderRefreshBtn("security-logs")}
               </div>
             </div>
             <div class="card-toolbar">
@@ -527,14 +563,14 @@ ${getAppStyles()}
                 <h2 data-i18n="bans.title">访问拦截 / IP 封禁</h2>
                 <span class="sub-hint" data-i18n="bans.subHint">连续 5 次密码错误自动临时拦截，手动拦截或解封会立即生效</span>
               </div>
+              <div class="card-head-actions">
+                <input id="banSearch" type="search" class="search-input search-input-inline" placeholder="搜索被拦截的 IP 或原因..." data-i18n-placeholder="bans.searchPh" data-i18n-aria="bans.searchAria" aria-label="搜索拦截 IP" />
+                ${renderRefreshBtn("security-bans")}
+                <button type="button" class="btn btn-primary btn-sm" data-action="open-new-ban" data-i18n="cta.newBan">+ 手动拦截 IP</button>
+              </div>
             </div>
             <div id="bansTruncBanner" class="status-banner banner-warn hidden" role="status"></div>
             <div id="viewerIpHint" class="status-banner banner-info hidden" role="status"></div>
-            <div class="card-toolbar">
-              <div class="filter-bar">
-                <input id="banSearch" type="search" class="search-input" placeholder="搜索被拦截的 IP 或原因..." data-i18n-placeholder="bans.searchPh" data-i18n-aria="bans.searchAria" aria-label="搜索拦截 IP" />
-              </div>
-            </div>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -719,7 +755,7 @@ ${getAppStyles()}
                 <summary data-i18n="ports.fwRulesSummary">查看云防火墙受管放行规则（运维参考）</summary>
                 <div class="advanced-content">
                   <div class="table-wrap">
-                    <table>
+                    <table class="table-narrow">
                       <thead>
                         <tr>
                           <th data-i18n="ports.fwColPos">序号</th>
