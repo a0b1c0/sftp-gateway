@@ -15,8 +15,21 @@ function safeJsonForScript(obj) {
     .replace(/\u2029/g, "\\u2029");
 }
 
+// Wrangler's esbuild injects `__name(fn, "...")` inside serialized functions when
+// `keep_names` is enabled. Define a safe shim in the browser script header so
+// `fn.toString()` runtimes never throw `ReferenceError: __name is not defined`.
+const BUNDLER_SHIM =
+  'var __defProp=Object.defineProperty;var __name=function(t,v){try{return __defProp(t,"name",{value:v,configurable:true});}catch{return t;}};\n';
+
 function serializeRuntime(fn, argsExpr) {
-  return ("(" + fn.toString() + ")(" + (argsExpr || "") + ");").replace(/<\/script/gi, "<\\/script");
+  return (
+    BUNDLER_SHIM +
+    "(" +
+    fn.toString() +
+    ")(" +
+    (argsExpr || "") +
+    ");"
+  ).replace(/<\/script/gi, "<\\/script");
 }
 
 /* ============================================================================
@@ -4126,6 +4139,7 @@ export function getAppClientScript({ gatewayHost = "", ports = {} } = {}) {
     _cachedAppRuntimeSrc = appClientRuntime.toString().replace(/<\/script/gi, "<\\/script");
   }
   return (
+    BUNDLER_SHIM +
     "(" +
     _cachedAppRuntimeSrc +
     ")(" +

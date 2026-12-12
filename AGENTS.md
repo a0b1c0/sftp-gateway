@@ -19,6 +19,6 @@ These rules apply to all engineering, maintenance, and deployment tasks in this 
 - **Safe Remote Scripts**: When running inline scripts over SSH containing `$` (e.g., PBKDF2/AES prefixes like `pbkdf2_sha256$100000$`), ALWAYS use a single-quoted heredoc (`<< 'EOF'`) to prevent remote shell variable expansion.
 
 ## 4. Verified Production Baseline (2026-12-12)
-- Rust gateway (`c2c98cb`, `drain_secs=55`, `TimeoutStopSec=65s`, `96 MiB` memory budget, dual pools, soft-drain 503), XSQLD schema (`0002` + `idx_audit_logs_admin_ip`), and Cloudflare `admin-worker` (`8516ada`, `sftp-gateway-admin`, Version `63d5e1eb-4784-4f3c-8b1d-51428c983b10`, 4-workspace bilingual console with strict per-request nonce CSP) are deployed and smoke-verified.
+- Rust gateway (`c2c98cb`, `drain_secs=55`, `TimeoutStopSec=65s`, `96 MiB` memory budget, dual pools, soft-drain 503), XSQLD schema (`0002` + `idx_audit_logs_admin_ip`), and Cloudflare `admin-worker` (`sftp-gateway-admin`, Version `1b628c79-206b-44c4-974d-cd7f25ad14aa`, 4-workspace bilingual console with strict per-request nonce CSP & esbuild `__name` shim) are deployed and smoke-verified.
 
 See [docs/DEPLOY.md](docs/DEPLOY.md) for the full deployment runbook and lessons learned.

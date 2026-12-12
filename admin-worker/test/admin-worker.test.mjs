@@ -1481,7 +1481,53 @@ test("Client scripts parse cleanly, shellQuote escapes quotes safely, and zh/en 
   assert.match(fpCmd, /ssh-keyscan -p 22 'bad host;id'/);
 
   // Verify login HTML uses nonce and has zero inline on* handlers
-  const loginHtml = renderLoginHtml({ hasPasskeys: false, nonce: "nonce-test-123" });
+  const loginHtml = renderLoginHtml({ hasPasskeys: true, nonce: "nonce-test-123" });
   assert.ok(loginHtml.includes('nonce="nonce-test-123"'));
   assert.equal(/\son[a-z]+\s*=/i.test(loginHtml), false);
+
+  // Verify bundled esbuild `__name` shim is present in both scripts AND login runtime executes cleanly
+  assert.ok(loginSrc.includes("var __name="));
+  assert.ok(appSrc.includes("var __name="));
+  const listeners = new Map();
+  const makeEl = (id) => ({
+    id,
+    value: "",
+    textContent: "",
+    disabled: false,
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {},
+    addEventListener(type, fn) {
+      listeners.set(`${id}:${type}`, fn);
+    },
+    focus() {},
+  });
+  const elMap = new Map(
+    ["loginErr", "loginSubtitle", "loginLangBtn", "passkeyBtn", "loginBtn", "loginForm", "loginUser", "loginToken"].map(
+      (id) => [id, makeEl(id)]
+    )
+  );
+  const execDoc = {
+    title: "",
+    body: { dataset: { hasPasskeys: "1" } },
+    documentElement: { lang: "" },
+    getElementById: (id) => elMap.get(id) || null,
+    querySelectorAll: () => [],
+  };
+  // Simulate esbuild injecting `__name(handleLoginSubmit, "handleLoginSubmit")`
+  const simulatedBundledLogin = loginSrc.replace(
+    "syncLoginI18n();",
+    '__name(handleLoginSubmit, "handleLoginSubmit"); syncLoginI18n();'
+  );
+  assert.doesNotThrow(() => {
+    new Function("window", "document", "localStorage", "navigator", "location", i18nSrc + "\n" + simulatedBundledLogin)(
+      {},
+      execDoc,
+      mockLocalStorage,
+      { language: "zh-CN" },
+      { reload() {} }
+    );
+  });
+  assert.equal(typeof listeners.get("loginForm:submit"), "function");
+  assert.equal(typeof listeners.get("passkeyBtn:click"), "function");
 });

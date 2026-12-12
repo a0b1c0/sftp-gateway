@@ -89,3 +89,4 @@ chmod 600 env/deploy.env env/secrets.env
 | 6 | `:8443` 暴露公网时未认证大包可能打爆 848 MiB 内存 | Axum 默认在 `Bytes`/`Json` 提取器读完 8 MiB 请求体后才进 handler 验 Token | 已加前置鉴权中间件（未认证 0 字节直接返 404/401）+ 128 连接上限 + HTTP/1 10s Header 超时 |
 | 7 | 远端 `bash -lc "..."` 拼接 JS 写 PBKDF2 哈希登录 401 | 双引号里的 `$100000` 被远程 shell 展开成 `$1`（空）+ `00000`，写入的哈希格式损坏 | 任何通过 SSH 执行含 `$` 的脚本一律用**单引号 heredoc**（`node << 'EOF'`），且变更后立刻实测接口返回 `HTTP 200` |
 | 8 | 忘记管理后台口令无法反查 | `ADMIN_TOKEN` 是 Cloudflare 只写 Secret，`admin_auth` 存的是不可逆 PBKDF2 哈希 | 优先使用已绑定的 Passkey 免密登录；如需重置，通过带单引号 heredoc 的脚本更新 `app_secrets.admin_auth`（`aes256gcm2$` + AAD）并实测 `POST /api/login` 返回 200 |
+| 9 | 本地预览正常但线上点击登录/Passkey 完全无反应 | `wrangler deploy` 默认开启 esbuild `keep_names`，往 `fn.toString()` 序列化到浏览器的客户端脚本里注入了 `__name(fn, "...")`，浏览器未定义 `__name` 导致脚本首行即 `ReferenceError` 中断，所有事件监听未挂上 | `admin-worker/src/ui-client.js` 在序列化头部固定注入 `BUNDLER_SHIM`（定义 `__defProp`/`__name`），单测中模拟 `__name` 注入并真实执行脚本验证 `loginForm:submit` / `passkeyBtn:click` 已挂载 |
