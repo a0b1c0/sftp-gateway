@@ -12,10 +12,10 @@ Stateless, ultra-lightweight (~5–10 MB RAM) **SFTP + FTP/FTPS** file transfer 
 * **Outbound Delivery & Inbound Pull**:
   * Automatic routing rules & manual jobs pushing files from S3 to external SFTP/FTP/FTPS servers with exponential backoff retries, `.part` atomic rename, SSRF blocking, and **Fail-Closed SSH Host Key SHA256 fingerprint verification** (explicit opt-out required only for legacy manual targets).
   * Built-in `pull_schedules` worker periodically pulling matching files from external SFTP/FTP/FTPS servers into S3 with deduplication (`pull_history`).
-* **Internal HTTPS Control & MFT Plane (`:8443`)**: Instant auth reload (`/internal/reload`), 40s graceful drain restart (`/internal/restart`), and dual-env (`staging` / `prod`) Xshipping MFT APIs with pre-body Bearer auth, connection/header timeouts, and Fail-Closed egress proxy allowlist.
+* **Internal HTTPS Control & MFT Plane (`:8443`)**: Instant auth reload (`/internal/reload`), 55s graceful drain restart with 3s soft-drain window (`/internal/restart`), and dual-env (`staging` / `prod`) Xshipping MFT APIs with pre-body Bearer auth, dual concurrency pools, 96 MiB working-set memory budget, connection/header timeouts, and Fail-Closed egress proxy allowlist.
 * **Zero Plaintext Secrets in Database**: S3 credentials and external target passwords / SSH private keys are encrypted with **AAD-scoped AES-256-GCM (`aes256gcm2$`)** (`APP_MASTER_KEY`) and decrypted only in memory.
 * **Standard Data Modeling**: All UUID v7 primary/foreign keys are stored as 16-byte `BLOB`s; all timestamps are UTC Unix epoch milliseconds (`INTEGER`).
-* **Secure Cloudflare Worker Control Plane**: WebAuthn Passkey + password login, signed `__Host-` `HttpOnly; Secure; SameSite=Strict` Cookie sessions, CSRF `Origin` validation, drain-aware dynamic port & UpCloud firewall sync, and responsive Admin UI.
+* **Secure Cloudflare Worker Control Plane**: WebAuthn Passkey + password login, signed `__Host-` `HttpOnly; Secure; SameSite=Strict` Cookie sessions with real-time `ip_bans` enforcement, CSRF `Origin` validation, strict per-request `nonce` CSP (zero inline event handlers), drain-aware dynamic port & UpCloud firewall sync (`POST /api/gateway-ports/verify`), and bilingual (`zh`/`en`) 4-workspace Admin Console.
 
 ## Repository Layout
 
@@ -23,6 +23,7 @@ Stateless, ultra-lightweight (~5–10 MB RAM) **SFTP + FTP/FTPS** file transfer 
 sftp-gateway/
 ├── gateway/          # Rust SFTP + FTP/FTPS server, :8443 HTTPS API, delivery & pull workers
 ├── admin-worker/     # Cloudflare Worker Web UI + REST API
+├── design-system/    # Admin console UI design tokens & overrides (`sftp-gateway-admin/MASTER.md`)
 ├── sql/              # XSQLD / libSQL schema (`schema.sql`) & incremental `migrations/`
 ├── scripts/          # Unified deployment, smoke-test & rollback helper (`deploy.sh`)
 ├── env/              # Sanitized templates (`*.example`); local real configs are gitignored

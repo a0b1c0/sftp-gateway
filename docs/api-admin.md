@@ -1,7 +1,7 @@
 # 管理后台 `admin-worker` REST API 文档
 
 - **Base URL**：`https://<admin-host>`（Cloudflare Worker，所有 API 路径以 `/api/` 开头）
-- **源码真身**：`admin-worker/src/index.js`、`admin-worker/src/upcloud.js`、`admin-worker/src/crypto.js`、`admin-worker/src/auth.js`
+- **源码真身**：`admin-worker/src/index.js`、`admin-worker/src/upcloud.js`、`admin-worker/src/crypto.js`、`admin-worker/src/webauthn.js`、`admin-worker/src/xsqld.js`
 
 ---
 
@@ -10,8 +10,9 @@
 1. **两种认证模式**：
    - **浏览器会话 Cookie（推荐）**：通过 `POST /api/login` 或 Passkey 登录获取签名的 `__Host-` Cookie（`HttpOnly; Secure; SameSite=Strict`，有效期 `43200s` = 12 小时）。
      - **CSRF 防护**：使用 Cookie 调用任意非 `GET`/`HEAD` 接口时，必须携带同源 `Origin` 请求头（否则返回 `403 {"error":"bad_origin"}`）。
+     - **页面 CSP**：`GET /` 与 `GET /index.html` 采用每请求独立 128-bit `nonce` 的严格 `Content-Security-Policy`（零内联 `on*=` 事件）。
    - **Bearer Token（仅限未设自定义密码的初始态）**：`Authorization: Bearer <ADMIN_TOKEN>`。一旦在后台（或数据库 `app_secrets.admin_auth`）设置了自定义 PBKDF2 密码，旧 `ADMIN_TOKEN` Bearer 认证会自动禁用（返回 `401`）。
-2. **防暴破保护**：登录、Passkey 校验、Bearer 校验、Cookie 校验连续失败均计入来源 IP 失败次数，触发阈值自动写入 `ip_bans`（返回 `429`）并通知网关生效。
+2. **防暴破与实时封禁拦截**：登录、Passkey 校验、Bearer 校验、Cookie 校验连续失败均按 RFC 5952 归一化后的来源 IP 累计失败次数，触发阈值自动写入 `ip_bans`（返回 `429`）并通知网关生效；已被封禁的 IP 即使仍持有有效签名 Cookie，访问 `GET /` 或 `/api/*` 也会立即被拒绝返回 `429` 并下发 `Max-Age=0` 清空 Cookie。
 3. **Xshipping 托管资源隔离**：
    - 凡 `users.managed_by = 'xshipping'` 的账号及其 `path_rules` 在本后台为**只读**，任何修改或删除均返回 `403`。
    - 手工创建用户禁止使用 `xs_stg_` / `xs_prd_` 前缀（`400`）。
@@ -83,7 +84,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 - `GET /api/users`：返回全部用户列表（不返回 `password_hash` 明文，仅返 `has_password: 0|1` 与 `managed_by` / `managed_env` / `external_binding_id` / `fencing_revision`）。
 - `POST /api/users`：创建手工 SFTP/FTP 账号（返回 `201 {"id","username"}`）。
 - `PUT /api/users/:id`：修改手工账号（`password` 留空则保留原密码；若为 Xshipping 托管账号返 `403`）。
-- `DELETE /api/users/:id`：级联删除手工账号及其 `path_rules`（托管账号返 `403`）。
+- `DELETE /api/users/:id`：级联删除手工账号及其 `path_rules`（托管账号返 `403`；若仍被 `delivery_routes` 自动转发规则引用则返 **`409 Conflict`** 阻止产生孤儿路由）。
 
 #### `POST /api/users` 与 `PUT /api/users/:id` 字段表
 
@@ -126,7 +127,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 | --- | --- | --- | --- | --- |
 | `name` | string | **是** | — | 目标显示名称 |
 | `protocol` | string | 否 | `"sftp"` | `"sftp"` \| `"ftps"` \| `"ftp"` |
-| `host` | string | **是** | — | 目标主机（默认拦截回环/云元数据地址） |
+| `host` | string | **是** | — | 目标主机域名或 IP（仅允许合法主机名/IP 字符、禁止 `-` 开头，且默认拦截回环/云元数据地址） |
 | `port` | integer | 否 | SFTP `22`，FTP/FTPS `21` | `1–65535` |
 | `username` | string | **是** | — | 远端登录账号 |
 | `password` | string | 否 | `null` | 远端登录密码（加密存储） |
@@ -139,7 +140,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 ### 5.2 自动投递路由（Delivery Routes）
 
 - `GET /api/routes`、`POST /api/routes`（`201`）、`PUT /api/routes/:id`、`DELETE /api/routes/:id`
-- 字段：`name`（必填）、`source_user_id`（默认 `"*"` 匹配全部手工用户，或指定用户 UUID）、`source_path_prefix`（默认 `"/inbox"`）、`filename_glob`（默认 `"*"`）、`target_id`（必填）、`target_subpath`（可选相对子路径）、`enabled`（默认 `1`）。
+- 字段：`name`（必填）、`source_user_id`（默认 `"*"` 匹配全部手工用户，或指定用户 UUID）、`source_path_prefix`（缺省省略时默认 `"/inbox"`，显式传 `""` 或 `"/"` 保存为 `"/"` 匹配全部目录）、`filename_glob`（默认 `"*"`）、`target_id`（必填）、`target_subpath`（可选相对子路径）、`enabled`（默认 `1`）。
 
 ### 5.3 手工投递任务（Delivery Jobs）
 
@@ -171,8 +172,8 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 
 ## 七、IP 封禁管理（IP Bans）
 
-- `GET /api/ip-bans?limit=200`（`limit` 上限 `500`）：返回当前生效的封禁列表 `{"bans": [...], "total": 12, "truncated": false}`。
-- `POST /api/ip-bans`：手动封禁 IPv4 或 IPv6（写库、记审计并通知网关立即重载）。
+- `GET /api/ip-bans?limit=200`（`limit` 上限 `500`）：返回当前生效的封禁列表 `{"bans": [...], "total": 12, "truncated": false, "viewer_ip": "203.0.113.10"}`（`viewer_ip` 为当前访问者归一化后的 IP）。
+- `POST /api/ip-bans`：手动封禁 IPv4 或 IPv6（IPv6 自动执行 RFC 5952 规范化、禁止自封当前管理员 IP 返回 `400`，写库、记审计并通知网关立即重载）。
   - Body：`{"ip": "203.0.113.50", "duration_secs": 3600, "reason": "恶意扫描"}`
   - `duration_secs`：传 `-1` 表示永久封禁；正数下限 `60s`，缺省 `2592000s`（30 天）。
   - 响应（`201 Created`）：`{"id", "ip", "banned_until"}`（永久封禁时 `banned_until = -1`）。
@@ -182,9 +183,11 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 
 ## 八、网关动态端口与 UpCloud 防火墙同步
 
-### 8.1 查询当前端口与托管防火墙规则
+### 8.1 查询当前端口、实时状态与托管防火墙规则
 
-- **Endpoint**：`GET /api/gateway-ports?include_firewall=<0|1>`
+- **Endpoint**：`GET /api/gateway-ports?include_firewall=<0|1>&probe_live=<0|1>`
+  - `include_firewall=1`：附带拉取 UpCloud 受管防火墙规则列表 `managed_rules`。
+  - `probe_live=1`：同步探测网关 `:8443/internal/reload`，额外返回 `live_ports`、`live_verified`（布尔）与 `live_status`（`ready` \| `mismatch` \| `service_not_ready` \| `gateway_draining` \| `unreachable`）。
 - **响应（`200 OK`）**：
   ```json
   {
@@ -205,17 +208,17 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
   }
   ```
 
-### 8.2 动态切换端口（带安全编排、40 秒排空适配与失败自动回滚）
+### 8.2 动态切换端口（带安全编排、55 秒排空适配与失败自动回滚）
 
 - **Endpoint**：`PUT /api/gateway-ports`
 - **请求体**：
   | 字段 | 类型 | 约束 |
   | --- | --- | --- |
   | `sftp_enabled` | boolean | 与 `ftp_enabled` 至少启用一个 |
-  | `sftp_port` | integer | 合法端口，不可与 `8443`、`ftp_port` 或 PASV 区间冲突 |
+  | `sftp_port` | integer | 合法端口，不可为系统保留端口（`22/25/53/80/443/26379`）或与 `8443`、`ftp_port`、PASV 区间冲突 |
   | `ftp_enabled` | boolean | 与 `sftp_enabled` 至少启用一个 |
-  | `ftp_port` | integer | 合法端口，不可与 `8443`、`sftp_port` 或 PASV 区间冲突 |
-  | `pasv_start` / `pasv_end` | integer | PASV 端口段（不可包含 `8443`） |
+  | `ftp_port` | integer | 合法端口，不可为系统保留端口或与 `8443`、`sftp_port`、PASV 区间冲突 |
+  | `pasv_start` / `pasv_end` | integer | `1024–65535`，最多 10 个连续端口，不可包含 `8443` 或系统保留端口 |
   | `reload_port` | integer | **全局锁定为 `8443`**，传其他值返回 `400` |
 - **编排与响应语义**：
   1. 先向 UpCloud 防火墙追加新端口规则（先增后删，`:8443` 规则受永久保护绝不被清理）；
@@ -224,20 +227,29 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
   4. **3 种结果**：
      - **`200 OK`（即时生效）**：新端口校验通过并已清理旧托管防火墙规则：
        `{"ok": true, "ports": {...}, "firewall_synced": true, "restarted": true, "verified": true, "pruned": true}`
-     - **`202 Accepted`（活跃排空中，不误回滚）**：网关回报 `draining: true` 或轮询收到 `503 service_not_ready`（正优雅排空在途传输，最长 40s），**保留新配置与新防火墙规则不回滚**：
-       `{"ok": true, "pending": true, "restarted": true, "verified": false, "firewall_synced": true, "firewall_pruned": false, "drain_timeout_secs": 40, "ports": {...}, "message": "..."}`
+     - **`202 Accepted`（活跃排空中，不误回滚）**：网关回报 `draining: true` 或轮询收到 `503 service_not_ready`（正优雅排空在途传输，默认最长 55s），**保留新配置与新防火墙规则不回滚**；前端随后定时调用 `POST /api/gateway-ports/verify` 完成就绪核验与旧规则清理：
+       `{"ok": true, "pending": true, "restarted": true, "verified": false, "firewall_synced": true, "firewall_pruned": false, "drain_timeout_secs": 55, "ports": {...}, "message": "..."}`
      - **`502 Bad Gateway`（失败自动回滚）**：重启指令未送达或空闲启动校验失败，自动回滚 DB `gateway_settings['ports']`、尝试拉回迟起进程并清理无效防火墙规则：
        `{"ok": false, "rolled_back": true, "late_restart_sent": false, "firewall_rolled_back": true, "restarted": false, "verified": false, "error": "..."}`
 
+### 8.3 排空后核验并清理旧云防火墙规则
+
+- **Endpoint**：`POST /api/gateway-ports/verify`
+- **行为**：探测网关 `:8443/internal/reload`，**仅在确认 `live_verified === true`（新进程实际监听端口与 DB 配置完全一致）时**才执行 `pruneObsoleteManagedRules` 清理旧的 UpCloud 托管防火墙规则并写入 `ports_verify` 审计日志；若网关仍在排空或未就绪，绝不提前删旧规则。
+- **响应（`200 OK`）**：
+  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "firewall_linked": true, "firewall_pruned": true, "managed_rules": [...], "firewall_error": ""}`
+
 ---
 
-## 九、审计日志（服务端分页与全文检索）
+## 九、审计日志（服务端分页、筛选与全文检索）
 
-- **Endpoint**：`GET /api/audit-logs?page=1&page_size=50&q=`
+- **Endpoint**：`GET /api/audit-logs?page=1&page_size=50&q=&status=&protocol=`
 - **Query 参数**：
   - `page`：页码，默认 `1`（最小 `1`，超出总页数自动钳位到末页）
   - `page_size`：每页条数，默认 `50`（钳位 `10..=100`）
   - `q`：搜索关键词（最长 120 字符，对 `protocol`、`username`、`action`、`remote_ip`、`path`、`status`、`detail` 七列模糊匹配）
+  - `status`：可选状态筛选，`ok`（成功）或 `fail` / `error`（非 `ok` 异常记录）
+  - `protocol`：可选来源筛选，`admin`（后台管理操作）或 `partner`（非 `admin` 的合作方传输记录）
 - **响应示例（`200 OK`）**：
   ```json
   {

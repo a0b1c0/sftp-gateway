@@ -33,7 +33,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **网关控制面** | `https://<gateway-host>:8443/internal/{reload,restart}` | `Authorization: Bearer <reload_token>`（由 `APP_MASTER_KEY` 派生） | 前置鉴权零读体（失败返 `404`），**永不写 `ip_bans`**；全局 128 连接上限 + HTTP/1 10s 请求头超时 |
 | **Xshipping MFT API** | `https://<gateway-host>:8443/internal/v1/xshipping/*` | `Authorization: Bearer <staging 或 prod token>`（由 KeyRing 唯一推导运行环境） | 前置鉴权零读体（失败返 `401`），**永不写 `ip_bans`**；按环境并发池 + 单账号并发池 + CPU 阻塞池（cap=2） |
-| **管理后台 REST API** | `https://<admin-host>/api/*` | `__Host-` 签名 `HttpOnly` Cookie（带同源 CSRF 校验）或未设自定义密码时的 Bearer `ADMIN_TOKEN` | 连续失败 5 次自动封禁 IP（写入 `ip_bans` 并同步网关） |
+| **管理后台 REST API** | `https://<admin-host>/api/*` | `__Host-` 签名 `HttpOnly` Cookie（带同源 CSRF 校验，Web 页面采用每请求独立 `nonce` CSP）或未设自定义密码时的 Bearer `ADMIN_TOKEN` | 连续失败 5 次自动封禁 IP（写入 `ip_bans` 并同步网关）；已持有有效 Cookie 的被封 IP 也会在 `GET /` 与 `/api/*` 被实时拦截返 `429` 并清 Cookie |
 | **SFTP / FTP / FTPS** | `<gateway-host>:2222` / `:21` | 密码（PBKDF2-SHA256 / Argon2）或 SSH 公钥 + 可选 IP 白名单 | 连续失败 5 次触发阶梯封禁；SFTP 全局 256 / 单 IP 32 连接上限；FTP 全局 `FTP_MAX_CONNECTIONS`（默认 128，小内存推荐 32） |
 
 ---

@@ -57,12 +57,12 @@ chmod 600 env/deploy.env env/secrets.env
 
 ---
 
-## 四、小内存主机推荐宿主机配置（已落地基线，核实于 2026-12-11）
+## 四、小内存主机推荐宿主机配置（已落地基线，核实于 2026-12-12）
 
 - **systemd 内存与优雅退出护栏**（[gateway/deploy/sftp-gateway.service](../gateway/deploy/sftp-gateway.service)）：
   - `RestartSec=1`、`TimeoutStopSec=65s`（略大于网关 55 秒优雅排空窗口，避免被 systemd 提前 `SIGKILL`）
   - `MemoryHigh=300M`、`MemoryMax=384M`、`MemorySwapMax=256M`（防止单进程突发峰值拖垮同机 Valkey 哨兵或 Cloudflare Tunnel）
-- **宿主机 `/opt/sftp-gateway/.env` 推荐低内存并发限额**（现已直接成为代码内置默认值）：
+- **宿主机 `/opt/sftp-gateway/.env` 推荐低内存并发限额**（`XSHIPPING_*` 已成为代码内置默认值，`FTP_MAX_CONNECTIONS` 代码默认 `128`、小内存机推荐显式压到 `32`）：
   ```ini
   FTP_MAX_CONNECTIONS=32
   XSHIPPING_PROD_CONCURRENCY=6
@@ -85,7 +85,7 @@ chmod 600 env/deploy.env env/secrets.env
 | 2 | 本地 `cargo build/test` 报 MSRV 版本不兼容 | `opendal@0.60` 声明 MSRV 1.95，开发机 `rustc` 为 1.94.1 | `env/deploy.env` 默认配置 `CARGO_BUILD_FLAGS="--offline --ignore-rust-version"` |
 | 3 | `wrangler deployments list` 报 `This Worker does not exist [code: 10007]` | 本机默认 OAuth 登录的是另一个个人账号，而线上 `admin-worker` 托管在独立业务账号下 | 永远显式指定 `CLOUDFLARE_ACCOUNT_ID` + 独立 `CLOUDFLARE_API_TOKEN`，发前先核对 `/settings` 确认已有 Secret 与自定义域名 |
 | 4 | `wrangler deploy --keep-vars` 仍可能覆盖线上变量 | `--keep-vars` 只保留未在 `wrangler.toml` 声明的变量；`wrangler.toml` 里写了占位 `[vars]` 仍会被覆盖 | `scripts/deploy.sh worker` 强制显式传入 `--var XSQLD_DB_URL:... --var GATEWAY_HOST:... --var S3_BUCKET_LABEL:... --keep-vars` |
-| 5 | 改端口时管理后台 12 秒超时误触发回滚 | 网关 `/internal/restart` 最长优雅排空 40 秒，后台原轮询 12 秒未见 `200` 就误滚数据库和防火墙 | 网关 `/internal/restart` 返回 `draining` 状态，后台识别到排空中返回 `202 pending` 而非回滚 |
+| 5 | 改端口时管理后台 12 秒超时误触发回滚 | 网关 `/internal/restart` 最长优雅排空 55 秒，后台原轮询超时未见 `200` 就误滚数据库和防火墙 | 网关返回 `draining` / `503 service_not_ready`，后台识别排空态返回 `202 pending` 不回滚，待新端口就绪后通过 `POST /api/gateway-ports/verify` 核验并清理旧防火墙规则 |
 | 6 | `:8443` 暴露公网时未认证大包可能打爆 848 MiB 内存 | Axum 默认在 `Bytes`/`Json` 提取器读完 8 MiB 请求体后才进 handler 验 Token | 已加前置鉴权中间件（未认证 0 字节直接返 404/401）+ 128 连接上限 + HTTP/1 10s Header 超时 |
 | 7 | 远端 `bash -lc "..."` 拼接 JS 写 PBKDF2 哈希登录 401 | 双引号里的 `$100000` 被远程 shell 展开成 `$1`（空）+ `00000`，写入的哈希格式损坏 | 任何通过 SSH 执行含 `$` 的脚本一律用**单引号 heredoc**（`node << 'EOF'`），且变更后立刻实测接口返回 `HTTP 200` |
 | 8 | 忘记管理后台口令无法反查 | `ADMIN_TOKEN` 是 Cloudflare 只写 Secret，`admin_auth` 存的是不可逆 PBKDF2 哈希 | 优先使用已绑定的 Passkey 免密登录；如需重置，通过带单引号 heredoc 的脚本更新 `app_secrets.admin_auth`（`aes256gcm2$` + AAD）并实测 `POST /api/login` 返回 200 |
