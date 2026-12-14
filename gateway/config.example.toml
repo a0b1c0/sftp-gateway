@@ -97,7 +97,9 @@ memory_budget_mib = 96
 # Graceful shutdown drain window on /internal/restart or SIGTERM (seconds; clamped <= 60s for TimeoutStopSec=65s)
 # Env override: XSHIPPING_GRACEFUL_SHUTDOWN_SECS
 graceful_shutdown_secs = 55
-# Optional xqueued inbound notification targets (per runtime_env)
+# Optional xqueued inbound notification targets (per runtime_env).
+# Use the project's origin URL without any regional subdomain segment:
+#   https://<project-id>.queues.xsqld.dev
 # Env overrides: XQUEUED_STAGING_URL, XQUEUED_STAGING_TOKEN,
 #                XQUEUED_PROD_URL, XQUEUED_PROD_TOKEN, XQUEUED_INBOUND_QUEUE
 xqueued_inbound_queue = "sftp-inbound"
