@@ -173,11 +173,11 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 ## 七、IP 封禁管理（IP Bans）
 
 - `GET /api/ip-bans?limit=200`（`limit` 上限 `500`）：返回当前生效的封禁列表 `{"bans": [...], "total": 12, "truncated": false, "viewer_ip": "203.0.113.10"}`（`viewer_ip` 为当前访问者归一化后的 IP）。
-- `POST /api/ip-bans`：手动封禁 IPv4 或 IPv6（IPv6 自动执行 RFC 5952 规范化、禁止自封当前管理员 IP 返回 `400`，写库、记审计并通知网关立即重载）。
-  - Body：`{"ip": "203.0.113.50", "duration_secs": 3600, "reason": "恶意扫描"}`
+- `POST /api/ip-bans`：手动封禁 IPv4 或 IPv6（自动执行 RFC 5952 规范化与 RFC 4291 IPv4-mapped IPv6 解包，禁止自封当前管理员 IP 返回 `400`；若该 IP 当前已有永久封禁或更长封禁期，默认返回 `409 {"code":"ban_shorten_blocked"}` 阻止静默缩短，除非显式传 `allow_shorten: true`；写库、清理旧 `::ffff:` 孪生行、记审计并通知网关立即重载）。
+  - Body：`{"ip": "203.0.113.50", "duration_secs": 3600, "reason": "恶意扫描", "allow_shorten": false}`
   - `duration_secs`：传 `-1` 表示永久封禁；正数下限 `60s`，缺省 `2592000s`（30 天）。
   - 响应（`201 Created`）：`{"id", "ip", "banned_until"}`（永久封禁时 `banned_until = -1`）。
-- `DELETE /api/ip-bans/:id`：解封指定记录，记审计并通知网关立即重载。
+- `DELETE /api/ip-bans/:id`：解封指定记录（同时清理等价 `::ffff:` 孪生行），记审计并通知网关立即重载。
 
 ---
 
@@ -187,7 +187,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 
 - **Endpoint**：`GET /api/gateway-ports?include_firewall=<0|1>&probe_live=<0|1>`
   - `include_firewall=1`：附带拉取 UpCloud 受管防火墙规则列表 `managed_rules`。
-  - `probe_live=1`：同步探测网关 `:8443/internal/reload`，额外返回 `live_ports`、`live_verified`（布尔）与 `live_status`（`ready` \| `mismatch` \| `service_not_ready` \| `gateway_draining` \| `unreachable`）。
+  - `probe_live=1`：同步探测网关 `:8443/internal/reload`，额外返回 `live_ports`、`live_verified`（布尔）、`live_status`（`ready` \| `mismatch` \| `service_not_ready` \| `gateway_draining` \| `unreachable`）、`live_users`（内存已加载账号数，含停用）、`live_bans`（内存拦截数）与 `checked_at`（毫秒时间戳）。
 - **响应（`200 OK`）**：
   ```json
   {
@@ -232,22 +232,31 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
      - **`502 Bad Gateway`（失败自动回滚）**：重启指令未送达或空闲启动校验失败，自动回滚 DB `gateway_settings['ports']`、尝试拉回迟起进程并清理无效防火墙规则：
        `{"ok": false, "rolled_back": true, "late_restart_sent": false, "firewall_rolled_back": true, "restarted": false, "verified": false, "error": "..."}`
 
-### 8.3 排空后核验并清理旧云防火墙规则
+### 8.3 无副作用日常探活并重载网关内存
+
+- **Endpoint**：`POST /api/gateway-ports/reload`
+- **行为**：仅调用网关 `:8443/internal/reload` 刷新网关内存账号与 IP 封禁缓存并返回实时监听一致性与计数，**不调用 UpCloud 云防火墙 API、不清理防火墙规则、不写入 `ports_verify` 审计噪音**。
+- **响应（`200 OK`）**：
+  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "live_users": 7, "live_bans": 3, "checked_at": 1796983425818}`
+
+### 8.4 排空后核验并清理旧云防火墙规则
 
 - **Endpoint**：`POST /api/gateway-ports/verify`
 - **行为**：探测网关 `:8443/internal/reload`，**仅在确认 `live_verified === true`（新进程实际监听端口与 DB 配置完全一致）时**才执行 `pruneObsoleteManagedRules` 清理旧的 UpCloud 托管防火墙规则并写入 `ports_verify` 审计日志；若网关仍在排空或未就绪，绝不提前删旧规则。
 - **响应（`200 OK`）**：
-  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "firewall_linked": true, "firewall_pruned": true, "managed_rules": [...], "firewall_error": ""}`
+  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "live_users": 7, "live_bans": 3, "checked_at": 1796983425818, "firewall_linked": true, "firewall_pruned": true, "managed_rules": [...], "firewall_error": ""}`
 
 ---
 
 ## 九、审计日志（服务端分页、筛选与全文检索）
 
-- **Endpoint**：`GET /api/audit-logs?page=1&page_size=50&q=&status=&protocol=`
+- **Endpoint**：`GET /api/audit-logs?page=1&page_size=50&q=&username=&remote_ip=&status=&protocol=`
 - **Query 参数**：
   - `page`：页码，默认 `1`（最小 `1`，超出总页数自动钳位到末页）
   - `page_size`：每页条数，默认 `50`（钳位 `10..=100`）
   - `q`：搜索关键词（最长 120 字符，对 `protocol`、`username`、`action`、`remote_ip`、`path`、`status`、`detail` 七列模糊匹配）
+  - `username`：可选精确账号筛选（`username = ?`，最长 120 字符）
+  - `remote_ip`：可选精确来源 IP 筛选（最长 64 字符，自动以 `IN (...)` 覆盖规范化 IPv4 与 `::ffff:` 双栈写法，避免 `10.0.0.1` 误命中 `10.0.0.10`）
   - `status`：可选状态筛选，`ok`（成功）或 `fail` / `error`（非 `ok` 异常记录）
   - `protocol`：可选来源筛选，`admin`（后台管理操作）或 `partner`（非 `admin` 的合作方传输记录）
 - **响应示例（`200 OK`）**：

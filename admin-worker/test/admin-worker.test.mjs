@@ -8,7 +8,7 @@ import {
   pruneObsoleteManagedRules,
   validatePortConfig,
 } from "../src/upcloud.js";
-import worker, { validateS3Prefix, isReservedXshippingS3Path } from "../src/index.js";
+import worker, { validateS3Prefix, isReservedXshippingS3Path, normalizeIp } from "../src/index.js";
 import { encryptAes256Gcm, signSessionCookie } from "../src/crypto.js";
 import { renderAppHtml, renderLoginHtml } from "../src/ui.js";
 import { getI18nClientSource } from "../src/ui-i18n.js";
@@ -1573,4 +1573,372 @@ test("App UI enforces strict system-vs-business separation, grouped sidebar, com
   const css = getAppStyles();
   const afterRoot = css.slice(css.indexOf("}") + 1);
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(afterRoot), false, "hardcoded hex found outside :root");
+
+  // Diagnostic switch lives in sidebar footer, never in topbar; live strip & exact filter bar exist
+  assert.equal(topbarHtml.includes('id="diagModeBtn"'), false);
+  const footerMatch = html.match(/<div class="sidebar-footer">([\s\S]*?)<\/div>\s*<\/aside>/);
+  assert.ok(footerMatch && footerMatch[1].includes('id="diagModeBtn"'), "diagModeBtn must live in sidebar footer");
+  assert.ok(html.includes('id="logActiveFilters"'));
+  assert.ok(html.includes('id="reloadGatewayBtn"'));
+  assert.ok(html.includes('id="gatewayLiveStrip"'));
+});
+
+test("POST /api/gateway-ports/reload probes & reloads gateway without touching UpCloud or writing ports_verify audit", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const dbPorts = {
+    sftp_enabled: true,
+    sftp_port: 2222,
+    ftp_enabled: true,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  let upcloudCalls = 0;
+  let auditInserts = 0;
+  let reloadCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.includes("api.upcloud.com")) {
+      upcloudCalls++;
+      return new Response("{}", { status: 200 });
+    }
+    if (urlStr.startsWith("https://mock.xsqld.local")) {
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      if (sql.includes("INSERT INTO audit_logs")) {
+        auditInserts++;
+        return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+      }
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "value" }],
+                    rows: [[{ type: "text", value: JSON.stringify(dbPorts) }]],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+    }
+    if (urlStr.endsWith("/internal/reload")) {
+      reloadCalls++;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          users: 7,
+          bans: 3,
+          ports: { ...dbPorts },
+        }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`unexpected fetch URL: ${urlStr}`);
+  };
+  try {
+    const res = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports/reload", {
+        method: "POST",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.live_verified, true);
+    assert.equal(data.live_status, "ready");
+    assert.equal(data.live_users, 7);
+    assert.equal(data.live_bans, 3);
+    assert.equal(typeof data.checked_at, "number");
+    assert.equal(reloadCalls, 1);
+    assert.equal(upcloudCalls, 0, "reload must NEVER touch UpCloud firewall API");
+    assert.equal(auditInserts, 0, "reload must NEVER spam ports_verify audit logs");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("normalizeIp unwraps IPv4-mapped IPv6 and POST /api/ip-bans blocks silent ban shortening", async () => {
+  assert.equal(normalizeIp("::ffff:203.0.113.5"), "203.0.113.5");
+  assert.equal(normalizeIp("0:0:0:0:0:ffff:198.51.100.9"), "198.51.100.9");
+  assert.equal(normalizeIp("0::ffff:203.0.113.5"), "203.0.113.5");
+  assert.equal(normalizeIp("::0:ffff:203.0.113.5"), "203.0.113.5");
+  assert.equal(normalizeIp("::ffff:cb00:7105"), "203.0.113.5");
+  assert.equal(normalizeIp("0:0:0:0:0:ffff:cb00:7105"), "203.0.113.5");
+  assert.equal(normalizeIp("::ffff:999.0.0.1"), "");
+  assert.equal(normalizeIp("2001:0db8:0000:0000::1"), "2001:db8::1");
+
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  let existingUntil = -1;
+  let wroteBan = false;
+  let upsertSqlSeen = "";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("SELECT banned_until") && sql.includes("FROM ip_bans WHERE ip IN")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "banned_until" }, { name: "reason" }],
+                  rows: [[{ type: "integer", value: String(existingUntil) }, { type: "text", value: "permanent block" }]],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("INSERT INTO ip_bans")) {
+      wroteBan = true;
+      upsertSqlSeen = sql;
+      return new Response(
+        JSON.stringify({
+          results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+  };
+
+  try {
+    // Attempt to overwrite permanent ban (-1) with 1h (3600s) + allow_shorten: "false" (string!) -> 409 blocked
+    const res1 = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.1",
+        },
+        body: JSON.stringify({
+          ip: "::ffff:cb00:7105",
+          duration_secs: 3600,
+          reason: "from log",
+          allow_shorten: "false",
+        }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(res1.status, 409);
+    const d1 = await res1.json();
+    assert.equal(d1.code, "ban_shorten_blocked");
+    assert.equal(wroteBan, false);
+
+    // Attempt to overwrite 7-day ban with 1h -> 409 blocked
+    existingUntil = Date.now() + 7 * 86400 * 1000;
+    const res2 = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.1",
+        },
+        body: JSON.stringify({ ip: "203.0.113.5", duration_secs: 3600 }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(res2.status, 409);
+    assert.equal(wroteBan, false);
+
+    // Extending to permanent (-1) succeeds with atomic WHERE guard on upsert
+    const res3 = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.1",
+        },
+        body: JSON.stringify({ ip: "::ffff:203.0.113.5", duration_secs: -1 }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(res3.status, 201);
+    const d3 = await res3.json();
+    assert.equal(d3.ip, "203.0.113.5");
+    assert.equal(wroteBan, true);
+    assert.match(upsertSqlSeen, /WHERE excluded\.banned_until = -1/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("DELETE /api/ip-bans/:id normalizes ::ffff: audit path and POST /api/ip-bans never returns fake 201 on affected=0", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  let unbanAuditPath = "";
+  let banAuditWritten = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const stmt = JSON.parse(init.body).requests[0].stmt;
+    const sql = stmt.sql;
+    if (sql.includes("SELECT ip FROM ip_bans WHERE id = ?")) {
+      return new Response(
+        JSON.stringify({
+          results: [{ type: "ok", response: { result: { cols: [{ name: "ip" }], rows: [[{ type: "text", value: "::ffff:203.0.113.5" }]] } } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("INSERT INTO audit_logs")) {
+      const action = stmt.args?.[1]?.value;
+      if (action === "ip_unban") unbanAuditPath = stmt.args?.[2]?.value || "";
+      if (action === "ip_ban") banAuditWritten = true;
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }] }), { status: 200 });
+    }
+    if (sql.includes("INSERT INTO ip_bans")) {
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 0 } } }] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+  };
+  try {
+    const delRes = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans/01950000-0000-7000-8000-000000000001", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(unbanAuditPath, "203.0.113.5", "ip_unban audit path must be canonical IPv4");
+
+    const raceRes = await worker.fetch(
+      new Request("https://admin.example.com/api/ip-bans", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.1",
+        },
+        body: JSON.stringify({ ip: "203.0.113.5", duration_secs: 3600 }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(raceRes.status, 409, "affected=0 must never return fake 201");
+    assert.equal(banAuditWritten, false, "affected=0 must never write fake ip_ban audit log");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /api/audit-logs supports exact username and remote_ip filters without LIKE crosstalk", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const queries = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const stmt = body.requests[0].stmt;
+    const sql = stmt.sql;
+    if (sql.includes("FROM audit_logs")) {
+      queries.push({ sql, args: (stmt.args || []).map((a) => a.value) });
+      if (sql.includes("SELECT COUNT(*)")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ type: "ok", response: { result: { cols: [{ name: "total" }], rows: [[{ type: "integer", value: "0" }]] } } }],
+          }),
+          { status: 200 }
+        );
+      }
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+  };
+  try {
+    const res = await worker.fetch(
+      new Request("https://admin.example.com/api/audit-logs?username=partner_a&remote_ip=::FFFF:10.0.0.1&status=fail", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(res.status, 200);
+    assert.equal(queries.length, 2);
+    assert.match(queries[0].sql, /WHERE username = \? AND remote_ip IN \(\?, \?, \?\) AND status != \?/);
+    assert.deepEqual(queries[0].args, ["partner_a", "10.0.0.1", "::FFFF:10.0.0.1", "::ffff:10.0.0.1", "ok"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("POST /api/login invalid username checksum does not leak raw input prefix into audit_logs", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    ADMIN_USERNAME: "adm_valid_user",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const auditDetails = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const stmt = body.requests[0].stmt;
+    if (stmt.sql.includes("INSERT INTO audit_logs")) {
+      auditDetails.push((stmt.args || []).map((a) => a.value));
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+  };
+  try {
+    const res = await worker.fetch(
+      new Request("https://admin.example.com/api/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://admin.example.com",
+          "cf-connecting-ip": "203.0.113.99",
+        },
+        body: JSON.stringify({ username: "MySecretPassword123!", token: "wrongpass" }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(res.status, 401);
+    assert.equal(auditDetails.length, 1);
+    const detailArg = String(auditDetails[0][4] || "");
+    assert.equal(detailArg.includes("MySecretPassword"), false, "audit detail must NOT contain raw input");
+    assert.match(detailArg, /len=20/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

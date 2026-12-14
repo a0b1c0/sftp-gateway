@@ -255,11 +255,13 @@ async function writeAdminAudit(env, request, { action, path = "", status = "ok",
   try {
     const id = newId();
     const now = Date.now();
+    const rawIp = clientIpOf(request);
+    const remoteIp = normalizeIp(rawIp) || rawIp;
     await xsqldQuery(
       env,
       `INSERT INTO audit_logs (id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at)
        VALUES (?, 'admin', 'admin', ?, ?, 0, ?, ?, ?, ?)`,
-      [uuidBlob(id), action, path, status, detail, clientIpOf(request), now]
+      [uuidBlob(id), action, path, status, detail, remoteIp, now]
     );
   } catch {
     // Do not block auth/admin operations if audit insert fails
@@ -272,23 +274,29 @@ function isSameOrigin(request, url) {
   return origin === url.origin;
 }
 
-async function getActiveIpBan(env, ip) {
+function ipLookupVariants(ip) {
   const raw = String(ip || "").trim();
-  if (!raw) return null;
-  const norm = normalizeIp(raw) || raw;
+  if (!raw) return [];
+  const norm = normalizeIp(raw);
+  const out = new Set();
+  if (norm) out.add(norm);
+  out.add(raw);
+  if (norm && /^\d+\.\d+\.\d+\.\d+$/.test(norm)) {
+    out.add(`::ffff:${norm}`);
+  }
+  return [...out];
+}
+
+async function getActiveIpBan(env, ip) {
+  const variants = ipLookupVariants(ip);
+  if (!variants.length) return null;
   const now = Date.now();
-  const sql =
-    norm !== raw
-      ? `SELECT id, ip, fail_count, strike_level, banned_until, reason
-         FROM ip_bans
-         WHERE (ip = ? OR ip = ?) AND (banned_until = -1 OR banned_until > ?)
-         LIMIT 1`
-      : `SELECT id, ip, fail_count, strike_level, banned_until, reason
-         FROM ip_bans
-         WHERE ip = ? AND (banned_until = -1 OR banned_until > ?)
-         LIMIT 1`;
-  const args = norm !== raw ? [norm, raw, now] : [norm, now];
-  const { rows } = await xsqldQuery(env, sql, args);
+  const placeholders = variants.map(() => "?").join(", ");
+  const sql = `SELECT id, ip, fail_count, strike_level, banned_until, reason
+     FROM ip_bans
+     WHERE ip IN (${placeholders}) AND (banned_until = -1 OR banned_until > ?)
+     LIMIT 1`;
+  const { rows } = await xsqldQuery(env, sql, [...variants, now]);
   return rows?.[0] || null;
 }
 
@@ -299,21 +307,31 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
   try {
     const now = Date.now();
     const windowStart = now - 3600_000;
+    const variants = ipLookupVariants(ip);
+    const placeholders = variants.map(() => "?").join(", ");
     const [banRes, resetRes] = await Promise.all([
       xsqldQuery(
         env,
-        "SELECT id, fail_count, strike_level, banned_until, updated_at FROM ip_bans WHERE ip = ? LIMIT 1",
-        [ip]
+        `SELECT id, ip, fail_count, strike_level, banned_until, updated_at FROM ip_bans WHERE ip IN (${placeholders})`,
+        variants
       ),
       xsqldQuery(
         env,
         `SELECT MAX(created_at) AS last_reset FROM audit_logs
          WHERE protocol = 'admin' AND username = 'admin' AND status = 'ok' AND created_at > ?
-           AND ((action = 'login' AND remote_ip = ?) OR (action = 'ip_unban' AND path = ?))`,
-        [windowStart, ip, ip]
+           AND ((action = 'login' AND remote_ip IN (${placeholders})) OR (action = 'ip_unban' AND path IN (${placeholders})))`,
+        [windowStart, ...variants, ...variants]
       ),
     ]);
-    const existing = banRes.rows?.[0] || null;
+    const existingRows = banRes.rows || [];
+    const existing =
+      existingRows.find((r) => Number(r.banned_until) === -1) ||
+      existingRows.reduce((best, r) => {
+        if (!best) return r;
+        const sDiff = Number(r.strike_level || 0) - Number(best.strike_level || 0);
+        if (sDiff !== 0) return sDiff > 0 ? r : best;
+        return Number(r.updated_at || 0) > Number(best.updated_at || 0) ? r : best;
+      }, null);
     const lastReset = Number(resetRes.rows?.[0]?.last_reset || 0);
     const lastBanAt = existing && Number(existing.banned_until) > 0 ? Number(existing.updated_at || 0) : 0;
     const sinceMs = Math.max(windowStart, lastReset, lastBanAt);
@@ -321,9 +339,9 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
     const cntRes = await xsqldQuery(
       env,
       `SELECT COUNT(*) AS cnt FROM audit_logs
-       WHERE protocol = 'admin' AND username = 'admin' AND remote_ip = ? AND status = 'denied'
+       WHERE protocol = 'admin' AND username = 'admin' AND remote_ip IN (${placeholders}) AND status = 'denied'
          AND action IN ('login', 'bearer_auth', 'cookie_auth') AND created_at > ?`,
-      [ip, sinceMs]
+      [...variants, sinceMs]
     );
     const recentFails = Number(cntRes.rows?.[0]?.cnt || 0);
     if (recentFails >= 5) {
@@ -343,6 +361,11 @@ async function recordAdminAuthFailure(env, ctx, request, reasonLabel = "后台�
            updated_at = excluded.updated_at`,
         [uuidBlob(newId()), ip, totalFails, nextStrike, bannedUntil, reasonLabel, now, now]
       );
+      const legacyTwins = variants.filter((v) => v !== ip);
+      if (legacyTwins.length) {
+        const twinPh = legacyTwins.map(() => "?").join(", ");
+        await xsqldQuery(env, `DELETE FROM ip_bans WHERE ip IN (${twinPh})`, legacyTwins);
+      }
       notifyGatewayReload(ctx, env);
     }
   } catch {
@@ -618,19 +641,34 @@ function portsMatch(actual, expected) {
   );
 }
 
-function normalizeIp(ip) {
+function parseStrictIpv4(s) {
+  const parts = String(s || "").split(".");
+  if (parts.length !== 4) return "";
+  if (!parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255)) return "";
+  return parts.join(".");
+}
+
+export function normalizeIp(ip) {
   const s = String(ip || "").trim();
   if (!s || s.length > 45) return "";
   // Strict IPv4: 4 decimal octets 0-255 without leading zeros (except "0")
   if (s.includes(".") && !s.includes(":")) {
-    const parts = s.split(".");
-    if (parts.length !== 4) return "";
-    if (!parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255)) return "";
-    return parts.join(".");
+    return parseStrictIpv4(s);
   }
-  // Strict IPv6 -> RFC 5952 lowercase canonical compressed form
+  // Strict IPv6 (including all RFC 4291 IPv4-mapped IPv6 forms: dotted-decimal & hex)
   if (s.includes(":")) {
-    const lower = s.toLowerCase();
+    let lower = s.toLowerCase();
+    // Convert trailing dotted-decimal IPv4 (e.g. ::ffff:203.0.113.5, 0::ffff:203.0.113.5) into 2 hex groups
+    if (lower.includes(".")) {
+      const lastColon = lower.lastIndexOf(":");
+      const v4Part = lower.slice(lastColon + 1);
+      const validV4 = parseStrictIpv4(v4Part);
+      if (!validV4) return "";
+      const [a, b, c, d] = validV4.split(".").map(Number);
+      const hi = ((a << 8) | b).toString(16);
+      const lo = ((c << 8) | d).toString(16);
+      lower = lower.slice(0, lastColon + 1) + hi + ":" + lo;
+    }
     const halves = lower.split("::");
     if (halves.length > 2) return "";
     const left = halves[0] ? halves[0].split(":") : [];
@@ -645,6 +683,17 @@ function normalizeIp(ip) {
       ...Array(missing).fill(0),
       ...right.map((g) => parseInt(g, 16)),
     ];
+    // Canonicalize any IPv4-mapped IPv6 (::ffff:0:0/96, both hex and dotted forms) to IPv4
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff
+    ) {
+      return `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+    }
     // Find longest run of >= 2 zero groups (first wins per RFC 5952 §4.2.3)
     let bestStart = -1;
     let bestLen = 0;
@@ -926,7 +975,7 @@ export default {
             action: "login",
             path: "/api/login",
             status: "denied",
-            detail: `method=password, invalid username checksum (input=${username.slice(0, 24)})`,
+            detail: `method=password, invalid username checksum (len=${username.length})`,
           });
           await recordAdminAuthFailure(env, ctx, request, "后台登录连续失败自动封禁");
           return json({ error: "用户名或口令无效" }, 401);
@@ -1853,17 +1902,108 @@ export default {
           durLabel = secs + "s";
         }
         const reason = String(body.reason || "手动封禁").trim() || "手动封禁";
+        const allowShorten = parseBoolFlag(body.allow_shorten, 0) === 1;
+        const ipVariants = ipLookupVariants(ip);
+        const variantPh = ipVariants.map(() => "?").join(", ");
+        const checkStrongerBan = (rows) => {
+          let strongestUntil = 0;
+          for (const row of rows || []) {
+            const u = Number(row.banned_until);
+            if (u === -1) return -1;
+            if (u > strongestUntil) strongestUntil = u;
+          }
+          return strongestUntil;
+        };
+        if (!allowShorten) {
+          const existingRes = await xsqldQuery(
+            env,
+            `SELECT banned_until, reason FROM ip_bans WHERE ip IN (${variantPh})`,
+            ipVariants
+          );
+          const existingUntil = checkStrongerBan(existingRes.rows);
+          if (existingUntil === -1 && banned_until !== -1) {
+            return json(
+              {
+                error: "该 IP 当前为永久拦截状态，已阻止静默缩短为临时拦截；如需缩短请先解封后再重新配置",
+                code: "ban_shorten_blocked",
+                existing_banned_until: -1,
+              },
+              409
+            );
+          }
+          if (existingUntil > now && banned_until !== -1 && banned_until < existingUntil) {
+            return json(
+              {
+                error: "该 IP 当前已有更长的拦截期限，已阻止静默缩短；如需调整请先解封后再重新配置",
+                code: "ban_shorten_blocked",
+                existing_banned_until: existingUntil,
+              },
+              409
+            );
+          }
+        }
         const id = newId();
-        await xsqldQuery(
-          env,
-          `INSERT INTO ip_bans (id, ip, fail_count, strike_level, banned_until, reason, created_at, updated_at)
-           VALUES (?, ?, 0, 0, ?, ?, ?, ?)
-           ON CONFLICT(ip) DO UPDATE SET
-             banned_until = excluded.banned_until,
-             reason = excluded.reason,
-             updated_at = excluded.updated_at`,
-          [uuidBlob(id), ip, banned_until, reason, now, now]
-        );
+        const upsertSql = allowShorten
+          ? `INSERT INTO ip_bans (id, ip, fail_count, strike_level, banned_until, reason, created_at, updated_at)
+             VALUES (?, ?, 0, 0, ?, ?, ?, ?)
+             ON CONFLICT(ip) DO UPDATE SET
+               banned_until = excluded.banned_until,
+               reason = excluded.reason,
+               updated_at = excluded.updated_at`
+          : `INSERT INTO ip_bans (id, ip, fail_count, strike_level, banned_until, reason, created_at, updated_at)
+             VALUES (?, ?, 0, 0, ?, ?, ?, ?)
+             ON CONFLICT(ip) DO UPDATE SET
+               banned_until = excluded.banned_until,
+               reason = excluded.reason,
+               updated_at = excluded.updated_at
+             WHERE excluded.banned_until = -1
+                OR (ip_bans.banned_until != -1
+                    AND (ip_bans.banned_until <= ? OR excluded.banned_until >= ip_bans.banned_until))`;
+        const upsertArgs = allowShorten
+          ? [uuidBlob(id), ip, banned_until, reason, now, now]
+          : [uuidBlob(id), ip, banned_until, reason, now, now, now];
+        const upsertRes = await xsqldQuery(env, upsertSql, upsertArgs);
+        if (!allowShorten && upsertRes.affected === 0) {
+          const raceRes = await xsqldQuery(
+            env,
+            `SELECT banned_until FROM ip_bans WHERE ip IN (${variantPh})`,
+            ipVariants
+          );
+          const raceUntil = checkStrongerBan(raceRes.rows);
+          if (raceUntil === -1 && banned_until !== -1) {
+            return json(
+              {
+                error: "该 IP 当前为永久拦截状态，已阻止静默缩短为临时拦截；如需缩短请先解封后再重新配置",
+                code: "ban_shorten_blocked",
+                existing_banned_until: -1,
+              },
+              409
+            );
+          }
+          if (raceUntil > now && banned_until !== -1 && banned_until < raceUntil) {
+            return json(
+              {
+                error: "该 IP 当前已有更长的拦截期限，已阻止静默缩短；如需调整请先解封后再重新配置",
+                code: "ban_shorten_blocked",
+                existing_banned_until: raceUntil,
+              },
+              409
+            );
+          }
+          return json(
+            {
+              error: "该 IP 封禁状态在并发写入时发生变更，请刷新后重试",
+              code: "ban_concurrent_conflict",
+            },
+            409
+          );
+        }
+        // Clean up any legacy ::ffff: twin row so DB stays single-row canonical
+        const legacyTwins = ipVariants.filter((v) => v !== ip);
+        if (legacyTwins.length) {
+          const twinPh = legacyTwins.map(() => "?").join(", ");
+          await xsqldQuery(env, `DELETE FROM ip_bans WHERE ip IN (${twinPh})`, legacyTwins);
+        }
         await writeAdminAudit(env, request, {
           action: "ip_ban",
           path: ip,
@@ -1879,10 +2019,17 @@ export default {
         const bid = uuidBlob(banMatch[1]);
         const { rows } = await xsqldQuery(env, "SELECT ip FROM ip_bans WHERE id = ?", [bid]);
         const ip = rows?.[0]?.ip || banMatch[1];
-        await xsqldQuery(env, "DELETE FROM ip_bans WHERE id = ?", [bid]);
+        const delVariants = ipLookupVariants(ip);
+        if (delVariants.length > 1) {
+          const ph = delVariants.map(() => "?").join(", ");
+          await xsqldQuery(env, `DELETE FROM ip_bans WHERE id = ? OR ip IN (${ph})`, [bid, ...delVariants]);
+        } else {
+          await xsqldQuery(env, "DELETE FROM ip_bans WHERE id = ?", [bid]);
+        }
+        const auditPathIp = normalizeIp(ip) || ip;
         await writeAdminAudit(env, request, {
           action: "ip_unban",
-          path: ip,
+          path: auditPathIp,
           status: "ok",
           detail: "manual unban",
         });
@@ -1916,12 +2063,16 @@ export default {
           let live_ports = null;
           let live_verified = false;
           let live_status = "unreachable";
+          let live_users = null;
+          let live_bans = null;
           try {
             const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
             if (r.ok) {
               live_ports = r.data?.ports || null;
               live_verified = Boolean(portsMatch(live_ports, ports));
               live_status = live_verified ? "ready" : "mismatch";
+              if (typeof r.data?.users === "number") live_users = r.data.users;
+              if (typeof r.data?.bans === "number") live_bans = r.data.bans;
             } else if (r.data?.error) {
               live_status = String(r.data.error);
             }
@@ -1931,8 +2082,44 @@ export default {
           payload.live_ports = live_ports;
           payload.live_verified = live_verified;
           payload.live_status = live_status;
+          payload.live_users = live_users;
+          payload.live_bans = live_bans;
+          payload.checked_at = now;
         }
         return json(payload);
+      }
+
+      if (pathname === "/api/gateway-ports/reload" && method === "POST") {
+        const ports = await loadGatewayPorts(env);
+        let live_ports = null;
+        let live_verified = false;
+        let live_status = "unreachable";
+        let live_users = null;
+        let live_bans = null;
+        try {
+          const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
+          if (r.ok) {
+            live_ports = r.data?.ports || null;
+            live_verified = Boolean(portsMatch(live_ports, ports));
+            live_status = live_verified ? "ready" : "mismatch";
+            if (typeof r.data?.users === "number") live_users = r.data.users;
+            if (typeof r.data?.bans === "number") live_bans = r.data.bans;
+          } else if (r.data?.error) {
+            live_status = String(r.data.error);
+          }
+        } catch {
+          live_status = "unreachable";
+        }
+        return json({
+          ok: true,
+          ports,
+          live_ports,
+          live_verified,
+          live_status,
+          live_users,
+          live_bans,
+          checked_at: now,
+        });
       }
 
       if (pathname === "/api/gateway-ports/verify" && method === "POST") {
@@ -1941,12 +2128,16 @@ export default {
         let live_ports = null;
         let live_verified = false;
         let live_status = "unreachable";
+        let live_users = null;
+        let live_bans = null;
         try {
           const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
           if (r.ok) {
             live_ports = r.data?.ports || null;
             live_verified = Boolean(portsMatch(live_ports, ports));
             live_status = live_verified ? "ready" : "mismatch";
+            if (typeof r.data?.users === "number") live_users = r.data.users;
+            if (typeof r.data?.bans === "number") live_bans = r.data.bans;
           } else if (r.data?.error) {
             live_status = String(r.data.error);
           }
@@ -1987,6 +2178,9 @@ export default {
           live_ports,
           live_verified,
           live_status,
+          live_users,
+          live_bans,
+          checked_at: now,
           firewall_linked: Boolean(cred),
           firewall_pruned,
           managed_rules,
@@ -2191,6 +2385,8 @@ export default {
         const rawSize = parseInt(url.searchParams.get("page_size") || "50", 10) || 50;
         const page_size = Math.min(100, Math.max(10, rawSize));
         const q = (url.searchParams.get("q") || "").trim().slice(0, 120);
+        const exactUsername = (url.searchParams.get("username") || "").trim().slice(0, 120);
+        const exactRemoteIp = (url.searchParams.get("remote_ip") || "").trim().slice(0, 64);
         const statusFilter = (url.searchParams.get("status") || "").trim().toLowerCase();
         const protocolFilter = (url.searchParams.get("protocol") || "").trim().toLowerCase();
 
@@ -2202,6 +2398,21 @@ export default {
             "(protocol LIKE ? OR username LIKE ? OR action LIKE ? OR remote_ip LIKE ? OR path LIKE ? OR status LIKE ? OR detail LIKE ?)"
           );
           whereArgs.push(like, like, like, like, like, like, like);
+        }
+        if (exactUsername) {
+          clauses.push("username = ?");
+          whereArgs.push(exactUsername);
+        }
+        if (exactRemoteIp) {
+          const ipSet = ipLookupVariants(exactRemoteIp);
+          if (ipSet.length > 1) {
+            const ph = ipSet.map(() => "?").join(", ");
+            clauses.push(`remote_ip IN (${ph})`);
+            whereArgs.push(...ipSet);
+          } else {
+            clauses.push("remote_ip = ?");
+            whereArgs.push(ipSet[0] || exactRemoteIp);
+          }
         }
         if (statusFilter === "ok") {
           clauses.push("status = ?");

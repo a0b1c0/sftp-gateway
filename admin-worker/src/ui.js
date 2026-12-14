@@ -165,6 +165,13 @@ ${getAppStyles()}
       </nav>
 
       <div class="sidebar-footer">
+        <button id="diagModeBtn" type="button" class="diag-switch-btn" role="switch" aria-checked="false" data-action="toggle-diag-mode" data-i18n-title="diag.toggleTip" title="开启后显示短 ID、原始状态码、Xshipping 元信息，并默认展开技术详情与原始 JSON">
+          <span class="diag-switch-left">
+            <svg class="nav-icon diag-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span data-i18n="diag.toggleLabel">排障详情</span>
+          </span>
+          <span class="diag-switch-track" aria-hidden="true"><span class="diag-switch-thumb"></span></span>
+        </button>
         <div class="sidebar-note" data-i18n="guide.isolatedHint">内部管理后台 · 与外部文件传输入口隔离</div>
       </div>
     </aside>
@@ -523,6 +530,7 @@ ${getAppStyles()}
                 <input id="logFilter" type="search" class="search-input" placeholder="搜索账号、来源 IP、路径或关键词..." data-i18n-placeholder="logs.searchPh" data-i18n-aria="logs.searchAria" aria-label="搜索操作与传输记录" />
               </div>
             </div>
+            <div id="logActiveFilters" class="exact-filter-bar hidden" role="region" data-i18n-aria="logs.exactFilterAria" aria-label="当前精确筛选条件"></div>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -678,6 +686,7 @@ ${getAppStyles()}
                 <span id="fwLinkBadge" class="badge badge-gray" data-i18n="ports.fwChecking">检测中</span>
               </div>
               <div class="card-head-actions">
+                <button id="reloadGatewayBtn" type="button" class="btn btn-ghost btn-sm" data-action="reload-gateway" data-i18n="ports.reloadBtn">探活并重载网关</button>
                 <button id="refreshFwBtn" type="button" class="btn btn-ghost btn-sm" data-action="refresh-firewall" data-i18n="ports.refreshFwBtn">核验防火墙</button>
                 <button id="unlockPortsBtn" type="button" class="btn btn-ghost btn-sm" data-action="unlock-ports" data-i18n="ports.unlockBtn">修改端口</button>
               </div>
@@ -706,6 +715,7 @@ ${getAppStyles()}
                     <div id="sumReload" class="readonly-val">8443</div>
                   </div>
                 </div>
+                <div id="gatewayLiveStrip" class="live-strip" role="status" aria-live="polite"></div>
               </div>
 
               <div id="portsEditPanel" class="hidden">

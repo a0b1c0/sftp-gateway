@@ -292,6 +292,13 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     "settings-ports",
   ];
   const GUIDE_STORAGE_KEY = "sftp_gw_guide_open";
+  const DIAG_STORAGE_KEY = "sftp_gw_diag_mode";
+  let DIAG_MODE = false;
+  try {
+    DIAG_MODE = localStorage.getItem(DIAG_STORAGE_KEY) === "1";
+  } catch {}
+  let LAST_DRAWER_JSON = "";
+  let GATEWAY_LIVE = null; // { live_status, live_verified, live_users, live_bans, checked_at }
 
   let STATE = {
     users: [],
@@ -329,6 +336,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     total: 0,
     total_pages: 1,
     q: "",
+    username: "",
+    remote_ip: "",
     status: "",
     protocol: "",
   };
@@ -356,6 +365,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   let DRAWER_CONTEXT = null; // { kind: "partner"|"log"|"job", id }
 
   let PORTS_EDITING = false;
+  let PORTS_RELOADING = false;
   let PORTS_DRAIN = null; // { targetPorts, totalSecs, startedAt, tickId, pollId, checking }
   let PORTS_BANNER = null; // { kind: "drain"|"ready"|"timeout"|"error", ... }
 
@@ -392,6 +402,305 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       i++;
     }
     return (i === 0 ? v : v.toFixed(1)) + " " + units[i];
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function fmtTimeCompact(ms) {
+    const num = Number(ms || 0);
+    if (!num || !Number.isFinite(num)) return "-";
+    try {
+      const d = new Date(num);
+      if (Number.isNaN(d.getTime())) return String(ms);
+      const nowD = new Date();
+      const sameDay =
+        d.getFullYear() === nowD.getFullYear() &&
+        d.getMonth() === nowD.getMonth() &&
+        d.getDate() === nowD.getDate();
+      const hms = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+      if (sameDay) return hms;
+      return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + hms;
+    } catch {
+      return String(ms);
+    }
+  }
+
+  function fmtIsoAndMs(ms) {
+    const num = Number(ms || 0);
+    if (!num) return "-";
+    try {
+      return new Date(num).toISOString() + " (" + num + ")";
+    } catch {
+      return String(ms);
+    }
+  }
+
+  function shortId(id) {
+    const s = String(id || "").trim();
+    if (!s) return "";
+    return "#" + s.slice(0, 8);
+  }
+
+  function renderShortIdPill(id) {
+    if (!DIAG_MODE || !id) return "";
+    return (
+      '<button type="button" class="id-pill" data-action="copy-id" data-id="' +
+      esc(id) +
+      '" title="' +
+      esc(id) +
+      '">' +
+      esc(shortId(id)) +
+      "</button>"
+    );
+  }
+
+  function renderClampedText(text, isErr) {
+    const raw = String(text || "").trim();
+    if (!raw) return "";
+    const needToggle = raw.length > 72 || raw.includes("\n");
+    return (
+      '<div class="cell-clamp-wrap">' +
+      '<div class="cell-clamp-3' + (isErr ? " is-err" : "") + '">' + esc(raw) + "</div>" +
+      (needToggle
+        ? '<button type="button" class="clamp-toggle-btn" data-action="toggle-clamp" aria-expanded="false">' + esc(t("diag.expandText")) + "</button>"
+        : "") +
+      "</div>"
+    );
+  }
+
+  function parseStrictIpv4Client(s) {
+    const parts = String(s || "").split(".");
+    if (parts.length !== 4) return "";
+    if (!parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255)) return "";
+    return parts.join(".");
+  }
+
+  function normalizeIpClient(ip) {
+    const s = String(ip || "").trim();
+    if (!s || s.length > 45) return "";
+    if (s.includes(".") && !s.includes(":")) return parseStrictIpv4Client(s);
+    if (s.includes(":")) {
+      let lower = s.toLowerCase();
+      if (lower.includes(".")) {
+        const lastColon = lower.lastIndexOf(":");
+        const v4Part = lower.slice(lastColon + 1);
+        const validV4 = parseStrictIpv4Client(v4Part);
+        if (!validV4) return "";
+        const [a, b, c, d] = validV4.split(".").map(Number);
+        lower = lower.slice(0, lastColon + 1) + ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
+      }
+      const halves = lower.split("::");
+      if (halves.length > 2) return "";
+      const left = halves[0] ? halves[0].split(":") : [];
+      const right = halves[1] ? halves[1].split(":") : [];
+      const okG = (g) => /^[0-9a-f]{1,4}$/.test(g);
+      if (!left.every(okG) || !right.every(okG)) return "";
+      if (halves.length === 1 && left.length !== 8) return "";
+      if (halves.length === 2 && left.length + right.length >= 8) return "";
+      const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+      const groups = [
+        ...left.map((g) => parseInt(g, 16)),
+        ...Array(missing).fill(0),
+        ...right.map((g) => parseInt(g, 16)),
+      ];
+      if (
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0xffff
+      ) {
+        return (groups[6] >> 8) + "." + (groups[6] & 0xff) + "." + (groups[7] >> 8) + "." + (groups[7] & 0xff);
+      }
+      let bestStart = -1;
+      let bestLen = 0;
+      let curStart = -1;
+      let curLen = 0;
+      for (let i = 0; i < 8; i++) {
+        if (groups[i] === 0) {
+          if (curStart === -1) curStart = i;
+          curLen++;
+          if (curLen > bestLen) {
+            bestStart = curStart;
+            bestLen = curLen;
+          }
+        } else {
+          curStart = -1;
+          curLen = 0;
+        }
+      }
+      const hex = groups.map((n) => n.toString(16));
+      if (bestLen >= 2) {
+        return hex.slice(0, bestStart).join(":") + "::" + hex.slice(bestStart + bestLen).join(":");
+      }
+      return hex.join(":");
+    }
+    return "";
+  }
+
+  function isPrivateOrLoopbackIp(normIp) {
+    if (!normIp) return false;
+    if (normIp.includes(".")) {
+      const [a, b] = normIp.split(".").map(Number);
+      if (a === 127 || a === 10 || a === 0) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      return false;
+    }
+    const low = normIp.toLowerCase();
+    return low === "::1" || low === "::" || /^f[cd][0-9a-f]{2}:/.test(low) || /^fe[89ab][0-9a-f]:/.test(low);
+  }
+
+  function summarizeSshKeys(raw) {
+    const algoRe = /^(?:ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-)[a-z0-9@._-]+$/i;
+    const b64Re = /^[A-Za-z0-9+/=]{16,}$/;
+    const lines = String(raw || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => Boolean(l) && !l.startsWith("#"));
+    const summaries = lines.map((line) => {
+      const parts = line.split(/\s+/);
+      let idx = -1;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (algoRe.test(parts[i]) && b64Re.test(parts[i + 1])) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx === -1) return "[unparsed-key-line]";
+      const algo = parts[idx];
+      const body = parts[idx + 1];
+      return algo + " " + body.slice(0, 18) + (body.length > 18 ? "..." : "");
+    });
+    return { count: lines.length, summaries };
+  }
+
+  function buildSafeDrawerJson(kind, row, extra) {
+    if (kind === "partner") {
+      const keyInfo = summarizeSshKeys(row.ssh_public_keys);
+      const rules = (extra?.rules || []).map((r) => ({
+        id: r.id,
+        virtual_path: r.virtual_path,
+        s3_prefix: r.s3_prefix,
+        permissions: r.permissions,
+      }));
+      return {
+        id: row.id,
+        username: row.username,
+        note: row.note || "",
+        enabled: Boolean(row.enabled),
+        allowed_protocols: row.allowed_protocols || "",
+        has_password: Boolean(row.has_password),
+        ssh_public_keys_count: keyInfo.count,
+        ssh_public_keys_summary: keyInfo.summaries,
+        allowed_ips: row.allowed_ips || "",
+        managed_by: row.managed_by || "manual",
+        managed_env: row.managed_env || null,
+        external_binding_id: row.external_binding_id || null,
+        fencing_revision: Number(row.fencing_revision || 0),
+        created_at: row.created_at || null,
+        updated_at: row.updated_at || null,
+        path_rules: rules,
+      };
+    }
+    if (kind === "log") {
+      return {
+        id: row.id,
+        created_at: row.created_at || null,
+        protocol: row.protocol || "",
+        username: row.username || "",
+        action: row.action || "",
+        status: row.status || "",
+        remote_ip: row.remote_ip || "",
+        path: row.path || "",
+        size_bytes: Number(row.size_bytes || 0),
+        detail: row.detail || "",
+      };
+    }
+    if (kind === "job") {
+      return {
+        id: row.id,
+        status: row.status || "",
+        target_id: row.target_id || "",
+        target_name: extra?.targetName || "",
+        source_s3_key: row.source_s3_key || "",
+        remote_filename: row.remote_filename || "",
+        remote_subpath: row.remote_subpath || "",
+        retry_count: Number(row.retry_count || 0),
+        max_retries: Number(row.max_retries || 5),
+        next_retry_at: row.status === "pending" ? (row.next_retry_at || null) : null,
+        created_at: row.created_at || null,
+        finished_at: row.finished_at || null,
+        last_error: row.last_error || "",
+      };
+    }
+    return {};
+  }
+
+  function renderDrawerTechSection(kind, row, extra) {
+    const safeObj = buildSafeDrawerJson(kind, row, extra);
+    const jsonText = JSON.stringify(safeObj, null, 2);
+    LAST_DRAWER_JSON = jsonText;
+
+    const kvRows = [];
+    kvRows.push(
+      '<div class="kv-row"><div class="kv-key">' + esc(t("diag.fieldId")) + '</div><div class="kv-val"><button type="button" class="id-pill" data-action="copy-id" data-id="' + esc(row.id || "") + '">' + esc(row.id || "-") + "</button></div></div>"
+    );
+    if (kind === "partner") {
+      if (row.managed_env) {
+        kvRows.push('<div class="kv-row"><div class="kv-key">' + esc(t("diag.fieldManagedEnv")) + '</div><div class="kv-val"><code>' + esc(row.managed_env) + "</code></div></div>");
+      }
+      if (row.external_binding_id) {
+        kvRows.push('<div class="kv-row"><div class="kv-key">' + esc(t("diag.fieldBindingId")) + '</div><div class="kv-val"><code>' + esc(row.external_binding_id) + "</code></div></div>");
+      }
+      if (row.managed_by === "xshipping" || Number(row.fencing_revision || 0) > 0) {
+        kvRows.push('<div class="kv-row"><div class="kv-key">' + esc(t("diag.fieldFencingRev")) + '</div><div class="kv-val num"><code>' + esc(row.fencing_revision || 0) + "</code></div></div>");
+      }
+    }
+    if (row.created_at) {
+      kvRows.push('<div class="kv-row"><div class="kv-key">' + esc(t("diag.fieldCreatedIso")) + '</div><div class="kv-val num"><code>' + esc(fmtIsoAndMs(row.created_at)) + "</code></div></div>");
+    }
+    if (row.updated_at) {
+      kvRows.push('<div class="kv-row"><div class="kv-key">' + esc(t("diag.fieldUpdatedIso")) + '</div><div class="kv-val num"><code>' + esc(fmtIsoAndMs(row.updated_at)) + "</code></div></div>");
+    }
+
+    return (
+      '<details class="advanced-box drawer-tech-box"' + (DIAG_MODE ? " open" : "") + ">" +
+      "<summary>" + esc(t("diag.techSectionSummary")) + "</summary>" +
+      '<div class="advanced-content">' +
+      '<div class="kv-list">' + kvRows.join("") + "</div>" +
+      '<div class="drawer-json-head">' +
+      '<span class="drawer-json-title">' + esc(t("diag.jsonTitle")) + "</span>" +
+      '<button type="button" class="btn btn-ghost btn-sm" data-action="copy-drawer-json">' + esc(t("diag.copyJson")) + "</button>" +
+      "</div>" +
+      '<div class="drawer-json-warn">' + esc(t("diag.jsonSafeHint")) + "</div>" +
+      '<pre class="code-block drawer-json-pre">' + esc(jsonText) + "</pre>" +
+      "</div></details>"
+    );
+  }
+
+  function syncDiagModeUi() {
+    const btn = document.getElementById("diagModeBtn");
+    if (btn) btn.setAttribute("aria-checked", DIAG_MODE ? "true" : "false");
+    try {
+      document.body.classList.toggle("diag-mode", DIAG_MODE);
+    } catch {}
+  }
+
+  function mergeGatewayLive(payload) {
+    if (!payload || payload.live_status === undefined) return;
+    GATEWAY_LIVE = {
+      live_status: String(payload.live_status || "unreachable"),
+      live_verified: Boolean(payload.live_verified),
+      live_users: typeof payload.live_users === "number" ? payload.live_users : null,
+      live_bans: typeof payload.live_bans === "number" ? payload.live_bans : null,
+      checked_at: Number(payload.checked_at || Date.now()),
+    };
   }
 
   function b64uToBuf(s) {
@@ -788,8 +1097,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
   /* ---------------- Right-Side Detail Drawer ---------------- */
 
-  function openDrawer({ title, sub, bodyHtml, footHtml = "", context, triggerEl }) {
-    drawerTriggerEl = triggerEl || document.activeElement;
+  function openDrawer({ title, sub, bodyHtml, footHtml = "", context, triggerEl, preserveFocus = false, preserveScroll = false }) {
+    if (!preserveFocus || !drawerTriggerEl) {
+      drawerTriggerEl = triggerEl || document.activeElement;
+    }
     DRAWER_CONTEXT = context || null;
     const titleEl = document.getElementById("drawerTitle");
     const subEl = document.getElementById("drawerSub");
@@ -797,13 +1108,22 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const footEl = document.getElementById("drawerFoot");
     const bd = document.getElementById("drawerBackdrop");
     const dr = document.getElementById("detailDrawer");
+    const prevScrollTop = preserveScroll && bodyEl ? bodyEl.scrollTop : 0;
+    const activeEl = document.activeElement;
+    const prevFocusKey =
+      preserveFocus && dr && activeEl && dr.contains(activeEl) && activeEl.dataset?.action
+        ? { action: activeEl.dataset.action, id: activeEl.dataset.id || "" }
+        : null;
 
     if (titleEl) titleEl.textContent = title || "";
     if (subEl) {
       subEl.textContent = sub || "";
       subEl.classList.toggle("hidden", !sub);
     }
-    if (bodyEl) bodyEl.innerHTML = bodyHtml || "";
+    if (bodyEl) {
+      bodyEl.innerHTML = bodyHtml || "";
+      if (preserveScroll) bodyEl.scrollTop = prevScrollTop;
+    }
     if (footEl) {
       footEl.innerHTML = footHtml || "";
       footEl.classList.toggle("hidden", !footHtml);
@@ -816,11 +1136,24 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       void dr.offsetWidth;
       dr.classList.add("open");
       dr.setAttribute("aria-hidden", "false");
-      const closeBtn = document.getElementById("drawerCloseBtn");
-      if (closeBtn) {
-        try {
-          closeBtn.focus();
-        } catch {}
+      const focusEscaped = !dr.contains(document.activeElement);
+      if (!preserveFocus || focusEscaped) {
+        let targetFocus = null;
+        if (prevFocusKey) {
+          const candidates = dr.querySelectorAll("[data-action]");
+          for (const el of candidates) {
+            if (el.dataset.action === prevFocusKey.action && (el.dataset.id || "") === prevFocusKey.id && !el.disabled) {
+              targetFocus = el;
+              break;
+            }
+          }
+        }
+        const fallbackBtn = targetFocus || document.getElementById("drawerCloseBtn");
+        if (fallbackBtn) {
+          try {
+            fallbackBtn.focus();
+          } catch {}
+        }
       }
     }
   }
@@ -861,15 +1194,15 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (!DRAWER_CONTEXT) return;
     if (DRAWER_CONTEXT.kind === "partner") {
       const exists = STATE.users.find((x) => x.id === DRAWER_CONTEXT.id);
-      if (exists) openPartnerDrawer(exists.id, drawerTriggerEl);
+      if (exists) openPartnerDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
       else closeDrawer();
     } else if (DRAWER_CONTEXT.kind === "log") {
       const exists = STATE.logs.find((x) => x.id === DRAWER_CONTEXT.id);
-      if (exists) openLogDrawer(exists.id, drawerTriggerEl);
+      if (exists) openLogDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
       else closeDrawer();
     } else if (DRAWER_CONTEXT.kind === "job") {
       const exists = STATE.jobs.find((x) => x.id === DRAWER_CONTEXT.id);
-      if (exists) openJobDrawer(exists.id, drawerTriggerEl);
+      if (exists) openJobDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
       else closeDrawer();
     }
   }
@@ -968,9 +1301,18 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       clearAdminPassField();
     }
 
+    const enteringPorts =
+      nextTab === "settings" &&
+      nextSub === "settings-ports" &&
+      !(prevTab === "settings" && prevSub === "settings-ports");
+
     CURRENT_TAB = nextTab;
     ACTIVE_SUBTAB[nextTab] = nextSub;
     syncWorkspaceDom();
+    if (enteringPorts && DIAG_MODE) {
+      const fwDetails = document.getElementById("fwRulesDetails");
+      if (fwDetails) fwDetails.open = true;
+    }
     closeSidebar();
   }
 
@@ -983,16 +1325,59 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
   async function loadFirewallRules(showToast = false) {
     try {
-      const gp = await api("/api/gateway-ports?include_firewall=1");
+      const gp = await api("/api/gateway-ports?include_firewall=1&probe_live=1");
       FW_LOADED = true;
       if (gp?.ports) GATEWAY_PORTS = gp.ports;
       STATE.portsInfo = gp || null;
+      mergeGatewayLive(gp);
       renderPortsPanel();
       renderEndpoints();
       if (showToast) toast(t("ports.fwRefreshed"), "ok");
     } catch (e) {
       if (!e.isAuthExpired && showToast) {
         toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    }
+  }
+
+  async function reloadGatewayNow(triggerBtn = null) {
+    if (PORTS_DRAIN || PORTS_RELOADING) return;
+    PORTS_RELOADING = true;
+    const btn = triggerBtn || document.getElementById("reloadGatewayBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = t("ports.reloading");
+    }
+    try {
+      const res = await api("/api/gateway-ports/reload", { method: "POST" });
+      if (res?.ports) GATEWAY_PORTS = res.ports;
+      mergeGatewayLive(res);
+      renderPortsPanel();
+      renderEndpoints();
+      if (res?.live_verified === true) {
+        toast(
+          t("ports.reloadOk", {
+            users: res.live_users ?? "-",
+            bans: res.live_bans ?? "-",
+          }),
+          "ok",
+          4800
+        );
+      } else if (res?.live_status === "mismatch") {
+        toast(t("ports.reloadMismatch", { status: res.live_status }), "warn", 5200);
+      } else {
+        toast(t("ports.reloadUnreachable", { status: res?.live_status || "unreachable" }), "warn", 5200);
+      }
+    } catch (e) {
+      if (!e.isAuthExpired) {
+        toast(t("common.actionFailed", { reason: e.message }), "err");
+      }
+    } finally {
+      PORTS_RELOADING = false;
+      const curBtn = document.getElementById("reloadGatewayBtn") || btn;
+      if (curBtn && curBtn.isConnected) {
+        curBtn.disabled = Boolean(PORTS_DRAIN);
+        curBtn.textContent = t("ports.reloadBtn");
       }
     }
   }
@@ -1110,10 +1495,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         STATE.adminAuth = aa || null;
         STATE.passkeys = pk.passkeys || [];
       } else if (target === "settings-ports") {
-        const gp = await api("/api/gateway-ports?include_firewall=1");
+        const gp = await api("/api/gateway-ports?include_firewall=1&probe_live=1");
         FW_LOADED = true;
         if (gp?.ports) GATEWAY_PORTS = gp.ports;
         STATE.portsInfo = gp || null;
+        mergeGatewayLive(gp);
       } else {
         await refreshAll(showToast);
         return;
@@ -1140,6 +1526,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       page_size: String(LOG_PAGER.page_size),
     });
     if (LOG_PAGER.q) params.set("q", LOG_PAGER.q);
+    if (LOG_PAGER.username) params.set("username", LOG_PAGER.username);
+    if (LOG_PAGER.remote_ip) params.set("remote_ip", LOG_PAGER.remote_ip);
     if (LOG_PAGER.status) params.set("status", LOG_PAGER.status);
     if (LOG_PAGER.protocol) params.set("protocol", LOG_PAGER.protocol);
     return params.toString();
@@ -1353,23 +1741,39 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
             : hasKey
               ? t("partners.authKey")
               : t("partners.authNone");
-        const ipLabel = ips.length === 1
-          ? t("partners.ipCountOne")
-          : ips.length > 1
-            ? t("partners.ipCount", { n: ips.length })
-            : t("partners.ipAny");
+        const ipsHtml = ips.length
+          ? '<div class="meta-chip-row">' +
+            ips
+              .slice(0, 2)
+              .map((ipVal) => '<button type="button" class="ip-pill" data-action="copy-ip" data-ip="' + esc(ipVal) + '" title="' + esc(ipVal) + '">' + esc(ipVal) + "</button>")
+              .join("") +
+            (ips.length > 2
+              ? '<button type="button" class="ip-more-btn" data-action="open-partner-drawer" data-id="' + esc(x.id) + '" title="' + esc(ips.join(", ")) + '">' + esc(t("diag.moreIps", { n: ips.length - 2 })) + "</button>"
+              : "") +
+            "</div>"
+          : '<div class="cell-sub">' + esc(t("partners.ipAny")) + "</div>";
 
         let foldersHtml = '<span class="cell-sub">' + esc(t("partners.noFolders")) + "</span>";
         if (uRules.length) {
           const pills = uRules.slice(0, 2).map((r) => {
-            const pText = String(r.permissions || "")
+            const rawPerms = String(r.permissions || "")
               .split(",")
               .map((p) => p.trim())
-              .filter(Boolean)
-              .slice(0, 2)
-              .map((p) => humanPerm(p))
-              .join("/");
-            return '<span class="folder-pill"><code>' + esc(r.virtual_path || "/") + "</code>" + (pText ? " · " + esc(pText) : "") + "</span>";
+              .filter(Boolean);
+            const pText = rawPerms.map((p) => humanPerm(p)).join("/");
+            const s3Clean = String(r.s3_prefix || "").replace(/^\/+/, "");
+            const diagExtra = DIAG_MODE
+              ? '<div class="s3-diag-line" title="' + esc(s3Clean + (rawPerms.length ? " (" + rawPerms.join(",") + ")" : "")) + '">→ <code>' + esc(s3Clean || "-") + "</code>" + (rawPerms.length ? ' <span class="diag-code-tag">' + esc(rawPerms.join(",")) + "</span>" : "") + "</div>"
+              : "";
+            return (
+              '<div><span class="folder-pill"><code>' +
+              esc(r.virtual_path || "/") +
+              "</code>" +
+              (pText ? " · " + esc(pText) : "") +
+              "</span>" +
+              diagExtra +
+              "</div>"
+            );
           });
           if (uRules.length > 2) {
             pills.push('<span class="badge badge-gray">' + esc(t("partners.moreFolders", { n: uRules.length - 2 })) + "</span>");
@@ -1381,14 +1785,22 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         const managedBadge = isManaged
           ? ' <span class="badge badge-warn">' + esc(t("partners.xshippingBadge")) + (x.managed_env ? " · " + esc(x.managed_env) : "") + "</span>"
           : "";
+        const diagMetaHtml =
+          DIAG_MODE && (x.external_binding_id || Number(x.fencing_revision || 0) > 0)
+            ? '<div class="diag-meta-line" title="' + esc((x.external_binding_id || "") + " rev=" + Number(x.fencing_revision || 0)) + '">' +
+              (x.external_binding_id ? "bind:" + esc(x.external_binding_id) + " " : "") +
+              "rev:" + esc(x.fencing_revision || 0) +
+              "</div>"
+            : "";
+        const idPill = renderShortIdPill(x.id);
 
         return (
           "<tr>" +
-          '<td><div class="cell-main">' + esc(primaryName) + managedBadge + '</div><div class="cell-sub"><code>' + esc(x.username || "") + "</code></div></td>" +
+          '<td><div class="cell-main">' + esc(primaryName) + managedBadge + '</div><div class="cell-sub"><code>' + esc(x.username || "") + "</code>" + (idPill ? " " + idPill : "") + "</div>" + diagMetaHtml + "</td>" +
           '<td class="nowrap"><span class="badge ' + (x.enabled ? "badge-ok" : "badge-err") + '">' + esc(x.enabled ? t("common.enabled") : t("common.disabled")) + "</span></td>" +
           '<td class="nowrap">' + (protos.length ? protos.map((p) => '<span class="badge badge-blue">' + esc(p.toUpperCase()) + "</span>").join(" ") : '<span class="cell-sub">-</span>') + "</td>" +
           "<td>" + foldersHtml + "</td>" +
-          '<td><div class="cell-main">' + esc(authLabel) + '</div><div class="cell-sub">' + esc(ipLabel) + "</div></td>" +
+          '<td><div class="cell-main">' + esc(authLabel) + "</div>" + ipsHtml + "</td>" +
           '<td class="nowrap"><div class="row-actions">' +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="copy-conn" data-id="' + esc(x.id) + '">' + esc(t("btn.copyConn")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="open-partner-drawer" data-id="' + esc(x.id) + '">' + esc(isManaged ? t("btn.view") : t("btn.manage")) + "</button>" +
@@ -1479,14 +1891,36 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
     tbody.innerHTML = list
       .map((x) => {
-        const proto = String(x.protocol || "sftp").toUpperCase();
+        const protoLower = String(x.protocol || "sftp").toLowerCase();
+        const proto = protoLower.toUpperCase();
+        const hasPass = Boolean(x.has_password);
+        const hasKey = Boolean(x.has_ssh_key);
+        const authBadgeText = hasPass && hasKey
+          ? t("targets.authBoth")
+          : hasPass
+            ? t("targets.authPass")
+            : hasKey
+              ? t("targets.authKey")
+              : t("targets.authNone");
+        const fpRaw = String(x.ssh_host_key_fingerprint || "").trim();
+        const fpShort = fpRaw.length > 22 ? fpRaw.slice(0, 19) + "..." : fpRaw;
+        const fpHtml =
+          protoLower === "sftp"
+            ? (fpRaw
+              ? '<button type="button" class="fp-pill" data-action="copy-fp" data-fp="' + esc(fpRaw) + '" title="' + esc(t("targets.fpCopyTip") + " · " + fpRaw) + '">' + esc(fpShort) + "</button>"
+              : '<span class="badge badge-warn">' + esc(t("targets.fpMissing")) + "</span>")
+            : "";
+        const tempBadge = x.use_temp_suffix
+          ? '<span class="badge badge-gray">' + esc(t("targets.tempRename")) + "</span>"
+          : "";
+        const idPill = renderShortIdPill(x.id);
         return (
           "<tr>" +
-          '<td><div class="cell-main">' + esc(x.name || "") + "</div></td>" +
+          '<td><div class="cell-main">' + esc(x.name || "") + "</div>" + (idPill ? '<div class="meta-chip-row">' + idPill + "</div>" : "") + "</td>" +
           '<td class="nowrap"><span class="badge ' + (x.enabled ? "badge-ok" : "badge-err") + '">' + esc(x.enabled ? t("common.enabled") : t("common.disabled")) + "</span></td>" +
-          '<td class="nowrap"><span class="badge badge-blue">' + esc(proto) + "</span></td>" +
-          '<td class="nowrap num"><code>' + esc(x.host || "") + ":" + esc(x.port || "") + "</code></td>" +
-          '<td><div class="cell-main">' + esc(x.username || "") + '</div><div class="cell-sub"><code>' + esc(x.remote_dir || "/") + "</code></div></td>" +
+          '<td class="nowrap"><span class="badge badge-blue">' + esc(proto) + "</span>" + (tempBadge ? '<div class="meta-chip-row">' + tempBadge + "</div>" : "") + "</td>" +
+          '<td><div class="nowrap num"><code>' + esc(x.host || "") + ":" + esc(x.port || "") + "</code></div>" + (fpHtml ? '<div class="meta-chip-row">' + fpHtml + "</div>" : "") + "</td>" +
+          '<td><div class="cell-main">' + esc(x.username || "") + ' <span class="badge badge-gray">' + esc(authBadgeText) + '</span></div><div class="cell-sub"><code>' + esc(x.remote_dir || "/") + "</code></div></td>" +
           '<td class="nowrap"><div class="row-actions">' +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="edit-target" data-id="' + esc(x.id) + '">' + esc(t("btn.edit")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm"' + (x.enabled ? ' aria-haspopup="dialog"' : "") + ' data-action="toggle-target" data-id="' + esc(x.id) + '" data-next="' + (x.enabled ? "0" : "1") + '">' + esc(x.enabled ? t("btn.disable") : t("btn.enable")) + "</button>" +
@@ -1585,20 +2019,35 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       return;
     }
 
+    const nowMs = Date.now();
     tbody.innerHTML = list
       .map((x) => {
         const tgName = targetMap[x.target_id]?.name || x.target_id;
         const s3Clean = String(x.s3_prefix || "").replace(/^\/+/, "");
+        const nextRunMs = Number(x.next_run_at || 0);
+        let nextHtml = "";
+        if (!x.enabled) {
+          nextHtml = '<div class="cell-sub">' + esc(t("pulls.nextPaused")) + "</div>";
+        } else if (nextRunMs > 0) {
+          if (nextRunMs < nowMs - 60000) {
+            nextHtml = '<div class="cell-sub next-run-overdue" title="' + esc(fmtTime(nextRunMs)) + '">' + esc(t("pulls.nextOverdue")) + "</div>";
+          } else if (nextRunMs <= nowMs) {
+            nextHtml = '<div class="cell-sub">' + esc(t("pulls.nextDue")) + "</div>";
+          } else {
+            nextHtml = '<div class="cell-sub num" title="' + esc(fmtTime(nextRunMs)) + '">' + esc(t("pulls.nextAt", { time: fmtTimeCompact(nextRunMs) })) + "</div>";
+          }
+        }
         const lastInfo = x.last_error
-          ? '<div class="cell-err-wrap">' + esc(x.last_error) + "</div>"
-          : (x.last_run_at ? fmtTime(x.last_run_at) : t("pulls.neverRun"));
+          ? renderClampedText(x.last_error, true)
+          : '<div class="cell-sub">' + esc(x.last_run_at ? fmtTime(x.last_run_at) : t("pulls.neverRun")) + "</div>";
+        const idPill = renderShortIdPill(x.id);
         return (
           "<tr>" +
-          '<td><div class="cell-main">' + esc(x.name || "") + "</div>" + (x.delete_after_pull ? '<div class="cell-sub"><span class="badge badge-warn">' + esc(t("pulls.deleteTag")) + "</span></div>" : "") + "</td>" +
+          '<td><div class="cell-main">' + esc(x.name || "") + "</div>" + (x.delete_after_pull || idPill ? '<div class="meta-chip-row">' + (x.delete_after_pull ? '<span class="badge badge-warn">' + esc(t("pulls.deleteTag")) + "</span>" : "") + idPill + "</div>" : "") + "</td>" +
           '<td class="nowrap"><span class="badge ' + (x.enabled ? "badge-ok" : "badge-err") + '">' + esc(x.enabled ? t("common.enabled") : t("common.disabled")) + "</span></td>" +
           '<td><span class="badge badge-blue">' + esc(tgName) + "</span></td>" +
           '<td><div class="cell-main"><code>' + esc(x.remote_dir || "/") + "</code> → <code>sftp/" + esc(s3Clean) + '</code></div><div class="cell-sub">' + esc(x.filename_glob || "*") + "</div></td>" +
-          '<td class="num"><div class="cell-main">' + esc(humanInterval(x.interval_secs)) + '</div><div class="cell-sub">' + lastInfo + "</div></td>" +
+          '<td class="num"><div class="cell-main">' + esc(humanInterval(x.interval_secs)) + "</div>" + nextHtml + lastInfo + "</td>" +
           '<td class="nowrap"><div class="row-actions">' +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="run-pull" data-id="' + esc(x.id) + '">' + esc(t("pulls.runNow")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="edit-pull" data-id="' + esc(x.id) + '">' + esc(t("btn.edit")) + "</button>" +
@@ -1643,17 +2092,30 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       return;
     }
 
+    const nowMs = Date.now();
     tbody.innerHTML = list
       .map((x) => {
         const cls = x.status === "success" ? "badge-ok" : (x.status === "failed" ? "badge-err" : "badge-warn");
         const tgName = targetMap[x.target_id]?.name || x.target_id;
         const canRetry = x.status === "failed" || x.status === "pending";
+        const nextRetryMs = Number(x.next_retry_at || 0);
+        const nextRetryHtml =
+          x.status === "pending" && nextRetryMs > 0
+            ? '<div class="cell-sub num" title="' + esc(fmtTime(nextRetryMs)) + '">' +
+              esc(nextRetryMs <= nowMs ? t("jobs.nextRetryDue") : t("jobs.nextRetryAt", { time: fmtTimeCompact(nextRetryMs) })) +
+              "</div>"
+            : "";
+        const subpathHtml = x.remote_subpath
+          ? '<div class="cell-sub">' + esc(t("jobs.subpathLabel", { subpath: x.remote_subpath })) + "</div>"
+          : "";
+        const idPill = renderShortIdPill(x.id);
+        const statusLabel = humanStatus(x.status) + (DIAG_MODE && x.status ? " · " + x.status : "");
         return (
           "<tr>" +
-          '<td class="nowrap"><span class="badge ' + cls + '">' + esc(humanStatus(x.status)) + "</span></td>" +
-          '<td><div class="cell-main">' + esc(x.remote_filename || "-") + '</div><div class="cell-sub"><code>' + esc(x.source_s3_key || "") + "</code></div></td>" +
+          '<td class="nowrap"><span class="badge ' + cls + '">' + esc(statusLabel) + "</span>" + (idPill ? '<div class="meta-chip-row">' + idPill + "</div>" : "") + "</td>" +
+          '<td><div class="cell-main">' + esc(x.remote_filename || "-") + '</div><div class="cell-sub"><code>' + esc(x.source_s3_key || "") + "</code></div>" + subpathHtml + "</td>" +
           '<td><span class="badge badge-blue">' + esc(tgName) + "</span></td>" +
-          '<td><div class="cell-main num">' + esc(t("jobs.retryCount", { n: x.retry_count || 0 })) + " (" + esc(x.retry_count || 0) + "/" + esc(x.max_retries || 5) + ')</div>' + (x.last_error ? '<div class="cell-sub">' + esc(x.last_error) + "</div>" : "") + "</td>" +
+          '<td><div class="cell-main num">' + esc(t("jobs.retryCount", { n: x.retry_count || 0 })) + " (" + esc(x.retry_count || 0) + "/" + esc(x.max_retries || 5) + ")</div>" + nextRetryHtml + (x.last_error ? renderClampedText(x.last_error, true) : "") + "</td>" +
           '<td class="nowrap num">' + esc(fmtTime(x.created_at)) + "</td>" +
           '<td class="nowrap"><div class="row-actions">' +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="open-job-drawer" data-id="' + esc(x.id) + '">' + esc(t("btn.view")) + "</button>" +
@@ -1665,9 +2127,39 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       .join("");
   }
 
+  function renderLogActiveFilters() {
+    const bar = document.getElementById("logActiveFilters");
+    if (!bar) return;
+    const pills = [];
+    if (LOG_PAGER.username) {
+      pills.push(
+        '<span class="exact-filter-pill">' +
+        esc(t("logs.exactUserTag", { val: LOG_PAGER.username })) +
+        '<button type="button" class="exact-filter-clear" data-action="clear-log-exact" data-field="username" aria-label="' + esc(t("logs.clearExact")) + '">×</button>' +
+        "</span>"
+      );
+    }
+    if (LOG_PAGER.remote_ip) {
+      pills.push(
+        '<span class="exact-filter-pill">' +
+        esc(t("logs.exactIpTag", { val: LOG_PAGER.remote_ip })) +
+        '<button type="button" class="exact-filter-clear" data-action="clear-log-exact" data-field="remote_ip" aria-label="' + esc(t("logs.clearExact")) + '">×</button>' +
+        "</span>"
+      );
+    }
+    if (!pills.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML = "<span>" + esc(t("logs.exactFilterPrefix")) + "</span>" + pills.join("");
+  }
+
   function renderLogs() {
     const tbody = document.getElementById("tb-logs");
     if (!tbody) return;
+    renderLogActiveFilters();
     setText("logsTotalHint", t("logs.totalHint", { total: LOG_PAGER.total }));
     setText(
       "logPageInfo",
@@ -1683,7 +2175,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     setDis("logLastBtn", LOG_PAGER.page >= LOG_PAGER.total_pages);
 
     if (!STATE.logs.length) {
-      const hasFilter = Boolean(LOG_PAGER.q || FILTERS.logsChip !== "all");
+      const hasFilter = Boolean(LOG_PAGER.q || LOG_PAGER.username || LOG_PAGER.remote_ip || FILTERS.logsChip !== "all");
       tbody.innerHTML = renderEmptyRow(6, "logs.empty", "logs.emptyDesc", null, null, hasFilter, hasFilter ? "logs" : null);
       return;
     }
@@ -1694,13 +2186,25 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         const protoBadge = x.protocol === "admin" ? "badge-warn" : "badge-blue";
         const summaryPath = String(x.path || "").trim();
         const detailSub = String(x.detail || "").trim();
+        const sizeBadge = Number(x.size_bytes || 0) > 0
+          ? ' <span class="badge badge-gray num">' + esc(fmtBytes(x.size_bytes)) + "</span>"
+          : "";
+        const userBtn = x.username
+          ? '<button type="button" class="inline-filter-link" data-action="filter-log-exact" data-field="username" data-val="' + esc(x.username) + '" title="' + esc(t("logs.filterByUserTip")) + '">' + esc(x.username) + "</button>"
+          : "-";
+        const ipBtn = x.remote_ip
+          ? ' <button type="button" class="inline-filter-link is-ip" data-action="filter-log-exact" data-field="remote_ip" data-val="' + esc(x.remote_ip) + '" title="' + esc(t("logs.filterByIpTip")) + '">' + esc(x.remote_ip) + "</button>"
+          : "";
+        const actionLabel = humanAction(x.action) + (DIAG_MODE && x.action ? " · " + x.action : "");
+        const statusLabel = humanStatus(x.status) + (DIAG_MODE && x.status ? " · " + x.status : "");
+        const idPill = renderShortIdPill(x.id);
         return (
           "<tr>" +
-          '<td class="nowrap num">' + esc(fmtTime(x.created_at)) + "</td>" +
-          '<td><div class="cell-main">' + esc(x.username || "-") + '</div><div class="cell-sub"><span class="badge ' + protoBadge + '">' + esc(String(x.protocol || "-").toUpperCase()) + "</span>" + (x.remote_ip ? ' <code>' + esc(x.remote_ip) + "</code>" : "") + "</div></td>" +
-          '<td class="nowrap">' + esc(humanAction(x.action)) + "</td>" +
-          '<td><div class="cell-main">' + (summaryPath ? "<code>" + esc(summaryPath) + "</code>" : "-") + "</div>" + (detailSub ? '<div class="cell-sub">' + esc(detailSub.slice(0, 80)) + "</div>" : "") + "</td>" +
-          '<td class="nowrap"><span class="badge ' + (isOk ? "badge-ok" : "badge-err") + '">' + esc(humanStatus(x.status)) + "</span></td>" +
+          '<td class="nowrap num"><div>' + esc(fmtTime(x.created_at)) + "</div>" + (idPill ? '<div class="meta-chip-row">' + idPill + "</div>" : "") + "</td>" +
+          '<td><div class="cell-main">' + userBtn + '</div><div class="cell-sub"><span class="badge ' + protoBadge + '">' + esc(String(x.protocol || "-").toUpperCase()) + "</span>" + ipBtn + "</div></td>" +
+          '<td class="nowrap">' + esc(actionLabel) + "</td>" +
+          '<td><div class="cell-main">' + (summaryPath ? "<code>" + esc(summaryPath) + "</code>" : "-") + sizeBadge + "</div>" + (detailSub ? renderClampedText(detailSub, !isOk) : "") + "</td>" +
+          '<td class="nowrap"><span class="badge ' + (isOk ? "badge-ok" : "badge-err") + '">' + esc(statusLabel) + "</span></td>" +
           '<td class="nowrap"><button type="button" class="btn btn-ghost btn-sm" data-action="open-log-drawer" data-id="' + esc(x.id) + '">' + esc(t("btn.view")) + "</button></td>" +
           "</tr>"
         );
@@ -1932,10 +2436,38 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
     const editPanel = document.getElementById("portsEditPanel");
     const unlockBtn = document.getElementById("unlockPortsBtn");
+    const reloadBtn = document.getElementById("reloadGatewayBtn");
     if (editPanel) editPanel.classList.toggle("hidden", !PORTS_EDITING);
     if (unlockBtn) {
       unlockBtn.classList.toggle("hidden", PORTS_EDITING);
       unlockBtn.disabled = Boolean(PORTS_DRAIN);
+    }
+    if (reloadBtn) {
+      reloadBtn.disabled = Boolean(PORTS_DRAIN || PORTS_RELOADING);
+    }
+
+    const liveStrip = document.getElementById("gatewayLiveStrip");
+    if (liveStrip) {
+      if (!GATEWAY_LIVE) {
+        liveStrip.innerHTML =
+          '<span class="live-strip-item"><span class="live-strip-label">' +
+          esc(t("ports.liveStatusLabel")) +
+          ':</span><span class="badge badge-gray">' +
+          esc(t("ports.liveUnchecked")) +
+          "</span></span>";
+      } else {
+        const stCls = GATEWAY_LIVE.live_verified
+          ? "badge-ok"
+          : (GATEWAY_LIVE.live_status === "mismatch" ? "badge-warn" : "badge-err");
+        const stTxt = GATEWAY_LIVE.live_verified
+          ? t("ports.liveReady")
+          : (GATEWAY_LIVE.live_status === "mismatch" ? t("ports.liveMismatch") : t("ports.liveUnreachable"));
+        liveStrip.innerHTML =
+          '<span class="live-strip-item"><span class="live-strip-label">' + esc(t("ports.liveStatusLabel")) + ':</span><span class="badge ' + stCls + '">' + esc(stTxt) + "</span></span>" +
+          '<span class="live-strip-item"><span class="live-strip-label">' + esc(t("ports.liveUsersLabel")) + ':</span><span class="live-strip-val num">' + esc(GATEWAY_LIVE.live_users ?? "-") + "</span></span>" +
+          '<span class="live-strip-item"><span class="live-strip-label">' + esc(t("ports.liveBansLabel")) + ':</span><span class="live-strip-val num">' + esc(GATEWAY_LIVE.live_bans ?? "-") + "</span></span>" +
+          '<span class="live-strip-item"><span class="live-strip-label">' + esc(t("ports.liveCheckedAt")) + ':</span><span class="live-strip-val num">' + esc(fmtTimeCompact(GATEWAY_LIVE.checked_at)) + "</span></span>";
+      }
     }
 
     ["p_sftp_en", "p_sftp", "p_ftp_en", "p_ftp", "p_pasv_s", "p_pasv_e"].forEach((fid) => {
@@ -2074,7 +2606,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
   /* ---------------- Detail Drawers (Partner / Log / Job) ---------------- */
 
-  function openPartnerDrawer(userId, triggerEl) {
+  function openPartnerDrawer(userId, triggerEl, opts = {}) {
     const u = STATE.users.find((x) => x.id === userId);
     if (!u) return;
     const isManaged = u.managed_by === "xshipping";
@@ -2116,8 +2648,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
                   renderConfirmDeleteBtn({ action: "del-rule", id: r.id }) +
                   "</div>") +
               "</div>" +
-              '<div class="cell-sub"><code>sftp/' + esc(s3Clean) + "</code></div>" +
-              "<div>" + perms.map((p) => '<span class="badge badge-gray">' + esc(humanPerm(p)) + "</span>").join(" ") + "</div>" +
+              '<div class="cell-sub"><code>' + esc(s3Clean || "-") + "</code></div>" +
+              "<div>" + perms.map((p) => '<span class="badge badge-gray">' + esc(humanPerm(p) + (DIAG_MODE ? " · " + p : "")) + "</span>").join(" ") + "</div>" +
               "</div>"
             );
           })
@@ -2147,6 +2679,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         "</div>" +
         "</div>";
 
+    const techHtml = renderDrawerTechSection("partner", u, { rules: uRules });
+
     const bodyHtml =
       xshippingBanner +
       '<div class="drawer-section">' +
@@ -2168,7 +2702,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       rulesHtml +
       "</div>" +
       actionsHtml +
-      dangerHtml;
+      dangerHtml +
+      techHtml;
 
     openDrawer({
       title: u.note ? u.note + " (" + u.username + ")" : String(u.username || ""),
@@ -2177,21 +2712,54 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       footHtml: '<button type="button" class="btn btn-ghost btn-sm" data-action="close-drawer">' + esc(t("btn.close")) + "</button>",
       context: { kind: "partner", id: u.id },
       triggerEl,
+      preserveFocus: Boolean(opts.preserveFocus),
+      preserveScroll: Boolean(opts.preserveScroll),
     });
   }
 
-  function openLogDrawer(logId, triggerEl) {
+  function openLogDrawer(logId, triggerEl, opts = {}) {
     const x = STATE.logs.find((item) => item.id === logId);
     if (!x) return;
     const isOk = x.status === "ok";
+    const normRemoteIp = normalizeIpClient(x.remote_ip);
+    const normViewerIp = normalizeIpClient(STATE.viewerIp);
+    const isSelfIp = Boolean(normRemoteIp && normViewerIp && normRemoteIp === normViewerIp);
+    const alreadyBanned = Boolean(
+      normRemoteIp &&
+      STATE.bans.some((b) => {
+        const bNorm = normalizeIpClient(b.ip);
+        const until = Number(b.banned_until);
+        return bNorm === normRemoteIp && (until === -1 || until > Date.now());
+      })
+    );
+
+    let banActionHtml = "";
+    if (normRemoteIp) {
+      if (isSelfIp) {
+        banActionHtml = '<button type="button" class="btn btn-ghost btn-sm" disabled>' + esc(t("logs.selfIpDisabled")) + "</button>";
+      } else if (alreadyBanned) {
+        banActionHtml = '<button type="button" class="btn btn-ghost btn-sm" data-action="view-banned-ip" data-ip="' + esc(normRemoteIp) + '">' + esc(t("logs.alreadyBanned")) + "</button>";
+      } else {
+        banActionHtml =
+          '<button type="button" class="btn btn-danger btn-sm" aria-haspopup="dialog" data-action="ban-from-log" data-ip="' +
+          esc(normRemoteIp) +
+          '" data-id="' +
+          esc(x.id) +
+          '">' +
+          esc(t("logs.banThisIp")) +
+          "</button>";
+      }
+    }
+
+    const techHtml = renderDrawerTechSection("log", x, {});
     const bodyHtml =
       '<div class="drawer-section">' +
       '<div class="kv-list">' +
       '<div class="kv-row"><div class="kv-key">' + esc(t("logs.colTime")) + '</div><div class="kv-val num">' + esc(fmtTime(x.created_at)) + "</div></div>" +
-      '<div class="kv-row"><div class="kv-key">' + esc(t("logs.colResult")) + '</div><div class="kv-val"><span class="badge ' + (isOk ? "badge-ok" : "badge-err") + '">' + esc(humanStatus(x.status)) + "</span></div></div>" +
+      '<div class="kv-row"><div class="kv-key">' + esc(t("logs.colResult")) + '</div><div class="kv-val"><span class="badge ' + (isOk ? "badge-ok" : "badge-err") + '">' + esc(humanStatus(x.status) + (DIAG_MODE && x.status ? " · " + x.status : "")) + "</span></div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("logs.detailProtocol")) + '</div><div class="kv-val"><span class="badge ' + (x.protocol === "admin" ? "badge-warn" : "badge-blue") + '">' + esc(String(x.protocol || "-").toUpperCase()) + "</span></div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("form.username")) + '</div><div class="kv-val"><code>' + esc(x.username || "-") + "</code></div></div>" +
-      '<div class="kv-row"><div class="kv-key">' + esc(t("logs.colAction")) + '</div><div class="kv-val">' + esc(humanAction(x.action)) + "</div></div>" +
+      '<div class="kv-row"><div class="kv-key">' + esc(t("logs.colAction")) + '</div><div class="kv-val">' + esc(humanAction(x.action) + (DIAG_MODE && x.action ? " · " + x.action : "")) + "</div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("logs.detailIp")) + '</div><div class="kv-val">' + (x.remote_ip ? "<code>" + esc(x.remote_ip) + "</code>" : "-") + "</div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("logs.colPath")) + '</div><div class="kv-val">' + (x.path ? "<code>" + esc(x.path) + "</code>" : "-") + "</div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("logs.detailSize")) + '</div><div class="kv-val num">' + esc(x.size_bytes ? fmtBytes(x.size_bytes) : "-") + "</div></div>" +
@@ -2199,8 +2767,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       "</div>" +
       "</div>" +
       '<div class="handoff-actions">' +
+      banActionHtml +
       '<button type="button" class="btn btn-ghost btn-sm" data-action="jump-bans">' + esc(t("logs.jumpBanIp")) + "</button>" +
-      "</div>";
+      "</div>" +
+      techHtml;
 
     openDrawer({
       title: humanAction(x.action),
@@ -2209,28 +2779,37 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       footHtml: '<button type="button" class="btn btn-ghost btn-sm" data-action="close-drawer">' + esc(t("btn.close")) + "</button>",
       context: { kind: "log", id: x.id },
       triggerEl,
+      preserveFocus: Boolean(opts.preserveFocus),
+      preserveScroll: Boolean(opts.preserveScroll),
     });
   }
 
-  function openJobDrawer(jobId, triggerEl) {
+  function openJobDrawer(jobId, triggerEl, opts = {}) {
     const x = STATE.jobs.find((item) => item.id === jobId);
     if (!x) return;
     const target = STATE.targets.find((tg) => tg.id === x.target_id);
     const cls = x.status === "success" ? "badge-ok" : (x.status === "failed" ? "badge-err" : "badge-warn");
     const canRetry = x.status === "failed" || x.status === "pending";
+    const nextRetryRow =
+      x.status === "pending" && Number(x.next_retry_at || 0) > 0
+        ? '<div class="kv-row"><div class="kv-key">' + esc(t("jobs.nextRetryAt", { time: "" }).replace(/[:：]\s*$/, "")) + '</div><div class="kv-val num">' + esc(fmtTime(x.next_retry_at)) + "</div></div>"
+        : "";
+    const techHtml = renderDrawerTechSection("job", x, { targetName: target?.name || "" });
     const bodyHtml =
       '<div class="drawer-section">' +
       '<div class="kv-list">' +
-      '<div class="kv-row"><div class="kv-key">' + esc(t("jobs.colStatus")) + '</div><div class="kv-val"><span class="badge ' + cls + '">' + esc(humanStatus(x.status)) + "</span></div></div>" +
+      '<div class="kv-row"><div class="kv-key">' + esc(t("jobs.colStatus")) + '</div><div class="kv-val"><span class="badge ' + cls + '">' + esc(humanStatus(x.status) + (DIAG_MODE && x.status ? " · " + x.status : "")) + "</span></div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("jobs.colTarget")) + '</div><div class="kv-val">' + esc(target?.name || x.target_id || "-") + "</div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("form.jobSourceKey")) + '</div><div class="kv-val"><code>' + esc(x.source_s3_key || "-") + "</code></div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("form.jobRemoteName")) + '</div><div class="kv-val"><code>' + esc(x.remote_filename || "-") + "</code></div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("form.jobRemoteSubpath")) + '</div><div class="kv-val">' + (x.remote_subpath ? "<code>" + esc(x.remote_subpath) + "</code>" : "-") + "</div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("jobs.colRetry")) + '</div><div class="kv-val num">' + esc(x.retry_count || 0) + " / " + esc(x.max_retries || 5) + "</div></div>" +
+      nextRetryRow +
       '<div class="kv-row"><div class="kv-key">' + esc(t("jobs.colTime")) + '</div><div class="kv-val num">' + esc(fmtTime(x.created_at)) + "</div></div>" +
       '<div class="kv-row"><div class="kv-key">' + esc(t("logs.detailMsg")) + '</div><div class="kv-val">' + esc(x.last_error || "-") + "</div></div>" +
       "</div>" +
-      "</div>";
+      "</div>" +
+      techHtml;
 
     const footHtml =
       (canRetry ? '<button type="button" class="btn btn-primary btn-sm" data-action="retry-job" data-id="' + esc(x.id) + '">' + esc(t("btn.retry")) + "</button>" : "") +
@@ -2243,6 +2822,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       footHtml,
       context: { kind: "job", id: x.id },
       triggerEl,
+      preserveFocus: Boolean(opts.preserveFocus),
+      preserveScroll: Boolean(opts.preserveScroll),
     });
   }
 
@@ -2715,14 +3296,22 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     });
   }
 
-  function openNewBanModal(triggerEl) {
+  function openNewBanModal(triggerEl, prefill = {}) {
     EDIT_CONTEXT = { kind: "ban", mode: "create" };
     const selfIp = STATE.viewerIp || t("common.unknown");
+    const preIp = String(prefill?.ip || "").trim();
+    const preReason = String(prefill?.reason || "").trim() || t("form.banDefaultReason");
+    const normPreIp = normalizeIpClient(preIp);
+    const privWarnHtml =
+      '<div id="banPrivateWarn" class="callout callout-warn' + (isPrivateOrLoopbackIp(normPreIp) ? "" : " hidden") + '">' +
+      (isPrivateOrLoopbackIp(normPreIp) ? esc(t("form.banPrivateWarn", { ip: normPreIp })) : "") +
+      "</div>";
 
     const bodyHtml =
       '<div class="callout callout-warn">' + esc(t("form.banSelfWarn", { ip: selfIp })) + "</div>" +
+      privWarnHtml +
       '<div class="field"><label for="f_bip">' + esc(t("form.banIp")) + " *</label>" +
-      '<input id="f_bip" type="text" placeholder="' + esc(t("form.banIpPh")) + '" required /></div>' +
+      '<input id="f_bip" type="text" value="' + esc(preIp) + '" placeholder="' + esc(t("form.banIpPh")) + '" required /></div>' +
       '<div class="field"><label for="f_bdur">' + esc(t("form.banDuration")) + " *</label>" +
       '<select id="f_bdur">' +
       '<option value="600">' + esc(t("dur.10m")) + "</option>" +
@@ -2733,7 +3322,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       '<option value="-1">' + esc(t("dur.perm")) + "</option>" +
       "</select></div>" +
       '<div class="field"><label for="f_breason">' + esc(t("form.banReason")) + "</label>" +
-      '<input id="f_breason" type="text" value="' + esc(t("form.banDefaultReason")) + '" placeholder="' + esc(t("form.banReasonPh")) + '" /></div>';
+      '<input id="f_breason" type="text" value="' + esc(preReason) + '" placeholder="' + esc(t("form.banReasonPh")) + '" /></div>';
 
     openDialog({
       title: t("form.banNewTitle"),
@@ -3072,7 +3661,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
       if (kind === "ban") {
         const ip = String(document.getElementById("f_bip")?.value || "").trim();
-        if (STATE.viewerIp && ip.toLowerCase() === STATE.viewerIp.toLowerCase()) {
+        const normInputIp = normalizeIpClient(ip);
+        const normViewerIp = normalizeIpClient(STATE.viewerIp);
+        if (normViewerIp && normInputIp && normInputIp === normViewerIp) {
           showModalError(t("bans.selfBanError", { ip: STATE.viewerIp }));
           return;
         }
@@ -3420,6 +4011,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       FW_LOADED = true;
       if (gp?.ports) GATEWAY_PORTS = gp.ports;
       STATE.portsInfo = gp || null;
+      mergeGatewayLive(gp);
       const pruneWarn = Boolean(gp?.firewall_linked && gp?.firewall_pruned === false);
       const liveStatus = gp?.live_status || "unreachable";
 
@@ -3606,6 +4198,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     document.querySelectorAll('button[data-action="refresh"]:disabled .btn-label').forEach((el) => {
       el.textContent = t("btn.refreshing");
     });
+    if (PORTS_RELOADING) {
+      const rb = document.getElementById("reloadGatewayBtn");
+      if (rb) rb.textContent = t("ports.reloading");
+    }
 
     setConnStatus(connMode);
     syncWorkspaceDom();
@@ -3662,6 +4258,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       clearTimeout(logFilterTimer);
       FILTERS.logsChip = "all";
       LOG_PAGER.q = "";
+      LOG_PAGER.username = "";
+      LOG_PAGER.remote_ip = "";
       LOG_PAGER.status = "";
       LOG_PAGER.protocol = "";
       LOG_PAGER.page = 1;
@@ -3729,6 +4327,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         renderJobs();
       } else if (group === "logs") {
         clearTimeout(logFilterTimer);
+        LOG_PAGER.q = String(document.getElementById("logFilter")?.value || "").trim();
         FILTERS.logsChip = val;
         LOG_PAGER.status = val === "fail" ? "fail" : "";
         LOG_PAGER.protocol = val === "partner" ? "partner" : (val === "admin" ? "admin" : "");
@@ -3741,11 +4340,79 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     // 5. Delegated data-action handlers
     const btn = ev.target.closest("[data-action]");
     if (!btn) return;
-    const { action, id, username, next, ep, target, preset, perms, group, page, ip, name, userId } = btn.dataset;
+    const { action, id, username, next, ep, target, preset, perms, group, page, ip, name, userId, fp, field, val } = btn.dataset;
 
     if (action === "toggle-lang") {
       setLang(getLang() === "zh" ? "en" : "zh");
       syncAppI18n();
+    } else if (action === "toggle-diag-mode") {
+      DIAG_MODE = !DIAG_MODE;
+      try {
+        localStorage.setItem(DIAG_STORAGE_KEY, DIAG_MODE ? "1" : "0");
+      } catch {}
+      syncDiagModeUi();
+      if (DIAG_MODE && CURRENT_TAB === "settings" && ACTIVE_SUBTAB.settings === "settings-ports") {
+        const fwDetails = document.getElementById("fwRulesDetails");
+        if (fwDetails) fwDetails.open = true;
+        if (!FW_LOADED) loadFirewallRules(false);
+      }
+      renderAll();
+      refreshOpenDrawer();
+      toast(t(DIAG_MODE ? "diag.enabledToast" : "diag.disabledToast"), "ok", 2400);
+    } else if (action === "copy-id" && id) {
+      copyText(id, t("diag.copiedId", { id }));
+    } else if (action === "copy-ip" && ip) {
+      copyText(ip, t("diag.copiedIp", { ip }));
+    } else if (action === "copy-fp" && fp) {
+      copyText(fp, t("diag.copiedFp"));
+    } else if (action === "copy-drawer-json" && LAST_DRAWER_JSON) {
+      copyText(LAST_DRAWER_JSON, t("diag.copiedJson"));
+    } else if (action === "toggle-clamp") {
+      const wrap = btn.closest(".cell-clamp-wrap");
+      const textEl = wrap ? wrap.querySelector(".cell-clamp-3") : null;
+      if (textEl) {
+        const nextExp = !textEl.classList.contains("expanded");
+        textEl.classList.toggle("expanded", nextExp);
+        btn.setAttribute("aria-expanded", nextExp ? "true" : "false");
+        btn.textContent = t(nextExp ? "diag.collapseText" : "diag.expandText");
+      }
+    } else if (action === "filter-log-exact" && field && val) {
+      clearTimeout(logFilterTimer);
+      LOG_PAGER.q = String(document.getElementById("logFilter")?.value || "").trim();
+      if (field === "username") LOG_PAGER.username = String(val);
+      else if (field === "remote_ip") LOG_PAGER.remote_ip = String(val);
+      LOG_PAGER.page = 1;
+      fetchLogsPage();
+      const logInput = document.getElementById("logFilter");
+      if (logInput) {
+        try {
+          logInput.focus();
+        } catch {}
+      }
+    } else if (action === "clear-log-exact" && field) {
+      clearTimeout(logFilterTimer);
+      LOG_PAGER.q = String(document.getElementById("logFilter")?.value || "").trim();
+      if (field === "username") LOG_PAGER.username = "";
+      else if (field === "remote_ip") LOG_PAGER.remote_ip = "";
+      LOG_PAGER.page = 1;
+      fetchLogsPage();
+    } else if (action === "ban-from-log" && ip) {
+      const logItem = STATE.logs.find((item) => item.id === id);
+      const reason = logItem
+        ? t("logs.banFromLogReason", { action: humanAction(logItem.action), user: logItem.username || "-" })
+        : t("form.banDefaultReason");
+      const savedTrigger = drawerTriggerEl;
+      closeDrawer();
+      openNewBanModal(savedTrigger, { ip, reason });
+    } else if (action === "view-banned-ip" && ip) {
+      closeDrawer();
+      FILTERS.bansSearch = String(ip);
+      const banInput = document.getElementById("banSearch");
+      if (banInput) banInput.value = String(ip);
+      switchWorkspace("security", "security-bans");
+      renderBans();
+    } else if (action === "reload-gateway") {
+      reloadGatewayNow(btn);
     } else if (action === "open-sidebar") {
       openSidebar();
     } else if (action === "close-sidebar") {
@@ -3788,12 +4455,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       closeDrawer();
       FILTERS.logsChip = "all";
       setActiveChip("logs", "all");
-      LOG_PAGER.q = uname;
+      LOG_PAGER.q = "";
+      LOG_PAGER.username = uname;
+      LOG_PAGER.remote_ip = "";
       LOG_PAGER.status = "";
       LOG_PAGER.protocol = "";
       LOG_PAGER.page = 1;
       const logInput = document.getElementById("logFilter");
-      if (logInput) logInput.value = uname;
+      if (logInput) logInput.value = "";
       switchWorkspace("security", "security-logs");
       fetchLogsPage();
     } else if (action === "jump-bans") {
@@ -4046,6 +4715,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       updateKeyscanPreview();
     } else if (id === "f_pinterval") {
       updatePullIntervalPreview();
+    } else if (id === "f_bip") {
+      const warnEl = document.getElementById("banPrivateWarn");
+      if (warnEl) {
+        const normVal = normalizeIpClient(ev.target.value);
+        const isPriv = isPrivateOrLoopbackIp(normVal);
+        warnEl.textContent = isPriv ? t("form.banPrivateWarn", { ip: normVal }) : "";
+        warnEl.classList.toggle("hidden", !isPriv);
+      }
     }
   });
 
@@ -4126,6 +4803,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   });
 
   // Boot
+  syncDiagModeUi();
   syncQuickGuideDefault(false);
   syncAppI18n();
   refreshAll(false);
