@@ -46,8 +46,8 @@ flowchart LR
 
 | 协议 | 默认端口 | 加密要求 | 说明 |
 | --- | --- | --- | --- |
-| **SFTP** | `2222`（可在管理台动态调整） | SSHv2 传输加密 | 纯 Rust `russh` + `russh-sftp`；Ed25519 主机密钥；单次读请求最大 256 KiB |
-| **FTPS (Explicit TLS)** | `21` + 被动端口 `50000-50009` | `AUTH TLS` + `PROT P`（控制与数据通道双加密） | 当 `ftps_required = true` 时强制拒绝明文 FTP；客户端需支持被动模式（PASV / EPSV） |
+| **SFTP** | `2222`（可在管理台动态调整） | SSHv2 传输加密 | 纯 Rust `russh` + `russh-sftp`；Ed25519 主机密钥；单次读请求最大 256 KiB，全局预读缓存上限 32 MiB |
+| **FTPS (Explicit TLS)** | `21` + 被动端口 `50000-50009` | `AUTH TLS` + `PROT P`（控制与数据通道双加密） | 当 `ftps_required = true` 时强制拒绝明文 FTP（且缺证书/私钥时拒绝启动）；客户端需支持被动模式（PASV / EPSV） |
 | **FTP（明文）** | `21` + 被动端口 `50000-50009` | 无（仅当网关显式配置 `ftps_required = false` 且账号允许 `ftp` 时可用） | 不建议对公网新对接方开放 |
 
 > 端口若通过管理台 `PUT /api/gateway-ports` 动态修改，以管理台当前生效端口为准；`:8443` 端口全局锁定不可修改。

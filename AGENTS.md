@@ -14,11 +14,11 @@ These rules apply to all engineering, maintenance, and deployment tasks in this 
 
 ## 3. Build, Test & Worker Deploy Conventions
 - **Rust Build/Test**: Local toolchain (`rustc 1.94.1`) may be older than `opendal@0.60`'s declared MSRV (`1.95`); use `cargo check/test/build --manifest-path gateway/Cargo.toml --offline --ignore-rust-version`.
-- **Admin Worker**: Run `node --check admin-worker/src/*.js` and `node --test admin-worker/test/admin-worker.test.mjs` before deploying.
+- **Admin Worker**: Run `for f in admin-worker/src/*.js; do node --check "$f"; done` and `node --test admin-worker/test/admin-worker.test.mjs` before deploying.
 - **Prevent Placeholder Overwrites**: `admin-worker/wrangler.toml` contains sanitized placeholder `[vars]`. Always deploy via `./scripts/deploy.sh worker` (which passes explicit `--var` values from `env/deploy.env` plus `--keep-vars` and target `CLOUDFLARE_ACCOUNT_ID`).
 - **Safe Remote Scripts**: When running inline scripts over SSH containing `$` (e.g., PBKDF2/AES prefixes like `pbkdf2_sha256$100000$`), ALWAYS use a single-quoted heredoc (`<< 'EOF'`) to prevent remote shell variable expansion.
 
-## 4. Verified Production Baseline (2026-12-12)
-- Rust gateway (`c2c98cb`, `drain_secs=55`, `TimeoutStopSec=65s`, `96 MiB` memory budget, dual pools, soft-drain 503), XSQLD schema (`0002` + `idx_audit_logs_admin_ip`), and Cloudflare `admin-worker` (`sftp-gateway-admin`, Version `c6ec2c70-48be-410d-a12f-f96f91c8cd30`, 4-workspace bilingual console with strict system/business separation, per-request nonce CSP & esbuild `__name` shim) are deployed and smoke-verified.
+## 4. Verified Production Baseline (2026-12-15)
+- Rust gateway (`f45f32e`, `MainPID=295974`, `drain_secs=55` across `:8443`/SFTP/FTP, `TimeoutStopSec=65s`, `96 MiB` Xshipping memory budget + `32 MiB` SFTP read-ahead cap, bounded `spawn_blocking` password verification, fail-closed `ftps_required`, multi-member `.gz`, isolated dual-env `xqueued` publisher, 98/98 tests), XSQLD schema (`0002` + `0003_audit_logs_admin_ip_idx.sql`), and Cloudflare `admin-worker` (`sftp-gateway-admin`, Version `6373230b-3c4f-4a55-8d20-f1ff7632b444`, Balanced Ops View + Diagnostic Details Mode, strict optimistic-lock `PUT /api/gateway-ports`, per-request nonce CSP & esbuild `__name` shim, 27/27 tests) are deployed and smoke-verified.
 
 See [docs/DEPLOY.md](docs/DEPLOY.md) for the full deployment runbook and lessons learned.

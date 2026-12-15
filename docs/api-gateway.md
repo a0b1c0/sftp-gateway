@@ -487,7 +487,7 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
 - **连接池与重试策略（对齐新版 `xqueued` 发布端规范）**：
   - HTTP 连接池显式配置 `pool_idle_timeout=60s`（严格小于 `xqueued` 服务端 120s 空闲关闭阈值）、`tcp_keepalive=30s`、`connect_timeout=2s`、单次请求超时 `3s`、禁用自动重定向。
   - 单条通知最多尝试 **3 次**（首次 + 2 次带 ±25% 抖动的退避重试 `250ms` / `750ms`），复用同一幂等 `dedup_id` 绝不重复入队；遇 `429` / `503` 优先遵循响应头 `Retry-After`（封顶 `5s`，下限 `50ms`）。
-  - **精准错误分流**：仅对 `429`、`500`、`503`（非 `schema_version`）、`504`、其他 `5xx` 及网络超时/断连重试；对 `400 bad_host`、`401 unauthenticated`、`403 wrong_project`、`404 no_such_project` / `queue_not_found`、`413` 以及 `503 unavailable (details.reason="schema_version")` **立即停止重试**并记录含 `error_code` / `error_reason` / `request_id` 的 `ERROR` 日志（全部失败均由下游每 15 分钟 `stale-files` 兜底恢复）。
+  - **精准错误分流**：仅对 `429`、`500`、`503`（非 `schema_version`）、`504`、其他 `5xx` 及网络超时/断连重试；对请求构造错误（`reqwest::Error::is_builder()`）、`400 bad_host`、`401 unauthenticated`、`403 wrong_project`、`404 no_such_project` / `queue_not_found`、`413` 以及 `503 unavailable (details.reason="schema_version")` **立即停止重试**并记录含 `error_code` / `error_reason` / `request_id` 的 `ERROR` 日志（全部失败均由下游每 15 分钟 `stale-files` 兜底恢复）。
 - **请求头**：`Authorization: Bearer {XQUEUED_{STAGING,PROD}_TOKEN}`、`Content-Type: application/json`、`Accept: application/json`
 - **推送载荷（JSON）**：
   ```json
