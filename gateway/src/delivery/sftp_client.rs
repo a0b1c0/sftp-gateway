@@ -889,7 +889,7 @@ pub async fn xshipping_push_sftp(
 
     if let Err(e) = file.write_all(plain_bytes).await {
         if opts.atomic_rename {
-            let _ = sftp.remove_file(&tmp_path).await;
+            let _ = timeout(Duration::from_secs(2), sftp.remove_file(&tmp_path)).await;
         }
         return OutboundPushReply::err(
             write_fail_phase,
@@ -902,7 +902,7 @@ pub async fn xshipping_push_sftp(
     }
     if let Err(e) = file.shutdown().await {
         if opts.atomic_rename {
-            let _ = sftp.remove_file(&tmp_path).await;
+            let _ = timeout(Duration::from_secs(2), sftp.remove_file(&tmp_path)).await;
         }
         return OutboundPushReply::err(
             write_fail_phase,
@@ -919,7 +919,7 @@ pub async fn xshipping_push_sftp(
         Ok(st) if st.size == Some(plain_bytes.len() as u64) => {}
         Ok(st) => {
             if opts.atomic_rename {
-                let _ = sftp.remove_file(&tmp_path).await;
+                let _ = timeout(Duration::from_secs(2), sftp.remove_file(&tmp_path)).await;
             }
             return OutboundPushReply::err(
                 write_fail_phase,
@@ -936,7 +936,7 @@ pub async fn xshipping_push_sftp(
         }
         Err(e) => {
             if opts.atomic_rename {
-                let _ = sftp.remove_file(&tmp_path).await;
+                let _ = timeout(Duration::from_secs(2), sftp.remove_file(&tmp_path)).await;
             }
             return OutboundPushReply::err(
                 write_fail_phase,

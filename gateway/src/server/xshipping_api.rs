@@ -821,12 +821,16 @@ pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
 async fn handle_xshipping_ready(
     Extension(ctx): Extension<XshippingAdmissionContext>,
 ) -> impl IntoResponse {
+    let runtime_env = match ctx.runtime_env {
+        RuntimeEnv::Prod => "production",
+        RuntimeEnv::Staging => "staging",
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
             "ready": true,
-            "runtime_env": ctx.runtime_env.as_str(),
+            "runtime_env": runtime_env,
             "latency_ms": ctx.t0.elapsed().as_millis() as u64,
         })),
     )
@@ -2428,7 +2432,7 @@ async fn handle_outbound_ack_remote(
     State(state): State<Arc<XshippingApiState>>,
     Extension(ctx): Extension<XshippingAdmissionContext>,
     Json(req): Json<AckRemoteRequest>,
-) -> (StatusCode, Json<OutboundAckRemoteReply>) {
+) -> Response {
     let runtime_env = ctx.runtime_env;
     let t0 = ctx.t0;
     let hard_timeout =
@@ -2439,7 +2443,8 @@ async fn handle_outbound_ack_remote(
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundAckRemoteReply::err(code, msg)),
-        );
+        )
+            .into_response();
     }
     let proto = match state.check_outbound_protocol(&req.protocol, &req.host, req.port) {
         Ok(p) => p,
@@ -2447,25 +2452,29 @@ async fn handle_outbound_ack_remote(
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundAckRemoteReply::err(code, msg)),
-            );
+            )
+                .into_response();
         }
     };
     if let Err((code, msg)) = state.check_egress_proxy_allowlist(req.egress_proxy_url.as_deref()) {
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundAckRemoteReply::err(code, msg)),
-        );
+        )
+            .into_response();
     }
     let Some(_account_permit) =
         state.try_acquire_account_slot(runtime_env, &req.host, req.port, &req.username)
     else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, HeaderValue::from_static("5"))],
             Json(OutboundAckRemoteReply::err(
                 "MANIFEST_ACCOUNT_BUSY",
                 "per-account concurrent outbound session cap reached",
             )),
-        );
+        )
+            .into_response();
     };
 
     let policy_str = req.policy.trim();
@@ -2484,7 +2493,8 @@ async fn handle_outbound_ack_remote(
                     "PROXY_UNSUPPORTED_FOR_FTPS",
                     "egress_proxy_url is not supported for FTPS/FTP (fail-closed; refusing silent direct bypass)",
                 )),
-            );
+            )
+                .into_response();
         }
         let dns_wait = remaining_budget(deadline).min(XSHIPPING_CONNECT_STEP_TIMEOUT);
         if dns_wait.is_zero() {
@@ -2497,7 +2507,8 @@ async fn handle_outbound_ack_remote(
                         hard_timeout.as_millis()
                     ),
                 )),
-            );
+            )
+                .into_response();
         }
         let addrs = match tokio::time::timeout(
             dns_wait,
@@ -2510,7 +2521,8 @@ async fn handle_outbound_ack_remote(
                 return (
                     StatusCode::OK,
                     Json(OutboundAckRemoteReply::err(e.code, e.message)),
-                );
+                )
+                    .into_response();
             }
             Err(_) => {
                 return (
@@ -2522,7 +2534,8 @@ async fn handle_outbound_ack_remote(
                             dns_wait.as_millis()
                         ),
                     )),
-                );
+                )
+                    .into_response();
             }
         };
         let sb_wait = remaining_budget(deadline);
@@ -2536,7 +2549,8 @@ async fn handle_outbound_ack_remote(
                         hard_timeout.as_millis()
                     ),
                 )),
-            );
+            )
+                .into_response();
         }
         match tokio::time::timeout(
             sb_wait,
@@ -2549,7 +2563,8 @@ async fn handle_outbound_ack_remote(
                 return (
                     StatusCode::FORBIDDEN,
                     Json(OutboundAckRemoteReply::err(code, msg)),
-                );
+                )
+                    .into_response();
             }
             Err(_) => {
                 return (
@@ -2558,7 +2573,8 @@ async fn handle_outbound_ack_remote(
                         "OUTBOUND_SESSION_TIMEOUT",
                         "sandbox DNS policy verification exceeded remaining ack-remote timeout",
                     )),
-                );
+                )
+                    .into_response();
             }
         }
         Some(addrs)
@@ -2575,7 +2591,8 @@ async fn handle_outbound_ack_remote(
                     transfer_budget.as_millis()
                 ),
             )),
-        );
+        )
+            .into_response();
     }
 
     let creds = OutboundConnCreds {
@@ -2635,7 +2652,7 @@ async fn handle_outbound_ack_remote(
             format!("ack-remote exceeded {}ms timeout", hard_timeout.as_millis()),
         ),
     };
-    (StatusCode::OK, Json(reply))
+    (StatusCode::OK, Json(reply)).into_response()
 }
 
 async fn handle_upsert_inbound_account(
@@ -4906,6 +4923,28 @@ mod tests {
         assert_eq!(j["ok"], true);
         assert_eq!(j["ready"], true);
         assert_eq!(j["runtime_env"], "staging");
+
+        // 2b. Valid prod bearer token -> 200 with canonical "production" runtime_env
+        let prod_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/ready")
+                    .header(AUTHORIZATION, "Bearer prd_token_cccccccccccccccc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prod_resp.status(), StatusCode::OK);
+        let pj: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(prod_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pj["runtime_env"], "production");
 
         // 3. Draining (!ready) -> 503 GATEWAY_DRAINING + Retry-After: 5
         state.ready.store(false, Ordering::SeqCst);
