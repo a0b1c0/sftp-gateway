@@ -807,11 +807,29 @@ pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
             "/internal/v1/xshipping/inbound/stale-files",
             get(handle_inbound_stale_files),
         )
+        .route("/internal/v1/xshipping/ready", get(handle_xshipping_ready))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             xshipping_pre_body_admission,
         ))
         .with_state(state)
+}
+
+/// Zero-S3-I/O readiness probe for Xshipping `system/health`.
+/// Auth, draining (`503 GATEWAY_DRAINING`), and control-plane admission are already enforced
+/// by `xshipping_pre_body_admission`.
+async fn handle_xshipping_ready(
+    Extension(ctx): Extension<XshippingAdmissionContext>,
+) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "ready": true,
+            "runtime_env": ctx.runtime_env.as_str(),
+            "latency_ms": ctx.t0.elapsed().as_millis() as u64,
+        })),
+    )
 }
 
 // ---------------- Wire DTOs ----------------
@@ -1855,6 +1873,7 @@ async fn handle_outbound_push(
     else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, HeaderValue::from_static("5"))],
             Json(OutboundPushReply::err(
                 "before_rename",
                 true,
@@ -2207,6 +2226,7 @@ async fn handle_outbound_pull_ack(
     else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, HeaderValue::from_static("5"))],
             Json(OutboundPullAckReply::err(
                 "MANIFEST_ACCOUNT_BUSY",
                 "per-account concurrent outbound session cap reached",
@@ -4842,5 +4862,107 @@ mod tests {
         assert_eq!(j["phase"], "before_rename");
         assert_eq!(j["retryable"], true);
         assert_eq!(j["error_code"], "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT");
+    }
+
+    #[tokio::test]
+    async fn test_ready_endpoint_auth_ok_and_draining_zero_s3_io() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        let router = build_xshipping_router(state.clone());
+
+        // 1. Missing bearer token -> 401
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Valid staging bearer token -> 200 ok=true ready=true
+        let ok_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/ready")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["ready"], true);
+        assert_eq!(j["runtime_env"], "staging");
+
+        // 3. Draining (!ready) -> 503 GATEWAY_DRAINING + Retry-After: 5
+        state.ready.store(false, Ordering::SeqCst);
+        let drain_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/ready")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(drain_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(drain_resp.headers().get(RETRY_AFTER).unwrap(), "5");
+    }
+
+    #[tokio::test]
+    async fn test_per_account_429_includes_retry_after_header() {
+        let mut cfg = base_cfg();
+        cfg.per_account_concurrency = 1;
+        let state = test_state_with_cfg(cfg).unwrap();
+        let _held = state
+            .try_acquire_account_slot(RuntimeEnv::Staging, "150.158.223.201", 50122, "fuser")
+            .unwrap();
+
+        let meta = serde_json::json!({
+            "manifest_id": "m_busy",
+            "attempt_token": "tok_busy",
+            "attempt_no": 1,
+            "protocol": "sftp",
+            "host": "150.158.223.201",
+            "port": 50122,
+            "remote_dir": "/in",
+            "filename": "PAN.txt",
+            "host_key_sha256": "SHA256:test",
+            "username": "fuser",
+            "storage_codec": "raw",
+            "raw_sha256": hex::encode(Sha256::digest(b"abc")),
+            "raw_size_bytes": 3,
+            "timeout_ms": 15000
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let mut frame = Vec::with_capacity(4 + meta_bytes.len() + 3);
+        frame.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&meta_bytes);
+        frame.extend_from_slice(b"abc");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-sg-delivery-format", HeaderValue::from_static("framed-v1"));
+        let ctx = XshippingAdmissionContext {
+            runtime_env: RuntimeEnv::Staging,
+            t0: Instant::now(),
+        };
+        let resp = handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "5");
     }
 }

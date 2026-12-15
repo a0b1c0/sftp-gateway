@@ -117,6 +117,21 @@ impl russh::client::Handler for ClientHandler {
     }
 }
 
+/// SFTP client tuning for WAN / cross-region / rate-limited MFT links:
+/// `russh-sftp` 4.0 defaults to `max_concurrent_writes = 16` (512 KiB in-flight) with
+/// `request_timeout_secs = 10` counted from stream enqueue. Over ~200ms RTT WAN links a
+/// 336 KiB+ batch drains slower than 10s across 16 queued packets and fails with
+/// `SFTP_FLUSH_TMP_FAILED: Timeout` well before the 35s outer deadline.
+/// Lowering write concurrency to 8 (256 KiB window) and aligning per-request timeout to 30s
+/// eliminates premature `Error::Timeout` while preserving pipelined throughput.
+fn sftp_client_config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_concurrent_writes: 8,
+        request_timeout_secs: 30,
+        ..russh_sftp::client::Config::default()
+    }
+}
+
 async fn connect_sftp(target: &DeliveryTarget, policy: &OutboundPolicy) -> Result<SftpSession> {
     let validated_addrs = resolve_and_validate_target(&target.host, target.port, policy).await?;
 
@@ -228,7 +243,7 @@ async fn connect_sftp(target: &DeliveryTarget, policy: &OutboundPolicy) -> Resul
             .await
             .context("failed to request sftp subsystem")?;
 
-        SftpSession::new(channel.into_stream())
+        SftpSession::new_with_config(channel.into_stream(), sftp_client_config())
             .await
             .context("failed to initialize SFTP client session")
     })
@@ -754,7 +769,7 @@ async fn open_xshipping_sftp_session(
     .map_err(|e| (true, "SFTP_SUBSYSTEM_FAILED", e.to_string()))?;
     let sftp = timeout(
         XSHIPPING_CONNECT_STEP_TIMEOUT,
-        SftpSession::new(channel.into_stream()),
+        SftpSession::new_with_config(channel.into_stream(), sftp_client_config()),
     )
     .await
     .map_err(|_| {
@@ -1378,5 +1393,12 @@ mod tests {
         // Traditional PKCS#8 PEM key (RFC 8410 Ed25519)
         let pkcs8_pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n-----END PRIVATE KEY-----\n";
         assert!(decode_secret_key(pkcs8_pem, None).is_ok());
+    }
+
+    #[test]
+    fn test_sftp_client_config_avoids_10s_default_write_timeout() {
+        let cfg = sftp_client_config();
+        assert_eq!(cfg.request_timeout_secs, 30);
+        assert_eq!(cfg.max_concurrent_writes, 8);
     }
 }

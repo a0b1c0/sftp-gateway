@@ -594,6 +594,15 @@ async fn dispatch_xqueued_inbound_notification(
     }
 }
 
+/// Map internal `sftp-gateway` runtime env names (`"prod"` / `"staging"`) to Xshipping's
+/// canonical `SG_RUNTIME_ENV` values (`"production"` / `"staging"`).
+fn canonical_xshipping_runtime_env(raw: &str) -> &str {
+    match raw.trim() {
+        "prod" | "prd" => "production",
+        other => other,
+    }
+}
+
 pub fn build_xqueued_inbound_envelope(
     job: &InboundNotifyJob,
     etag: Option<&str>,
@@ -614,6 +623,7 @@ pub fn build_xqueued_inbound_envelope(
         "messages": [{
             "body": {
                 "kind": "sftp_inbound_ack",
+                "runtime_env": canonical_xshipping_runtime_env(&job.runtime_env),
                 "binding_id": job.binding_id,
                 "env": job.api_env,
                 "key": job.key,
@@ -1443,6 +1453,7 @@ mod tests {
         let msg_body = &msgs[0]["messages"][0]["body"];
         assert_eq!(msg_body["kind"], "sftp_inbound_ack");
         assert_eq!(msg_body["binding_id"], "bind_yodel");
+        assert_eq!(msg_body["runtime_env"], "staging");
         assert_eq!(msg_body["env"], "test");
         assert_eq!(msg_body["key"], "ack_final.xml");
         assert_eq!(msg_body["filename"], "ack_final.xml");
