@@ -16,7 +16,7 @@
 3. **连接、软排水与超时保护**：
    - 全局并发连接上限：`128` 主槽位 + `32` 鉴权前置过载快返槽位（超主上限时仍保留完整鉴权，未认证返 `404`/`401`，管理接口 `/internal/reload`、`/internal/restart` 正常放行，已认证 Xshipping 请求返回可重试 `503 GATEWAY_DRAINING` 后关闭连接）
    - TLS 握手超时：`10s`；HTTP/1 请求头读取超时：`10s`；HTTP/2 保活：`20s` 探测 / `10s` 超时
-   - 优雅停机排空窗口：默认 `55s`（`XSHIPPING_GRACEFUL_SHUTDOWN_SECS` 可调，范围 `5–60s`，对应 systemd `TimeoutStopSec=65s`）；其中前 `3s` 为软排水窗口（从总排空窗口内切出，已认证 Xshipping 新请求返回 `503 GATEWAY_DRAINING`，HTTP/1.1 附带 `Connection: close`，HTTP/2 严格遵循 RFC 9113 不发 `Connection` 头而由 `GOAWAY` 优雅收口）
+   - 优雅停机排空窗口：默认 `55s`（`XSHIPPING_GRACEFUL_SHUTDOWN_SECS` 可调，范围 `5–55s`，配合总硬上限 `62s` 预留 `5s` 给 `xqueued` 尾部排空，严格低于 systemd `TimeoutStopSec=65s`）；其中前 `3s` 为软排水窗口（从总排空窗口内切出，已认证 Xshipping 新请求返回 `503 GATEWAY_DRAINING`，HTTP/1.1 附带 `Connection: close`，HTTP/2 严格遵循 RFC 9113 不发 `Connection` 头而由 `GOAWAY` 优雅收口）
    - 外发全链路 `t0` 总超时：从收到请求即计时，覆盖 Body 读取（`15s` 独立超时）、`cpu_sem` 等待（`5s` 超时返 `503 CPU_POOL_BUSY`）、gzip 解压、DNS 解析、沙盒校验与远端传输；建连前若剩余预算 `< 3s` 直接以 `before_rename` + `retryable: true` 快速失败
 4. **双环境 KeyRing 硬隔离（Xshipping API）**：
    - 网关启动时硬断言 `StagingKeyRing ∩ ProdKeyRing == ∅`（若重叠则拒绝启动 Fail-Closed）。
@@ -29,7 +29,7 @@
    - **出站代理白名单（Fail-Closed）**：默认 `XSHIPPING_EGRESS_PROXY_ALLOWLIST` 为空，拒绝一切 `egress_proxy_url`（`403 EGRESS_PROXY_FORBIDDEN`）；且 FTPS/FTP 禁止使用代理（`PROXY_UNSUPPORTED_FOR_FTPS`）；SOCKS5h 仅发 IP 字面量（`ATYP=0x01/0x04`）。
 6. **双并发限流池与工作集内存预算**：
    - **重数据面并发池**（`outbound/push`、`outbound/pull-ack`、`GET inbound/files`）：`XSHIPPING_PROD_CONCURRENCY`（默认 `6`）、`XSHIPPING_STAGING_CONCURRENCY`（默认 `2`），满载在前置层即返 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`。
-   - **轻控制面独立并发池**（`PUT inbound/accounts`、`ack`、`quarantine`、`stale-files`、`ack-remote`）：固定 Prod `16` / Staging `8`，与 35s 慢外发隔离，永不饿死管理与确认请求。
+   - **轻控制面独立并发池**（`PUT inbound/accounts`、`ack`、`quarantine`、`stale-files`、`ack-remote`、`ready`）：固定 Prod `16` / Staging `8`，与 35s 慢外发隔离，永不饿死管理、确认与探活请求。
    - **全局工作集内存预算**：`XSHIPPING_MEMORY_BUDGET_MIB`（默认 `96 MiB`，范围 `32–512 MiB`），覆盖入参缓冲、gzip 解压工作集、`pull-ack` 与 `GET inbound/files` 解压缓冲区，无锁 RAII 自动归还，耗尽时返 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`。
    - **单账号并发池**：`XSHIPPING_PER_ACCOUNT_CONCURRENCY`（默认 `2`，按 `runtime_env + host + port + username` 隔离），满载返回 `429 MANIFEST_ACCOUNT_BUSY`。
    - **CPU 密集任务池**：Xshipping `gzip`/`zip` 解压与 `PBKDF2` 哈希使用 `spawn_blocking` + 并发上限 `2`（排队超 `5s` 返 `503 CPU_POOL_BUSY`）；SFTP/FTP 密码登录校验同样通过 `spawn_blocking` + 有界信号量（并发上限 `2`、`5s` 超时）执行，信号量随阻塞任务全程持有防断连绕过，队列饱和时返回临时过载且不误封来源 IP。
@@ -61,9 +61,43 @@
         "pasv_start": 50000,
         "pasv_end": 50009,
         "reload_port": 8443
+      },
+      "xqueued": {
+        "queue": "sftp-inbound",
+        "staging": {
+          "configured": true,
+          "enabled": true,
+          "disabled_reason": null,
+          "queue": "sftp-inbound",
+          "published_ok": 12,
+          "published_failed": 0,
+          "dropped_full": 0,
+          "in_flight": 0,
+          "last_ok_at_ms": 1797060000000,
+          "last_error_at_ms": null,
+          "last_error_status": null,
+          "last_error_code": null,
+          "last_error_reason": null
+        },
+        "prod": {
+          "configured": false,
+          "enabled": false,
+          "disabled_reason": null,
+          "queue": "sftp-inbound",
+          "published_ok": 0,
+          "published_failed": 0,
+          "dropped_full": 0,
+          "in_flight": 0,
+          "last_ok_at_ms": null,
+          "last_error_at_ms": null,
+          "last_error_status": null,
+          "last_error_code": null,
+          "last_error_reason": null
+        }
       }
     }
     ```
+    > 注：`/internal/reload` 会向 XSQLD 执行全量刷新，仅用于变更重载与 `deploy.sh smoke` 顺带查看双环境 `xqueued` 状态；高频只读巡检请调用零 I/O 的 `GET /internal/v1/xshipping/ready`。
   - `503 Service Unavailable`：
     - `{"error":"service_not_ready"}`：新进程启动加载尚未完成；
     - `{"error":"gateway_draining"}`：旧进程正在优雅排空退出（与新进程启动中明确区分，避免误抑制管理后台的异常回滚）。
@@ -476,19 +510,53 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
   }
   ```
 
+### 4.6 零 I/O 就绪探测（Readiness Probe）
+
+- **Endpoint**：`GET /internal/v1/xshipping/ready`
+- **鉴权**：`Authorization: Bearer <xshipping_token>`（仅访问内存态，**零 S3 / 零 XSQLD I/O**）
+- **响应（`200 OK`）**：
+  ```json
+  {
+    "ok": true,
+    "ready": true,
+    "runtime_env": "staging",
+    "latency_ms": 0,
+    "xqueued": {
+      "configured": true,
+      "enabled": true,
+      "disabled_reason": null,
+      "queue": "sftp-inbound",
+      "published_ok": 12,
+      "published_failed": 0,
+      "dropped_full": 0,
+      "in_flight": 0,
+      "last_ok_at_ms": 1797060000000,
+      "last_error_at_ms": null,
+      "last_error_status": null,
+      "last_error_code": null,
+      "last_error_reason": null
+    }
+  }
+  ```
+- **硬契约**：
+  - `xqueued` 字段严格按调用方 Token 推导的 `runtime_env` 隔离，绝不跨环境泄漏另一环境的计数或禁用原因；
+  - `xqueued` 仅作附加只读可观测字段，**队列未配置、禁用或推送失败绝不影响 `/ready` 返回 HTTP `200` 与 `"ready": true`**（进程就绪仅受启动与停机排空门禁控制）。
+
 ---
 
 ## 五、`xqueued` 异步入站通知事件规范
 
-当承运商通过 SFTP / FTPS 向 Xshipping 托管目录 `xshipping/{runtime_env}/{api_env}/{binding_id}/inbox/` 成功上传（或 `rename` 落地）非空、非隐藏、非临时后缀文件时，网关立即返回 SFTP OK / FTP 226，并经 **Staging / Prod 相互独立的有界通道**（每环境 `cap=512`、最大 `4` 并发在途请求，防止某一环境卡顿拖慢另一环境）异步 POST 通知对应环境的 `xqueued`。
+当承运商通过 SFTP / FTPS 向 Xshipping 托管目录 `xshipping/{runtime_env}/{api_env}/{binding_id}/inbox/` 成功上传（或 `rename` 落地）非空、非隐藏、非临时后缀文件时，网关同步非阻塞写入 **Staging / Prod 相互独立的有界内存通道**（每环境 `cap=512`、最大 `4` 并发在途请求，worker 发送前 `yield_now()` 保证先刷出 SFTP OK / FTP 226）并异步 POST 通知对应环境的 `xqueued`。
 
-- **目标地址**：`POST {XQUEUED_{STAGING,PROD}_URL}/v1/queues/{XQUEUED_INBOUND_QUEUE}/messages`（默认队列名 `sftp-inbound`）
-  - **新版项目地址格式**：统一使用无区域段的项目专属 Origin 地址 `https://<project-id>.queues.xsqld.dev`（去掉旧版 `.eucentral.` 等区域子域；网关启动时若检测到疑似旧版带区域段域名、裸域名或非 HTTPS 远程地址，会打印 `WARN` 日志并 Fail-Open 放行，不阻断 SFTP/FTP 主服务）。
+- **目标地址与启动校验护栏**：`POST {XQUEUED_{STAGING,PROD}_URL}/v1/queues/{XQUEUED_INBOUND_QUEUE}/messages`（默认队列名 `sftp-inbound`）
+  - **跨环境物理隔离（Fail-Closed）**：启动时最先校验 Staging 与 Prod 的非空 `XQUEUED_*_TOKEN`（恒定时间哈希比对）与规范化 Origin URL（忽略大小写、尾斜杠与默认 `:443`）；一旦发生跨环境碰撞，**直接拒绝启动**（与 `StagingKeyRing ∩ ProdKeyRing == ∅` 同级红线）。
+  - **单环境严格白名单与分级降级**：生产仅放行无区域段项目地址 `https://<32位小写hex>.queues.xsqld.dev`（允许单个可选尾 `/` 并自动归一化；拒绝旧区域子域、裸域、非队列 `*.xsqld.dev`、第三方域名、非 443 端口、userinfo、path/query/fragment、回环与 IP 字面量）以及合法队列名（`^[a-z0-9][a-z0-9_-]{0,62}$`）。单环境配置不合法时仅禁用该环境推送、记录 `ERROR` 并将静态短码 `disabled_reason` 暴露到 `/ready` 与 `/reload`，绝不阻断 SFTP/FTP 主服务。
+  - **优雅停机有界排空**：收到 `SIGTERM` 或 `/internal/restart` 后，以总预算 `62s`（低于 systemd `TimeoutStopSec=65s`）为硬上限，协议层排空封顶 `57s`，稳定为 `xqueued` 预留最多 `5s` 尾部并行排空窗口（关闭发送端并立刻打断重试 `sleep` 优先冲刷首跳队列）。
 - **连接池与重试策略（对齐新版 `xqueued` 发布端规范）**：
   - HTTP 连接池显式配置 `pool_idle_timeout=60s`（严格小于 `xqueued` 服务端 120s 空闲关闭阈值）、`tcp_keepalive=30s`、`connect_timeout=2s`、单次请求超时 `3s`、禁用自动重定向。
   - 单条通知最多尝试 **3 次**（首次 + 2 次带 ±25% 抖动的退避重试 `250ms` / `750ms`），复用同一幂等 `dedup_id` 绝不重复入队；遇 `429` / `503` 优先遵循响应头 `Retry-After`（封顶 `5s`，下限 `50ms`）。
   - **精准错误分流**：仅对 `429`、`500`、`503`（非 `schema_version`）、`504`、其他 `5xx` 及网络超时/断连重试；对请求构造错误（`reqwest::Error::is_builder()`）、`400 bad_host`、`401 unauthenticated`、`403 wrong_project`、`404 no_such_project` / `queue_not_found`、`413` 以及 `503 unavailable (details.reason="schema_version")` **立即停止重试**并记录含 `error_code` / `error_reason` / `request_id` 的 `ERROR` 日志（全部失败均由下游每 15 分钟 `stale-files` 兜底恢复）。
-- **请求头**：`Authorization: Bearer {XQUEUED_{STAGING,PROD}_TOKEN}`、`Content-Type: application/json`、`Accept: application/json`
+- **请求头**：`Authorization: Bearer {XQUEUED_{STAGING,PROD}_TOKEN}`、`Content-Type: application/json`、`Accept: application/json`（内存 Token 使用 `Zeroizing<String>` 并在启动完成后擦除 `AppConfig` 副本）
 - **推送载荷（JSON）**：
   ```json
   {
@@ -496,6 +564,7 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
       {
         "body": {
           "kind": "sftp_inbound_ack",
+          "runtime_env": "staging",
           "binding_id": "bind_yodel",
           "env": "test",
           "key": "ack_001.xml",

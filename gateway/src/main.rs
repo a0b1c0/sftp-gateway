@@ -164,15 +164,22 @@ async fn main() -> Result<()> {
     let startup_ready = Arc::new(AtomicBool::new(false));
     let auth = AuthService::new(db.clone());
 
+    // Initialize xqueued inbound notifier FIRST (Fail-Closed on cross-env URL/token collision;
+    // preserves per-env disabled_reason in read-only health_handle decoupled from mpsc::Sender).
+    let xqueued_notifier = XqueuedInboundNotifier::spawn(&cfg.xshipping, op.clone())?;
+    let xqueued_health = xqueued_notifier.health_handle();
+
     // Fail-Closed startup validation of disjoint StagingKeyRing & ProdKeyRing (F3)
     let xshipping_state = Arc::new(
         XshippingApiState::from_config(&cfg.xshipping, db.clone(), auth.clone(), op.clone())?
-            .with_ready_flag(startup_ready.clone()),
+            .with_ready_flag(startup_ready.clone())
+            .with_xqueued_health(xqueued_health),
     );
+    // Wipe plaintext xshipping/xqueued token copies immediately once KeyRing & notifier are built
+    cfg.xshipping.zeroize_secrets();
 
-    let xqueued_notifier = XqueuedInboundNotifier::spawn(&cfg.xshipping, op.clone());
     let vfs = VirtualFs::new(op.clone(), db.clone(), delivery_notify.clone())
-        .with_xqueued_notifier(xqueued_notifier);
+        .with_xqueued_notifier(Some(xqueued_notifier.clone()));
 
     // Preload all users, path rules, and active IP bans into memory on boot with bounded retry.
     // Fail fast to systemd Restart=always rather than serving with an empty user cache for 1 hour.
@@ -293,7 +300,7 @@ async fn main() -> Result<()> {
     startup_ready.store(true, Ordering::Release);
 
     // Optional internal HTTPS server (:8443 locked) hosting /internal/reload, /internal/restart,
-    // and /internal/v1/xshipping/* with 55s default (60s max) graceful drain.
+    // and /internal/v1/xshipping/* with 55s default/max graceful drain (leaving >= 5s for xqueued).
     let mut reload_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
     if cfg.reload.enabled {
         let cert_path = if !cfg.reload.tls_cert_path.is_empty() {
@@ -399,6 +406,9 @@ async fn main() -> Result<()> {
         }));
     }
 
+    // Drop AppConfig before entering main select loop (AppConfig::Drop also zeroizes secrets)
+    drop(cfg);
+
     let mut main_shutdown_rx = shutdown_rx.clone();
     let exit_res = tokio::select! {
         _ = wait_for_os_shutdown_signal() => {
@@ -423,14 +433,28 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Graceful shutdown: stop accepting new connections and concurrently drain
-    // :8443 HTTPS + SFTP/FTP protocol servers within the drain_timeout window.
+    // Single shared shutdown deadline (62s = 3s headroom below systemd TimeoutStopSec=65s).
+    // Cap protocol server drain at 57s so xqueued always gets a guaranteed <=5s tail drain window.
+    const HARD_SHUTDOWN_BUDGET_SECS: u64 = 62;
+    const XQUEUED_SHUTDOWN_DRAIN_CAP_SECS: u64 = 5;
+    let hard_shutdown_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(HARD_SHUTDOWN_BUDGET_SECS);
+
     startup_ready.store(false, Ordering::Release);
     let _ = shutdown_tx.send(true);
 
-    let wait_window = drain_timeout + Duration::from_secs(2);
-    drain_servers_on_shutdown(reload_handle, &mut critical_tasks, wait_window).await;
+    let protocol_wait = (drain_timeout + Duration::from_secs(2))
+        .min(Duration::from_secs(HARD_SHUTDOWN_BUDGET_SECS - XQUEUED_SHUTDOWN_DRAIN_CAP_SECS));
+    drain_servers_on_shutdown(&mut reload_handle, &mut critical_tasks, protocol_wait).await;
 
+    let xqueued_wait = hard_shutdown_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_secs(XQUEUED_SHUTDOWN_DRAIN_CAP_SECS));
+    xqueued_notifier.drain(xqueued_wait).await;
+
+    if let Some(rh) = reload_handle.take() {
+        rh.abort();
+    }
     critical_tasks.abort_all();
     for h in handles {
         h.abort();
@@ -439,56 +463,66 @@ async fn main() -> Result<()> {
 }
 
 async fn drain_servers_on_shutdown(
-    reload_handle: Option<tokio::task::JoinHandle<Result<()>>>,
+    reload_handle: &mut Option<tokio::task::JoinHandle<Result<()>>>,
     critical_tasks: &mut JoinSet<(&'static str, Result<()>)>,
     wait_window: Duration,
 ) {
-    let reload_fut = async {
-        if let Some(rh) = reload_handle {
-            match rh.await {
-                Ok(Ok(())) => {
-                    tracing::info!(":8443 server drained cleanly");
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, ":8443 server returned error during shutdown");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, ":8443 server task join error during shutdown");
-                }
-            }
-        }
-    };
-    let critical_fut = async {
-        while let Some(joined) = critical_tasks.join_next().await {
-            match joined {
-                Ok((name, Ok(()))) => {
-                    tracing::info!(server = name, "protocol server drained cleanly");
-                }
-                Ok((name, Err(e))) => {
-                    tracing::warn!(
-                        server = name,
-                        error = %e,
-                        "protocol server returned error during shutdown"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "protocol server task join error during shutdown");
+    let timed_out = {
+        let reload_fut = async {
+            if let Some(rh) = reload_handle.as_mut() {
+                match rh.await {
+                    Ok(Ok(())) => {
+                        tracing::info!(":8443 server drained cleanly");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, ":8443 server returned error during shutdown");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ":8443 server task join error during shutdown");
+                    }
                 }
             }
-        }
+        };
+        let critical_fut = async {
+            while let Some(joined) = critical_tasks.join_next().await {
+                match joined {
+                    Ok((name, Ok(()))) => {
+                        tracing::info!(server = name, "protocol server drained cleanly");
+                    }
+                    Ok((name, Err(e))) => {
+                        tracing::warn!(
+                            server = name,
+                            error = %e,
+                            "protocol server returned error during shutdown"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "protocol server task join error during shutdown");
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(wait_window, async {
+            tokio::join!(reload_fut, critical_fut);
+        })
+        .await
+        .is_err()
     };
 
-    if tokio::time::timeout(wait_window, async {
-        tokio::join!(reload_fut, critical_fut);
-    })
-    .await
-    .is_err()
-    {
+    if timed_out {
         tracing::warn!(
             wait_secs = wait_window.as_secs(),
             remaining_critical = critical_tasks.len(),
-            "shutdown drain window elapsed; aborting remaining tasks"
+            reload_pending = reload_handle.is_some(),
+            "shutdown drain window elapsed; aborting protocol and :8443 tasks before xqueued drain"
         );
+        if let Some(rh) = reload_handle.take() {
+            rh.abort();
+        }
+        critical_tasks.abort_all();
+    } else {
+        *reload_handle = None;
     }
 }
 
@@ -551,7 +585,7 @@ mod tests {
         let ftp_done = Arc::new(AtomicBool::new(false));
 
         let rd = reload_done.clone();
-        let reload_handle = Some(tokio::spawn(async move {
+        let mut reload_handle = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             rd.store(true, Ordering::Release);
             Ok(())
@@ -572,12 +606,49 @@ mod tests {
         });
 
         let t0 = std::time::Instant::now();
-        drain_servers_on_shutdown(reload_handle, &mut critical, Duration::from_secs(2)).await;
+        drain_servers_on_shutdown(&mut reload_handle, &mut critical, Duration::from_secs(2)).await;
         assert!(reload_done.load(Ordering::Acquire));
         assert!(sftp_done.load(Ordering::Acquire));
         assert!(ftp_done.load(Ordering::Acquire));
+        assert!(reload_handle.is_none());
         assert!(critical.is_empty());
         // Concurrent wait must finish in ~120ms, not sequentially (~300ms)
         assert!(t0.elapsed() < Duration::from_millis(260));
+    }
+
+    #[tokio::test]
+    async fn test_drain_servers_on_shutdown_aborts_reload_and_critical_immediately_on_timeout() {
+        let reload_finished = Arc::new(AtomicBool::new(false));
+        let proto_finished = Arc::new(AtomicBool::new(false));
+
+        let rf = reload_finished.clone();
+        let mut reload_handle = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            rf.store(true, Ordering::Release);
+            Ok(())
+        }));
+
+        let mut critical: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
+        let pf = proto_finished.clone();
+        critical.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            pf.store(true, Ordering::Release);
+            ("sftp", Ok(()))
+        });
+
+        let t0 = std::time::Instant::now();
+        drain_servers_on_shutdown(&mut reload_handle, &mut critical, Duration::from_millis(80))
+            .await;
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        assert!(
+            reload_handle.is_none(),
+            "reload_handle must be taken and aborted immediately on drain timeout"
+        );
+        // Drain aborted JoinSet entries to confirm critical tasks were aborted before returning
+        while let Some(res) = critical.join_next().await {
+            assert!(res.is_err(), "timed-out protocol task must be cancelled");
+        }
+        assert!(!reload_finished.load(Ordering::Acquire));
+        assert!(!proto_finished.load(Ordering::Acquire));
     }
 }

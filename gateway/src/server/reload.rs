@@ -1,5 +1,6 @@
 use crate::auth::AuthService;
 use crate::server::xshipping_api::{build_xshipping_router, XshippingApiState};
+use crate::storage::vfs::XqueuedHealthHandle;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{AUTHORIZATION, CONNECTION};
@@ -39,7 +40,7 @@ const SOFT_DRAIN_WINDOW: Duration = Duration::from_secs(3);
 const SOFT_DRAIN_CONN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RELOAD_BODY_BYTES: usize = 4 * 1024;
 pub const DEFAULT_GRACEFUL_DRAIN_SECS: u64 = 55;
-pub const MAX_GRACEFUL_DRAIN_SECS: u64 = 60;
+pub const MAX_GRACEFUL_DRAIN_SECS: u64 = 55;
 
 /// Extension injected on connections accepted via the 32-slot overload responder pool
 /// so auth middleware still runs first (404/401 for unauth, pass-through for admin reload/restart,
@@ -156,6 +157,7 @@ struct ReloadState {
     active_conns: Arc<AtomicUsize>,
     protocol_active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
+    xqueued_health: XqueuedHealthHandle,
 }
 
 impl ReloadState {
@@ -223,6 +225,7 @@ async fn handle_reload(State(state): State<ReloadState>, headers: HeaderMap) -> 
                     "users": users,
                     "bans": bans,
                     "ports": *state.ports,
+                    "xqueued": state.xqueued_health.snapshot_all(),
                 })),
             )
                 .into_response()
@@ -327,6 +330,7 @@ fn build_internal_https_router_with_metrics(
         active_conns,
         protocol_active_conns,
         drain_timeout_secs,
+        xqueued_health: xshipping_state.xqueued_health(),
     };
 
     let reload_router = Router::new()
@@ -1156,5 +1160,153 @@ mod tests {
         assert_eq!(json["active_conns"], 3);
         assert_eq!(json["https_active_conns"], 1);
         assert_eq!(json["protocol_active_conns"], 2);
+    }
+
+    #[tokio::test]
+    async fn test_ready_and_reload_expose_env_scoped_xqueued_telemetry_without_degrading_ready() {
+        use crate::storage::vfs::XqueuedInboundNotifier;
+        use axum::routing::post as axum_post;
+
+        let mock_xsqld = Router::new().route(
+            "/v2/pipeline",
+            axum_post(|| async {
+                Json(serde_json::json!({
+                    "results": [{
+                        "type": "ok",
+                        "response": { "result": { "cols": [], "rows": [], "affected_row_count": 0 } }
+                    }]
+                }))
+            }),
+        );
+        let l_db = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_db = l_db.local_addr().unwrap();
+        let db_srv = tokio::spawn(async move {
+            let _ = axum::serve(l_db, mock_xsqld).await;
+        });
+
+        let db = XsqldClient::new(&format!("http://{a_db}"), "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let ready = Arc::new(AtomicBool::new(true));
+        let draining_flag = Arc::new(AtomicBool::new(false));
+
+        let xs_cfg = XshippingConfig {
+            staging_token: Some("stg_bearer_token_12345678".into()),
+            prod_token: Some("prd_bearer_token_87654321".into()),
+            // Staging xqueued intentionally invalid -> disabled_reason preserved, ready MUST stay 200!
+            xqueued_staging_url: Some(
+                "https://01a2521731ee7f76bf5613554d423dd0.eucentral.queues.xsqld.dev".into(),
+            ),
+            xqueued_staging_token: Some("xq_stg_tok".into()),
+            // Prod xqueued valid
+            xqueued_prod_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            xqueued_prod_token: Some("xq_prd_tok".into()),
+            ..Default::default()
+        };
+        let notifier = XqueuedInboundNotifier::spawn(&xs_cfg, op.clone()).unwrap();
+        let xs_state = Arc::new(
+            XshippingApiState::from_config(&xs_cfg, db, auth.clone(), op)
+                .unwrap()
+                .with_ready_flag(ready.clone())
+                .with_xqueued_health(notifier.health_handle()),
+        );
+
+        let app = build_internal_https_router_with_metrics(
+            "secret-reload-tok".into(),
+            auth,
+            shutdown_tx,
+            RuntimePorts {
+                sftp_enabled: true,
+                sftp_port: 2222,
+                ftp_enabled: true,
+                ftp_port: 21,
+                pasv_start: 50000,
+                pasv_end: 50009,
+                reload_port: 8443,
+            },
+            ready,
+            draining_flag,
+            xs_state,
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicUsize::new(0)),
+            55,
+        );
+
+        // 1. Staging /ready returns 200 + ready:true + ONLY staging xqueued telemetry
+        let resp_stg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/v1/xshipping/ready")
+                    .header("authorization", "Bearer stg_bearer_token_12345678")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stg.status(), StatusCode::OK);
+        let j_stg: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp_stg.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(j_stg["ready"], true);
+        assert_eq!(j_stg["runtime_env"], "staging");
+        assert_eq!(j_stg["xqueued"]["configured"], true);
+        assert_eq!(j_stg["xqueued"]["enabled"], false);
+        assert_eq!(j_stg["xqueued"]["disabled_reason"], "legacy_regional_url");
+        assert!(j_stg["xqueued"].get("prod").is_none());
+
+        // 2. Prod /ready returns 200 + ONLY prod xqueued telemetry
+        let resp_prd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/v1/xshipping/ready")
+                    .header("authorization", "Bearer prd_bearer_token_87654321")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_prd.status(), StatusCode::OK);
+        let j_prd: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp_prd.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(j_prd["ready"], true);
+        assert_eq!(j_prd["runtime_env"], "production");
+        assert_eq!(j_prd["xqueued"]["configured"], true);
+        assert_eq!(j_prd["xqueued"]["enabled"], true);
+        assert!(j_prd["xqueued"]["disabled_reason"].is_null());
+
+        // 3. POST /internal/reload returns both environments under `xqueued`
+        let resp_reload = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/reload")
+                    .header("authorization", "Bearer secret-reload-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_reload.status(), StatusCode::OK);
+        let j_rel: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_reload.into_body(), 8192).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j_rel["xqueued"]["queue"], "sftp-inbound");
+        assert_eq!(
+            j_rel["xqueued"]["staging"]["disabled_reason"],
+            "legacy_regional_url"
+        );
+        assert_eq!(j_rel["xqueued"]["prod"]["enabled"], true);
+
+        notifier.drain(Duration::from_secs(1)).await;
+        db_srv.abort();
     }
 }

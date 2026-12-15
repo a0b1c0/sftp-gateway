@@ -94,7 +94,7 @@ staging_concurrency = 2
 per_account_concurrency = 2
 # Global Xshipping working-set memory budget in MiB (aligned with cgroup MemoryHigh=300M / MemoryMax=384M)
 memory_budget_mib = 96
-# Graceful shutdown drain window on /internal/restart or SIGTERM (seconds; clamped <= 60s for TimeoutStopSec=65s)
+# Graceful shutdown drain window on /internal/restart or SIGTERM (seconds; clamped 5..=55s to fit TimeoutStopSec=65s with 5s xqueued tail)
 # Env override: XSHIPPING_GRACEFUL_SHUTDOWN_SECS
 graceful_shutdown_secs = 55
 # Optional xqueued inbound notification targets (per runtime_env).

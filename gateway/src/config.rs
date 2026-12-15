@@ -215,7 +215,7 @@ fn default_fallback_sync_secs() -> u64 {
     3600
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct XshippingConfig {
     #[serde(default)]
     pub staging_token: Option<String>,
@@ -251,6 +251,63 @@ pub struct XshippingConfig {
     pub xqueued_prod_token: Option<String>,
     #[serde(default = "default_xqueued_inbound_queue")]
     pub xqueued_inbound_queue: String,
+}
+
+impl std::fmt::Debug for XshippingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn redact(opt: &Option<String>) -> &'static str {
+            if opt.is_some() {
+                "Some(<redacted>)"
+            } else {
+                "None"
+            }
+        }
+        f.debug_struct("XshippingConfig")
+            .field("staging_token", &redact(&self.staging_token))
+            .field("staging_token_next", &redact(&self.staging_token_next))
+            .field("prod_token", &redact(&self.prod_token))
+            .field("prod_token_next", &redact(&self.prod_token_next))
+            .field("sandbox_hosts", &self.sandbox_hosts)
+            .field("plaintext_ftp_allowlist", &self.plaintext_ftp_allowlist)
+            .field("egress_proxy_allowlist", &self.egress_proxy_allowlist)
+            .field("prod_concurrency", &self.prod_concurrency)
+            .field("staging_concurrency", &self.staging_concurrency)
+            .field("per_account_concurrency", &self.per_account_concurrency)
+            .field("memory_budget_mib", &self.memory_budget_mib)
+            .field("graceful_shutdown_secs", &self.graceful_shutdown_secs)
+            .field("xqueued_staging_url", &self.xqueued_staging_url)
+            .field("xqueued_staging_token", &redact(&self.xqueued_staging_token))
+            .field("xqueued_prod_url", &self.xqueued_prod_url)
+            .field("xqueued_prod_token", &redact(&self.xqueued_prod_token))
+            .field("xqueued_inbound_queue", &self.xqueued_inbound_queue)
+            .finish()
+    }
+}
+
+impl Drop for AppConfig {
+    fn drop(&mut self) {
+        self.xshipping.zeroize_secrets();
+    }
+}
+
+impl XshippingConfig {
+    /// Zeroize all plaintext bearer/xqueued secret tokens in memory after runtime components
+    /// (KeyRing, XqueuedInboundNotifier) have been initialized.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        for opt in [
+            &mut self.staging_token,
+            &mut self.staging_token_next,
+            &mut self.prod_token,
+            &mut self.prod_token_next,
+            &mut self.xqueued_staging_token,
+            &mut self.xqueued_prod_token,
+        ] {
+            if let Some(mut s) = opt.take() {
+                s.zeroize();
+            }
+        }
+    }
 }
 
 impl Default for XshippingConfig {

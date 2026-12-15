@@ -24,6 +24,7 @@ use crate::delivery::xshipping_types::{
     XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
 use crate::server::reload::{CloseAfterReply, ConnectionOverloaded};
+use crate::storage::vfs::XqueuedHealthHandle;
 use anyhow::{anyhow, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -240,6 +241,7 @@ pub struct XshippingApiState {
     db: XsqldClient,
     auth: AuthService,
     op: Operator,
+    xqueued_health: XqueuedHealthHandle,
 }
 
 impl XshippingApiState {
@@ -296,12 +298,22 @@ impl XshippingApiState {
             db,
             auth,
             op,
+            xqueued_health: XqueuedHealthHandle::unconfigured(),
         })
     }
 
     pub fn with_ready_flag(mut self, ready: Arc<AtomicBool>) -> Self {
         self.ready = ready;
         self
+    }
+
+    pub fn with_xqueued_health(mut self, xqueued_health: XqueuedHealthHandle) -> Self {
+        self.xqueued_health = xqueued_health;
+        self
+    }
+
+    pub fn xqueued_health(&self) -> XqueuedHealthHandle {
+        self.xqueued_health.clone()
     }
 
     #[cfg(test)]
@@ -818,13 +830,17 @@ pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
 /// Zero-S3-I/O readiness probe for Xshipping `system/health`.
 /// Auth, draining (`503 GATEWAY_DRAINING`), and control-plane admission are already enforced
 /// by `xshipping_pre_body_admission`.
+/// Hard contract: `xqueued` telemetry is strictly observational and scoped to the caller's
+/// `runtime_env`; xqueued disabled/error states MUST NEVER degrade HTTP 200 or `ready: true`.
 async fn handle_xshipping_ready(
+    State(state): State<Arc<XshippingApiState>>,
     Extension(ctx): Extension<XshippingAdmissionContext>,
 ) -> impl IntoResponse {
     let runtime_env = match ctx.runtime_env {
         RuntimeEnv::Prod => "production",
         RuntimeEnv::Staging => "staging",
     };
+    let xqueued = state.xqueued_health.snapshot_for_env(runtime_env);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -832,6 +848,7 @@ async fn handle_xshipping_ready(
             "ready": true,
             "runtime_env": runtime_env,
             "latency_ms": ctx.t0.elapsed().as_millis() as u64,
+            "xqueued": xqueued,
         })),
     )
 }

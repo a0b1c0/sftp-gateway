@@ -9,12 +9,15 @@ use crate::server::xshipping_api::normalize_etag;
 use chrono::{DateTime, Utc};
 use opendal::{EntryMode, Operator};
 use reqwest::StatusCode;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Notify};
+use zeroize::Zeroizing;
 
 pub const MAX_XSHIPPING_INBOUND_FILE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
 const XQUEUED_NOTIFY_CHANNEL_CAP_PER_ENV: usize = 512;
@@ -43,15 +46,216 @@ pub struct InboundNotifyJob {
 
 #[derive(Clone)]
 pub struct XqueuedInboundNotifier {
-    staging_tx: Option<mpsc::Sender<InboundNotifyJob>>,
-    prod_tx: Option<mpsc::Sender<InboundNotifyJob>>,
+    inner: Arc<XqueuedNotifierInner>,
+}
+
+struct XqueuedNotifierInner {
+    staging: XqueuedEnvSlot,
+    prod: XqueuedEnvSlot,
+    draining_tx: watch::Sender<bool>,
+    health: XqueuedHealthHandle,
+}
+
+struct XqueuedEnvSlot {
+    tx: std::sync::Mutex<Option<mpsc::Sender<InboundNotifyJob>>>,
+    worker_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    metrics: Arc<XqueuedEnvMetrics>,
+}
+
+#[derive(Debug, Clone)]
+struct LastErrorSnapshot {
+    at_ms: i64,
+    status: Option<u16>,
+    code: String,
+    reason: String,
+}
+
+struct XqueuedEnvMetrics {
+    configured: bool,
+    enabled: bool,
+    disabled_reason: Option<&'static str>,
+    queue: String,
+    published_ok: AtomicU64,
+    published_failed: AtomicU64,
+    dropped_full: AtomicU64,
+    in_flight: AtomicUsize,
+    last_ok_at_ms: AtomicI64,
+    last_error: std::sync::Mutex<Option<LastErrorSnapshot>>,
+}
+
+impl XqueuedEnvMetrics {
+    fn new(
+        configured: bool,
+        enabled: bool,
+        disabled_reason: Option<&'static str>,
+        queue: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            configured,
+            enabled,
+            disabled_reason,
+            queue,
+            published_ok: AtomicU64::new(0),
+            published_failed: AtomicU64::new(0),
+            dropped_full: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            last_ok_at_ms: AtomicI64::new(0),
+            last_error: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn record_ok(&self) {
+        self.published_ok.fetch_add(1, Ordering::Relaxed);
+        self.last_ok_at_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
+    }
+
+    fn record_terminal_failure(&self, status: Option<u16>, code: &str, reason: &str) {
+        self.published_failed.fetch_add(1, Ordering::Relaxed);
+        let safe_code = if code.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_telemetry_token(code).unwrap_or_else(|| "unclassified".to_string())
+        };
+        let safe_reason = sanitize_telemetry_token(reason).unwrap_or_default();
+        let snap = LastErrorSnapshot {
+            at_ms: Utc::now().timestamp_millis(),
+            status,
+            code: safe_code,
+            reason: safe_reason,
+        };
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = Some(snap);
+        }
+    }
+
+    fn snapshot(&self) -> XqueuedEnvHealthSnapshot {
+        let last_ok = self.last_ok_at_ms.load(Ordering::Acquire);
+        let err = self.last_error.lock().ok().and_then(|g| g.clone());
+        XqueuedEnvHealthSnapshot {
+            configured: self.configured,
+            enabled: self.enabled,
+            disabled_reason: self.disabled_reason,
+            queue: self.queue.clone(),
+            published_ok: self.published_ok.load(Ordering::Relaxed),
+            published_failed: self.published_failed.load(Ordering::Relaxed),
+            dropped_full: self.dropped_full.load(Ordering::Relaxed),
+            in_flight: self.in_flight.load(Ordering::Acquire),
+            last_ok_at_ms: (last_ok > 0).then_some(last_ok),
+            last_error_at_ms: err.as_ref().map(|e| e.at_ms),
+            last_error_status: err.as_ref().and_then(|e| e.status),
+            last_error_code: err
+                .as_ref()
+                .map(|e| e.code.clone())
+                .filter(|s| !s.is_empty()),
+            last_error_reason: err
+                .as_ref()
+                .map(|e| e.reason.clone())
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+struct InFlightGuard(Arc<XqueuedEnvMetrics>);
+
+impl InFlightGuard {
+    fn new(metrics: Arc<XqueuedEnvMetrics>) -> Self {
+        metrics.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(metrics)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Read-only zero-I/O handle to xqueued inbound notification health metrics.
+/// Completely decoupled from `mpsc::Sender` so HTTP states never keep channels alive on shutdown.
+#[derive(Clone)]
+pub struct XqueuedHealthHandle {
+    state: Arc<XqueuedHealthState>,
+}
+
+struct XqueuedHealthState {
+    queue: String,
+    staging: Arc<XqueuedEnvMetrics>,
+    prod: Arc<XqueuedEnvMetrics>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct XqueuedEnvHealthSnapshot {
+    pub configured: bool,
+    pub enabled: bool,
+    pub disabled_reason: Option<&'static str>,
+    pub queue: String,
+    pub published_ok: u64,
+    pub published_failed: u64,
+    pub dropped_full: u64,
+    pub in_flight: usize,
+    pub last_ok_at_ms: Option<i64>,
+    pub last_error_at_ms: Option<i64>,
+    pub last_error_status: Option<u16>,
+    pub last_error_code: Option<String>,
+    pub last_error_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct XqueuedAllHealthSnapshot {
+    pub queue: String,
+    pub staging: XqueuedEnvHealthSnapshot,
+    pub prod: XqueuedEnvHealthSnapshot,
+}
+
+impl XqueuedHealthHandle {
+    pub fn unconfigured() -> Self {
+        let queue = "sftp-inbound".to_string();
+        Self {
+            state: Arc::new(XqueuedHealthState {
+                staging: XqueuedEnvMetrics::new(false, false, None, queue.clone()),
+                prod: XqueuedEnvMetrics::new(false, false, None, queue.clone()),
+                queue,
+            }),
+        }
+    }
+
+    pub fn snapshot_for_env(&self, runtime_env: &str) -> XqueuedEnvHealthSnapshot {
+        let env = runtime_env.trim();
+        if env.eq_ignore_ascii_case("prod")
+            || env.eq_ignore_ascii_case("prd")
+            || env.eq_ignore_ascii_case("production")
+        {
+            self.state.prod.snapshot()
+        } else {
+            self.state.staging.snapshot()
+        }
+    }
+
+    pub fn snapshot_all(&self) -> XqueuedAllHealthSnapshot {
+        XqueuedAllHealthSnapshot {
+            queue: self.state.queue.clone(),
+            staging: self.state.staging.snapshot(),
+            prod: self.state.prod.snapshot(),
+        }
+    }
 }
 
 #[derive(Clone)]
 struct XqueuedTarget {
     env_label: &'static str,
     url: String,
-    token: String,
+    token: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for XqueuedTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XqueuedTarget")
+            .field("env_label", &self.env_label)
+            .field("url", &sanitize_url_for_log(&self.url))
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,43 +275,149 @@ pub(crate) enum XqueuedFailureKind {
     Permanent,
 }
 
-/// Fail-open startup sanity check for `XQUEUED_{STAGING,PROD}_URL`.
-/// Returns a warning reason if the URL looks malformed, embeds credentials (`userinfo`),
-/// or uses the legacy regional subdomain (`https://<project-id>.<region>.queues.xsqld.dev`)
-/// instead of `https://<project-id>.queues.xsqld.dev`.
-pub fn inspect_xqueued_url_warning(raw_url: &str) -> Option<&'static str> {
-    let trimmed = raw_url.trim();
-    let parsed = match reqwest::Url::parse(trimmed) {
-        Ok(u) => u,
-        Err(_) => {
-            return Some("invalid xqueued URL format (expected https://<project-id>.queues.xsqld.dev)")
-        }
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Some("xqueued URL must not embed userinfo credentials (use XQUEUED_*_TOKEN header only)");
+/// Strictly validate a single ASCII identifier token for telemetry JSON output:
+/// returns `Some` only if the entire trimmed string is 1..=64 chars matching `[A-Za-z0-9_.-]`.
+/// Never strips/concatenates arbitrary upstream text (preventing secret or prose leakage).
+fn sanitize_telemetry_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
     }
-    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
-        return Some("xqueued URL missing host");
-    };
-    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
-    if parsed.scheme() != "https" && !(is_loopback && parsed.scheme() == "http") {
-        return Some("non-HTTPS xqueued URL configured (xqueued requires HTTPS)");
-    }
-    if (!parsed.path().is_empty() && parsed.path() != "/")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Some("xqueued URL should be origin-only without path/query (e.g. https://<project-id>.queues.xsqld.dev)");
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn log_xqueued_task_outcome(env_label: &'static str, outcome: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = outcome {
+        if e.is_panic() {
+            tracing::error!(
+                runtime_env = env_label,
+                error = %e,
+                "xqueued inbound notification task panicked"
+            );
+        }
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
+}
+
+/// Normalize an xqueued URL for cross-env collision detection (RFC 3986 lowercase scheme/host,
+/// strips FQDN trailing dot, strips default ports 443/80 and trailing `/`).
+/// Falls back to lowercase trimmed string without trailing `/` if unparseable.
+fn normalize_url_for_collision(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let scheme = parsed.scheme().to_ascii_lowercase();
+            let host_norm = host.to_ascii_lowercase();
+            let host_norm = host_norm.trim_end_matches('.');
+            let port_part = match (scheme.as_str(), parsed.port_or_known_default()) {
+                ("https", Some(443)) | ("http", Some(80)) | (_, None) => String::new(),
+                (_, Some(p)) => format!(":{p}"),
+            };
+            let path = parsed.path().trim_end_matches('/');
+            return if path.is_empty() {
+                format!("{scheme}://{host_norm}{port_part}")
+            } else {
+                format!("{scheme}://{host_norm}{port_part}{path}")
+            };
+        }
+    }
+    trimmed.to_ascii_lowercase().trim_end_matches('/').to_string()
+}
+
+/// Strict production URL validator for `XQUEUED_{STAGING,PROD}_URL`.
+/// - Production (`allow_loopback_http = false`): strict allowlist matching Xshipping:
+///   `https://<32-lowercase-hex>.queues.xsqld.dev` (optional single trailing `/` stripped),
+///   standard port 443 only, zero userinfo/path/query/fragment/trailing-dot/IP-literal/3rd-party host.
+/// - Local unit-test mock servers (`allow_loopback_http = true`): additionally allows
+///   `http(s)://127.0.0.1:<port>`, `http(s)://[::1]:<port>`, `http(s)://localhost:<port>`.
+pub fn validate_xqueued_url(
+    raw_url: &str,
+    allow_loopback_http: bool,
+) -> std::result::Result<String, &'static str> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty_url");
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "invalid_url_format")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("url_has_userinfo");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("url_has_query_or_fragment");
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err("url_has_path");
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return Err("missing_host");
+    };
+    let host = raw_host.to_ascii_lowercase();
+    if host.ends_with('.') {
+        return Err("url_trailing_dot");
+    }
+
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+    if allow_loopback_http && is_loopback {
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err("non_https_url");
+        }
+        return Ok(match parsed.port() {
+            Some(p) => format!("{}://{}:{}", parsed.scheme(), host, p),
+            None => format!("{}://{}", parsed.scheme(), host),
+        });
+    }
+
+    if parsed.scheme() != "https" {
+        return Err("non_https_url");
+    }
+    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() || is_loopback {
+        return Err("ip_literal_or_loopback_forbidden");
     }
     if host == "queues.xsqld.dev" || host == "queues.ln.xsqld.dev" {
-        return Some("bare xqueued host detected (returns 400 bad_host; use project URL https://<project-id>.queues.xsqld.dev)");
+        return Err("bare_xqueued_host");
     }
     if let Some(prefix) = host.strip_suffix(".queues.xsqld.dev") {
         if prefix.is_empty() || prefix.contains('.') {
-            return Some("legacy regional xqueued URL detected (remove regional segment like .eucentral. -> https://<project-id>.queues.xsqld.dev)");
+            return Err("legacy_regional_url");
         }
+        if prefix.len() != 32
+            || !prefix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("invalid_project_id");
+        }
+        if parsed.port_or_known_default() != Some(443) {
+            return Err("non_standard_port");
+        }
+        return Ok(format!("https://{host}"));
     }
-    None
+    if host == "xsqld.dev" || host.ends_with(".xsqld.dev") {
+        return Err("non_queue_xsqld_host");
+    }
+    Err("untrusted_xqueued_host")
+}
+
+/// Fail-open diagnostic wrapper around `validate_xqueued_url(..., false)`.
+#[cfg(test)]
+pub fn inspect_xqueued_url_warning(raw_url: &str) -> Option<&'static str> {
+    validate_xqueued_url(raw_url, false).err()
 }
 
 /// Sanitize a URL for safe logging: retain only `scheme://host[:port]` and strip any
@@ -242,152 +552,412 @@ fn build_xqueued_http_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-fn resolve_target(
+enum ResolvedEnvConfig {
+    Unconfigured,
+    Disabled { reason: &'static str },
+    Ready(XqueuedTarget),
+}
+
+fn resolve_env_config(
     env_label: &'static str,
     url_opt: Option<&str>,
     token_opt: Option<&str>,
-) -> Option<XqueuedTarget> {
+    queue_valid: bool,
+    allow_loopback_http: bool,
+) -> ResolvedEnvConfig {
     let url = url_opt.map(str::trim).filter(|s| !s.is_empty());
     let token = token_opt.map(str::trim).filter(|s| !s.is_empty());
     match (url, token) {
-        (Some(u), Some(t)) => {
-            if let Some(reason) = inspect_xqueued_url_warning(u) {
-                tracing::warn!(
-                    runtime_env = env_label,
-                    url = %sanitize_url_for_log(u),
-                    warning = reason,
-                    "xqueued URL startup check flagged a potential misconfiguration (continuing fail-open)"
-                );
+        (None, None) => ResolvedEnvConfig::Unconfigured,
+        (None, Some(_)) => {
+            tracing::error!(
+                runtime_env = env_label,
+                disabled_reason = "missing_url",
+                "xqueued token is set but URL is missing; disabling inbound notifications for this env"
+            );
+            ResolvedEnvConfig::Disabled {
+                reason: "missing_url",
             }
-            Some(XqueuedTarget {
-                env_label,
-                url: u.trim_end_matches('/').to_string(),
-                token: t.to_string(),
-            })
         }
         (Some(u), None) => {
-            tracing::warn!(
+            tracing::error!(
                 runtime_env = env_label,
                 url = %sanitize_url_for_log(u),
-                "xqueued URL is set but token is missing; inbound notifications disabled for this env"
+                disabled_reason = "missing_token",
+                "xqueued URL is set but token is missing; disabling inbound notifications for this env"
             );
-            None
+            ResolvedEnvConfig::Disabled {
+                reason: "missing_token",
+            }
         }
-        (None, Some(_)) => {
-            tracing::warn!(
-                runtime_env = env_label,
-                "xqueued token is set but URL is missing; inbound notifications disabled for this env"
-            );
-            None
+        (Some(u), Some(t)) => {
+            let normalized_url = match validate_xqueued_url(u, allow_loopback_http) {
+                Ok(valid) => valid,
+                Err(reason) => {
+                    tracing::error!(
+                        runtime_env = env_label,
+                        url = %sanitize_url_for_log(u),
+                        disabled_reason = reason,
+                        "invalid xqueued URL; disabling inbound notifications for this env (15m stale-files sweep will recover)"
+                    );
+                    return ResolvedEnvConfig::Disabled { reason };
+                }
+            };
+            if !queue_valid {
+                tracing::error!(
+                    runtime_env = env_label,
+                    disabled_reason = "invalid_queue_name",
+                    "XQUEUED_INBOUND_QUEUE violates xqueued naming rule (1..=63 [a-z0-9][a-z0-9_-]*); disabling inbound notifications for this env"
+                );
+                return ResolvedEnvConfig::Disabled {
+                    reason: "invalid_queue_name",
+                };
+            }
+            ResolvedEnvConfig::Ready(XqueuedTarget {
+                env_label,
+                url: normalized_url,
+                token: Zeroizing::new(t.to_string()),
+            })
         }
-        (None, None) => None,
     }
 }
 
-fn spawn_env_worker(
-    target: XqueuedTarget,
-    queue: Arc<String>,
+fn init_env_slot(
+    resolved: ResolvedEnvConfig,
+    queue_display: &str,
+    queue_arc: Arc<String>,
     op: Operator,
-) -> Option<mpsc::Sender<InboundNotifyJob>> {
-    let http = match build_xqueued_http_client() {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::error!(
-                runtime_env = target.env_label,
-                error = %e.without_url(),
-                "failed to build hardened xqueued HTTP client; disabling async notifications for this env (15m stale-files sweep will recover)"
-            );
-            return None;
-        }
-    };
-    let (tx, mut rx) = mpsc::channel::<InboundNotifyJob>(XQUEUED_NOTIFY_CHANNEL_CAP_PER_ENV);
-    let target = Arc::new(target);
-    let sem = Arc::new(Semaphore::new(XQUEUED_MAX_IN_FLIGHT_PER_ENV));
-
-    tokio::spawn(async move {
-        while let Some(job) = rx.recv().await {
-            // Acquire bounded concurrency permit before spawning so memory stays strictly capped
-            let Ok(permit) = sem.clone().acquire_owned().await else {
-                break;
+    draining_rx: watch::Receiver<bool>,
+) -> XqueuedEnvSlot {
+    match resolved {
+        ResolvedEnvConfig::Unconfigured => XqueuedEnvSlot {
+            tx: std::sync::Mutex::new(None),
+            worker_handle: tokio::sync::Mutex::new(None),
+            metrics: XqueuedEnvMetrics::new(false, false, None, queue_display.to_string()),
+        },
+        ResolvedEnvConfig::Disabled { reason } => XqueuedEnvSlot {
+            tx: std::sync::Mutex::new(None),
+            worker_handle: tokio::sync::Mutex::new(None),
+            metrics: XqueuedEnvMetrics::new(true, false, Some(reason), queue_display.to_string()),
+        },
+        ResolvedEnvConfig::Ready(target) => {
+            let http = match build_xqueued_http_client() {
+                Ok(client) => client,
+                Err(e) => {
+                    tracing::error!(
+                        runtime_env = target.env_label,
+                        error = %e.without_url(),
+                        disabled_reason = "http_client_init_failed",
+                        "failed to build hardened xqueued HTTP client; disabling async notifications for this env (15m stale-files sweep will recover)"
+                    );
+                    return XqueuedEnvSlot {
+                        tx: std::sync::Mutex::new(None),
+                        worker_handle: tokio::sync::Mutex::new(None),
+                        metrics: XqueuedEnvMetrics::new(
+                            true,
+                            false,
+                            Some("http_client_init_failed"),
+                            queue_display.to_string(),
+                        ),
+                    };
+                }
             };
-            let http = http.clone();
-            let target = target.clone();
-            let queue = queue.clone();
-            let op = op.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                // Yield so the caller's SFTP OK / FTP 226 response flushes first (O1)
-                tokio::task::yield_now().await;
-                dispatch_xqueued_inbound_notification(&http, &target, &queue, &op, &job).await;
-            });
-        }
-    });
+            let metrics = XqueuedEnvMetrics::new(true, true, None, queue_display.to_string());
+            let (tx, mut rx) = mpsc::channel::<InboundNotifyJob>(XQUEUED_NOTIFY_CHANNEL_CAP_PER_ENV);
+            let target = Arc::new(target);
+            let metrics_c = metrics.clone();
 
-    Some(tx)
+            let worker_handle = tokio::spawn(async move {
+                let mut join_set = tokio::task::JoinSet::new();
+                let mut rx_closed = false;
+
+                loop {
+                    // Continuously reap finished tasks so JoinSet never accumulates handles
+                    while let Some(outcome) = join_set.try_join_next() {
+                        log_xqueued_task_outcome(target.env_label, outcome);
+                    }
+                    if rx_closed && join_set.is_empty() {
+                        break;
+                    }
+                    tokio::select! {
+                        maybe_job = rx.recv(), if !rx_closed && join_set.len() < XQUEUED_MAX_IN_FLIGHT_PER_ENV => {
+                            match maybe_job {
+                                Some(job) => {
+                                    let http = http.clone();
+                                    let target = target.clone();
+                                    let queue = queue_arc.clone();
+                                    let op = op.clone();
+                                    let metrics = metrics_c.clone();
+                                    let draining_rx = draining_rx.clone();
+                                    join_set.spawn(async move {
+                                        let _in_flight = InFlightGuard::new(metrics.clone());
+                                        // Yield so the caller's SFTP OK / FTP 226 response flushes first (O1)
+                                        tokio::task::yield_now().await;
+                                        dispatch_xqueued_inbound_notification(
+                                            &http,
+                                            &target,
+                                            &queue,
+                                            &op,
+                                            &job,
+                                            &metrics,
+                                            &draining_rx,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                None => {
+                                    rx_closed = true;
+                                }
+                            }
+                        }
+                        Some(outcome) = join_set.join_next(), if !join_set.is_empty() => {
+                            log_xqueued_task_outcome(target.env_label, outcome);
+                        }
+                    }
+                }
+            });
+
+            XqueuedEnvSlot {
+                tx: std::sync::Mutex::new(Some(tx)),
+                worker_handle: tokio::sync::Mutex::new(Some(worker_handle)),
+                metrics,
+            }
+        }
+    }
 }
 
 impl XqueuedInboundNotifier {
-    pub fn spawn(cfg: &XshippingConfig, op: Operator) -> Option<Self> {
-        let staging = resolve_target(
-            "staging",
-            cfg.xqueued_staging_url.as_deref(),
-            cfg.xqueued_staging_token.as_deref(),
-        );
-        let prod = resolve_target(
-            "prod",
-            cfg.xqueued_prod_url.as_deref(),
-            cfg.xqueued_prod_token.as_deref(),
-        );
-        if staging.is_none() && prod.is_none() {
-            return None;
-        }
-        let queue_raw = cfg.xqueued_inbound_queue.trim();
-        let queue = if queue_raw.is_empty() {
-            "sftp-inbound".to_string()
-        } else {
-            if !is_valid_xqueued_name(queue_raw) {
-                tracing::warn!(
-                    queue = %queue_raw,
-                    "XQUEUED_INBOUND_QUEUE does not match xqueued naming rule (1..=63 [a-z0-9][a-z0-9_-]*; continuing fail-open)"
+    /// Spawn xqueued inbound notification workers for configured environments.
+    /// - **Fail-Closed cross-env collision**: returns `Err` if both staging and prod have
+    ///   identical normalized URLs or identical tokens (checked BEFORE any per-env degradation).
+    /// - **Per-env graceful degradation**: invalid single-env URL/token/queue disables only that
+    ///   env's publisher, logs `ERROR`, and preserves `disabled_reason` in `health_handle()`.
+    pub fn spawn(cfg: &XshippingConfig, op: Operator) -> anyhow::Result<Self> {
+        Self::spawn_with_options(cfg, op, false)
+    }
+
+    pub(crate) fn spawn_with_options(
+        cfg: &XshippingConfig,
+        op: Operator,
+        allow_loopback_http: bool,
+    ) -> anyhow::Result<Self> {
+        let stg_url = cfg
+            .xqueued_staging_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let stg_tok = cfg
+            .xqueued_staging_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prd_url = cfg
+            .xqueued_prod_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prd_tok = cfg
+            .xqueued_prod_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Hard startup assertion BEFORE any per-env degradation: staging & prod xqueued must be strictly disjoint
+        if let (Some(st), Some(pt)) = (stg_tok, prd_tok) {
+            if constant_time_str_eq(st, pt) {
+                anyhow::bail!(
+                    "FATAL SECURITY VIOLATION: XQUEUED_STAGING_TOKEN and XQUEUED_PROD_TOKEN must be strictly distinct"
                 );
             }
-            queue_raw.to_string()
-        };
-        let queue = Arc::new(queue);
-
-        let staging_tx = staging.and_then(|t| spawn_env_worker(t, queue.clone(), op.clone()));
-        let prod_tx = prod.and_then(|t| spawn_env_worker(t, queue, op));
-        if staging_tx.is_none() && prod_tx.is_none() {
-            return None;
+        }
+        if let (Some(su), Some(pu)) = (stg_url, prd_url) {
+            if normalize_url_for_collision(su) == normalize_url_for_collision(pu) {
+                anyhow::bail!(
+                    "FATAL SECURITY VIOLATION: XQUEUED_STAGING_URL and XQUEUED_PROD_URL must point to distinct xqueued projects"
+                );
+            }
         }
 
-        Some(Self {
-            staging_tx,
-            prod_tx,
+        let queue_raw = cfg.xqueued_inbound_queue.trim();
+        let (queue_display, queue_valid) = if queue_raw.is_empty() {
+            ("sftp-inbound".to_string(), true)
+        } else if is_valid_xqueued_name(queue_raw) {
+            (queue_raw.to_string(), true)
+        } else {
+            // Never reflect arbitrary invalid XQUEUED_INBOUND_QUEUE text into telemetry JSON
+            // (protects against accidental token/URL paste leaking across envs).
+            ("<invalid>".to_string(), false)
+        };
+        let queue_arc = Arc::new(queue_display.clone());
+
+        let (draining_tx, draining_rx) = watch::channel(false);
+
+        let stg_resolved = resolve_env_config(
+            "staging",
+            stg_url,
+            stg_tok,
+            queue_valid,
+            allow_loopback_http,
+        );
+        let prd_resolved = resolve_env_config(
+            "prod",
+            prd_url,
+            prd_tok,
+            queue_valid,
+            allow_loopback_http,
+        );
+
+        let staging = init_env_slot(
+            stg_resolved,
+            &queue_display,
+            queue_arc.clone(),
+            op.clone(),
+            draining_rx.clone(),
+        );
+        let prod = init_env_slot(
+            prd_resolved,
+            &queue_display,
+            queue_arc,
+            op,
+            draining_rx,
+        );
+
+        let health = XqueuedHealthHandle {
+            state: Arc::new(XqueuedHealthState {
+                queue: queue_display,
+                staging: staging.metrics.clone(),
+                prod: prod.metrics.clone(),
+            }),
+        };
+
+        Ok(Self {
+            inner: Arc::new(XqueuedNotifierInner {
+                staging,
+                prod,
+                draining_tx,
+                health,
+            }),
         })
     }
 
+    pub fn health_handle(&self) -> XqueuedHealthHandle {
+        self.inner.health.clone()
+    }
+
     pub fn try_enqueue(&self, job: InboundNotifyJob) {
-        let tx = match job.runtime_env.as_str() {
-            "staging" => self.staging_tx.as_ref(),
-            "prod" => self.prod_tx.as_ref(),
-            _ => None,
+        let slot = match job.runtime_env.as_str() {
+            "staging" => &self.inner.staging,
+            "prod" => &self.inner.prod,
+            _ => {
+                tracing::debug!(
+                    runtime_env = %job.runtime_env,
+                    binding_id = %job.binding_id,
+                    "unknown runtime_env for xqueued notification; skipping"
+                );
+                return;
+            }
         };
-        let Some(tx) = tx else {
+        let Ok(guard) = slot.tx.lock() else {
+            return;
+        };
+        let Some(ref tx) = *guard else {
             tracing::debug!(
                 runtime_env = %job.runtime_env,
                 binding_id = %job.binding_id,
-                "xqueued target not configured for runtime_env; skipping push (stale-files sweep will recover)"
+                "xqueued target disabled, unconfigured, or draining; skipping push (stale-files sweep will recover)"
             );
             return;
         };
-        if let Err(e) = tx.try_send(job) {
-            tracing::warn!(
-                error = %e,
-                "xqueued inbound notification channel full or closed; dropping (15m sweep will recover)"
-            );
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                slot.metrics.dropped_full.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    "xqueued inbound notification channel full; dropping (15m sweep will recover)"
+                );
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!(
+                    "xqueued inbound notification channel closed during shutdown (15m sweep will recover)"
+                );
+            }
         }
     }
+
+    /// Close both env channels, signal workers to skip retry backoff sleeps, and drain
+    /// buffered/in-flight notifications concurrently within `max_wait`.
+    pub async fn drain(&self, max_wait: Duration) {
+        let _ = self.inner.draining_tx.send(true);
+
+        // Immediately drop the single shared Sender for each env so `rx.recv()` closes cleanly
+        if let Ok(mut g) = self.inner.staging.tx.lock() {
+            let _ = g.take();
+        }
+        if let Ok(mut g) = self.inner.prod.tx.lock() {
+            let _ = g.take();
+        }
+
+        let mut stg_handle = self.inner.staging.worker_handle.lock().await.take();
+        let mut prd_handle = self.inner.prod.worker_handle.lock().await.take();
+        if stg_handle.is_none() && prd_handle.is_none() {
+            return;
+        }
+
+        if max_wait.is_zero() {
+            abort_and_settle_workers(stg_handle.take(), prd_handle.take()).await;
+            return;
+        }
+
+        let drain_fut = async {
+            let stg_fut = async {
+                if let Some(h) = stg_handle.as_mut() {
+                    let _ = h.await;
+                }
+            };
+            let prd_fut = async {
+                if let Some(h) = prd_handle.as_mut() {
+                    let _ = h.await;
+                }
+            };
+            tokio::join!(stg_fut, prd_fut);
+        };
+
+        if tokio::time::timeout(max_wait, drain_fut).await.is_err() {
+            tracing::warn!(
+                wait_ms = max_wait.as_millis() as u64,
+                "xqueued shutdown drain window elapsed; aborting remaining notification tasks"
+            );
+            abort_and_settle_workers(stg_handle.take(), prd_handle.take()).await;
+        } else {
+            tracing::info!("xqueued inbound notification workers drained cleanly");
+        }
+    }
+}
+
+async fn abort_and_settle_workers(
+    stg_handle: Option<tokio::task::JoinHandle<()>>,
+    prd_handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(ref h) = stg_handle {
+        h.abort();
+    }
+    if let Some(ref h) = prd_handle {
+        h.abort();
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        let s = async {
+            if let Some(h) = stg_handle {
+                let _ = h.await;
+            }
+        };
+        let p = async {
+            if let Some(h) = prd_handle {
+                let _ = h.await;
+            }
+        };
+        tokio::join!(s, p);
+    })
+    .await;
 }
 
 async fn drain_capped_body(mut resp: reqwest::Response, max_bytes: usize) {
@@ -430,12 +1000,32 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     out
 }
 
+async fn sleep_or_drain(delay: Duration, draining_rx: &watch::Receiver<bool>) -> bool {
+    if *draining_rx.borrow() {
+        return true;
+    }
+    let mut rx = draining_rx.clone();
+    tokio::select! {
+        biased;
+        _ = async {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
 async fn dispatch_xqueued_inbound_notification(
     http: &reqwest::Client,
     target: &XqueuedTarget,
     queue: &str,
     op: &Operator,
     job: &InboundNotifyJob,
+    metrics: &XqueuedEnvMetrics,
+    draining_rx: &watch::Receiver<bool>,
 ) {
     // Stat once so all retries reuse the exact same payload and deterministic dedup_id
     let real_etag: Option<String> =
@@ -450,7 +1040,7 @@ async fn dispatch_xqueued_inbound_notification(
         let send_res = tokio::time::timeout(
             XQUEUED_ATTEMPT_TIMEOUT,
             http.post(&url)
-                .bearer_auth(&target.token)
+                .bearer_auth(target.token.as_str())
                 .header("accept", "application/json")
                 .json(&payload)
                 .send(),
@@ -461,8 +1051,20 @@ async fn dispatch_xqueued_inbound_notification(
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 let is_builder = e.is_builder();
+                let is_timeout = e.is_timeout();
+                let is_connect = e.is_connect();
                 let safe_err = e.without_url();
+                let synth_code = if is_builder {
+                    "request_build_error"
+                } else if is_timeout {
+                    "request_timeout"
+                } else if is_connect {
+                    "connect_error"
+                } else {
+                    "transport_error"
+                };
                 if is_builder {
+                    metrics.record_terminal_failure(None, synth_code, "permanent");
                     tracing::error!(
                         runtime_env = target.env_label,
                         binding_id = %job.binding_id,
@@ -473,7 +1075,7 @@ async fn dispatch_xqueued_inbound_notification(
                     );
                     return;
                 }
-                if attempt < XQUEUED_MAX_ATTEMPTS {
+                if attempt < XQUEUED_MAX_ATTEMPTS && !*draining_rx.borrow() {
                     let delay = jittered_backoff(attempt - 1);
                     tracing::warn!(
                         runtime_env = target.env_label,
@@ -485,9 +1087,25 @@ async fn dispatch_xqueued_inbound_notification(
                         error = %safe_err,
                         "xqueued publish transport error; retrying with same dedup_id"
                     );
-                    tokio::time::sleep(delay).await;
-                    continue;
+                    if !sleep_or_drain(delay, draining_rx).await {
+                        continue;
+                    }
+                    tracing::warn!(
+                        runtime_env = target.env_label,
+                        binding_id = %job.binding_id,
+                        key = %job.key,
+                        attempt,
+                        "xqueued transport retry cancelled by shutdown drain (15m stale-files sweep will recover)"
+                    );
+                    metrics.record_terminal_failure(None, synth_code, "shutdown_draining");
+                    return;
                 }
+                let reason = if *draining_rx.borrow() {
+                    "shutdown_draining"
+                } else {
+                    "retries_exhausted"
+                };
+                metrics.record_terminal_failure(None, synth_code, reason);
                 tracing::warn!(
                     runtime_env = target.env_label,
                     binding_id = %job.binding_id,
@@ -499,7 +1117,7 @@ async fn dispatch_xqueued_inbound_notification(
                 return;
             }
             Err(_) => {
-                if attempt < XQUEUED_MAX_ATTEMPTS {
+                if attempt < XQUEUED_MAX_ATTEMPTS && !*draining_rx.borrow() {
                     let delay = jittered_backoff(attempt - 1);
                     tracing::warn!(
                         runtime_env = target.env_label,
@@ -510,9 +1128,25 @@ async fn dispatch_xqueued_inbound_notification(
                         retry_in_ms = delay.as_millis() as u64,
                         "xqueued publish timed out; retrying with same dedup_id"
                     );
-                    tokio::time::sleep(delay).await;
-                    continue;
+                    if !sleep_or_drain(delay, draining_rx).await {
+                        continue;
+                    }
+                    tracing::warn!(
+                        runtime_env = target.env_label,
+                        binding_id = %job.binding_id,
+                        key = %job.key,
+                        attempt,
+                        "xqueued timeout retry cancelled by shutdown drain (15m stale-files sweep will recover)"
+                    );
+                    metrics.record_terminal_failure(None, "request_timeout", "shutdown_draining");
+                    return;
                 }
+                let reason = if *draining_rx.borrow() {
+                    "shutdown_draining"
+                } else {
+                    "retries_exhausted"
+                };
+                metrics.record_terminal_failure(None, "request_timeout", reason);
                 tracing::warn!(
                     runtime_env = target.env_label,
                     binding_id = %job.binding_id,
@@ -528,6 +1162,7 @@ async fn dispatch_xqueued_inbound_notification(
         if status.is_success() {
             // Drain small HTTP/1.1 JSON response body to EOF so hyper returns the connection to the keep-alive pool
             drain_capped_body(resp, XQUEUED_ERROR_BODY_MAX_BYTES).await;
+            metrics.record_ok();
             return;
         }
 
@@ -539,16 +1174,19 @@ async fn dispatch_xqueued_inbound_notification(
         let body = read_capped_body(resp, XQUEUED_ERROR_BODY_MAX_BYTES).await;
         let err_info = parse_xqueued_error_body(&body);
         let failure_kind = classify_xqueued_http_failure(status, &err_info);
+        let err_code = err_info.code.as_deref().unwrap_or("http_error");
+        let err_reason = err_info.reason.as_deref().unwrap_or("");
 
         match failure_kind {
             XqueuedFailureKind::Permanent => {
+                metrics.record_terminal_failure(Some(status.as_u16()), err_code, err_reason);
                 tracing::error!(
                     runtime_env = target.env_label,
                     binding_id = %job.binding_id,
                     key = %job.key,
                     status = status.as_u16(),
                     error_code = err_info.code.as_deref().unwrap_or("unknown"),
-                    error_reason = err_info.reason.as_deref().unwrap_or(""),
+                    error_reason = err_reason,
                     error_field = err_info.field.as_deref().unwrap_or(""),
                     request_id = err_info.request_id.as_deref().unwrap_or(""),
                     error_message = err_info.message.as_deref().unwrap_or(""),
@@ -558,7 +1196,7 @@ async fn dispatch_xqueued_inbound_notification(
                 return;
             }
             XqueuedFailureKind::Retryable => {
-                if attempt < XQUEUED_MAX_ATTEMPTS {
+                if attempt < XQUEUED_MAX_ATTEMPTS && !*draining_rx.borrow() {
                     let delay = retry_after.unwrap_or_else(|| jittered_backoff(attempt - 1));
                     tracing::warn!(
                         runtime_env = target.env_label,
@@ -568,14 +1206,46 @@ async fn dispatch_xqueued_inbound_notification(
                         max_attempts = XQUEUED_MAX_ATTEMPTS,
                         status = status.as_u16(),
                         error_code = err_info.code.as_deref().unwrap_or("unknown"),
-                        error_reason = err_info.reason.as_deref().unwrap_or(""),
+                        error_reason = err_reason,
                         request_id = err_info.request_id.as_deref().unwrap_or(""),
                         retry_in_ms = delay.as_millis() as u64,
                         "xqueued publish transient failure; retrying with same dedup_id"
                     );
-                    tokio::time::sleep(delay).await;
-                    continue;
+                    if !sleep_or_drain(delay, draining_rx).await {
+                        continue;
+                    }
+                    tracing::warn!(
+                        runtime_env = target.env_label,
+                        binding_id = %job.binding_id,
+                        key = %job.key,
+                        attempt,
+                        status = status.as_u16(),
+                        "xqueued HTTP retry cancelled by shutdown drain (15m stale-files sweep will recover)"
+                    );
+                    metrics.record_terminal_failure(
+                        Some(status.as_u16()),
+                        err_code,
+                        if err_reason.is_empty() {
+                            "shutdown_draining"
+                        } else {
+                            err_reason
+                        },
+                    );
+                    return;
                 }
+                metrics.record_terminal_failure(
+                    Some(status.as_u16()),
+                    err_code,
+                    if err_reason.is_empty() {
+                        if *draining_rx.borrow() {
+                            "shutdown_draining"
+                        } else {
+                            "retries_exhausted"
+                        }
+                    } else {
+                        err_reason
+                    },
+                );
                 tracing::warn!(
                     runtime_env = target.env_label,
                     binding_id = %job.binding_id,
@@ -583,7 +1253,7 @@ async fn dispatch_xqueued_inbound_notification(
                     attempt,
                     status = status.as_u16(),
                     error_code = err_info.code.as_deref().unwrap_or("unknown"),
-                    error_reason = err_info.reason.as_deref().unwrap_or(""),
+                    error_reason = err_reason,
                     request_id = err_info.request_id.as_deref().unwrap_or(""),
                     body_preview = %truncate_preview(&body, XQUEUED_ERROR_BODY_LOG_CHARS),
                     "async xqueued inbound notification failed after retries (15m stale-files sweep will recover)"
@@ -771,7 +1441,6 @@ impl VirtualFs {
             return;
         }
         let filename = key.rsplit('/').next().unwrap_or(&key).to_string();
-        let notifier = notifier.clone();
         let job = InboundNotifyJob {
             runtime_env,
             api_env,
@@ -781,10 +1450,9 @@ impl VirtualFs {
             s3_key: s3_key.to_string(),
             size_bytes,
         };
-        // Spawn enqueue so caller returns SFTP OK / FTP 226 without awaiting xqueued
-        tokio::spawn(async move {
-            notifier.try_enqueue(job);
-        });
+        // Non-blocking O(1) channel enqueue (synchronous happens-before SFTP OK / FTP 226;
+        // worker yields before HTTP send so the protocol reply flushes first without shutdown races).
+        notifier.try_enqueue(job);
     }
 
     pub fn db(&self) -> &XsqldClient {
@@ -1391,9 +2059,9 @@ mod tests {
             xqueued_staging_token: Some("xq_stg_token_123456".into()),
             ..Default::default()
         };
-        let notifier = XqueuedInboundNotifier::spawn(&xs_cfg, op.clone());
+        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op.clone(), true).unwrap();
         let delivery_notify = Arc::new(Notify::new());
-        let vfs = VirtualFs::new(op, db, delivery_notify).with_xqueued_notifier(notifier);
+        let vfs = VirtualFs::new(op, db, delivery_notify).with_xqueued_notifier(Some(notifier));
 
         let managed_user = UserAccount {
             id: "u-xs".into(),
@@ -1512,51 +2180,132 @@ mod tests {
 
     #[test]
     fn test_xqueued_url_and_queue_name_validation() {
-        // New no-region project URL & local loopback test URL -> ok
+        // Production allowlist (`allow_loopback_http = false`): strict region-less 32-hex project URL
         assert_eq!(
-            inspect_xqueued_url_warning("https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev"),
-            None
+            validate_xqueued_url(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev",
+                false
+            ),
+            Ok("https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".to_string())
+        );
+        // Optional single trailing slash & explicit :443 & uppercase host normalize cleanly
+        assert_eq!(
+            validate_xqueued_url(
+                "HTTPS://01A26047B84479899E3D02FD6F5B849F.QUEUES.XSQLD.DEV:443/",
+                false
+            ),
+            Ok("https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".to_string())
+        );
+
+        // Production MUST reject loopback & IP literals (no #[cfg(test)] bypass!)
+        assert_eq!(
+            validate_xqueued_url("http://127.0.0.1:18080", false),
+            Err("non_https_url")
         );
         assert_eq!(
-            inspect_xqueued_url_warning("https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev/"),
+            validate_xqueued_url("https://127.0.0.1:443", false),
+            Err("ip_literal_or_loopback_forbidden")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://localhost", false),
+            Err("ip_literal_or_loopback_forbidden")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://[::1]", false),
+            Err("ip_literal_or_loopback_forbidden")
+        );
+        // Explicit loopback test mode allows local mock servers
+        assert_eq!(
+            validate_xqueued_url("http://127.0.0.1:18080", true),
+            Ok("http://127.0.0.1:18080".to_string())
+        );
+
+        // Legacy regional URL, bare host, non-queue xsqld.dev, untrusted 3rd-party host
+        assert_eq!(
+            validate_xqueued_url(
+                "https://01a2521731ee7f76bf5613554d423dd0.eucentral.queues.xsqld.dev",
+                false
+            ),
+            Err("legacy_regional_url")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://queues.xsqld.dev", false),
+            Err("bare_xqueued_host")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://queues.ln.xsqld.dev", false),
+            Err("bare_xqueued_host")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://01a26047b84479899e3d02fd6f5b849f.xsqld.dev", false),
+            Err("non_queue_xsqld_host")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://console.xsqld.dev", false),
+            Err("non_queue_xsqld_host")
+        );
+        assert_eq!(
+            validate_xqueued_url("https://evil.example.com", false),
+            Err("untrusted_xqueued_host")
+        );
+
+        // Non-32-hex project id, non-443 port, trailing dot, non-HTTPS, userinfo, path, double slash
+        assert_eq!(
+            validate_xqueued_url("https://shortid.queues.xsqld.dev", false),
+            Err("invalid_project_id")
+        );
+        assert_eq!(
+            validate_xqueued_url(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev:8443",
+                false
+            ),
+            Err("non_standard_port")
+        );
+        assert_eq!(
+            validate_xqueued_url(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev.",
+                false
+            ),
+            Err("url_trailing_dot")
+        );
+        assert_eq!(
+            validate_xqueued_url(
+                "http://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev",
+                false
+            ),
+            Err("non_https_url")
+        );
+        assert_eq!(
+            validate_xqueued_url("ftp://127.0.0.1:8080", true),
+            Err("non_https_url")
+        );
+        assert_eq!(
+            validate_xqueued_url(
+                "https://user:secret_pass@01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev",
+                false
+            ),
+            Err("url_has_userinfo")
+        );
+        assert_eq!(
+            validate_xqueued_url(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev/v1",
+                false
+            ),
+            Err("url_has_path")
+        );
+        assert_eq!(
+            validate_xqueued_url(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev//",
+                false
+            ),
+            Err("url_has_path")
+        );
+        assert_eq!(
+            inspect_xqueued_url_warning(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev"
+            ),
             None
         );
-        assert_eq!(inspect_xqueued_url_warning("http://127.0.0.1:18080"), None);
-
-        // Legacy regional URL -> flagged
-        let legacy_warn = inspect_xqueued_url_warning(
-            "https://01a2521731ee7f76bf5613554d423dd0.eucentral.queues.xsqld.dev",
-        )
-        .expect("legacy regional URL must warn");
-        assert!(legacy_warn.contains("legacy regional"));
-
-        // Bare host -> flagged
-        assert!(inspect_xqueued_url_warning("https://queues.xsqld.dev")
-            .unwrap()
-            .contains("bare xqueued host"));
-        assert!(inspect_xqueued_url_warning("https://queues.ln.xsqld.dev")
-            .unwrap()
-            .contains("bare xqueued host"));
-
-        // Non-HTTPS remote URL, non-HTTP loopback scheme, userinfo creds, or unexpected path -> flagged
-        assert!(inspect_xqueued_url_warning(
-            "http://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev"
-        )
-        .unwrap()
-        .contains("non-HTTPS"));
-        assert!(inspect_xqueued_url_warning("ftp://127.0.0.1:8080")
-            .unwrap()
-            .contains("non-HTTPS"));
-        assert!(inspect_xqueued_url_warning(
-            "https://user:secret_pass@01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev"
-        )
-        .unwrap()
-        .contains("userinfo"));
-        assert!(inspect_xqueued_url_warning(
-            "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev/v1"
-        )
-        .unwrap()
-        .contains("origin-only"));
 
         // Sanitized URL for logs must strip userinfo, path, query, fragment
         assert_eq!(
@@ -1706,7 +2455,7 @@ mod tests {
             xqueued_staging_token: Some("xq_stg_tok".into()),
             ..Default::default()
         };
-        let notifier = XqueuedInboundNotifier::spawn(&xs_cfg, op).unwrap();
+        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op, true).unwrap();
         notifier.try_enqueue(InboundNotifyJob {
             runtime_env: "staging".into(),
             api_env: "test".into(),
@@ -1723,11 +2472,20 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        notifier.drain(Duration::from_secs(2)).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         let ids = dedup_ids.lock().unwrap();
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[0], ids[1]);
         assert_eq!(ids[1], ids[2]);
+
+        // Retry intermediate failures MUST NOT pollute published_failed when final attempt succeeds!
+        let snap = notifier.health_handle().snapshot_for_env("staging");
+        assert_eq!(snap.published_ok, 1);
+        assert_eq!(snap.published_failed, 0);
+        assert_eq!(snap.in_flight, 0);
+        assert!(snap.last_ok_at_ms.is_some());
+        assert!(snap.last_error_at_ms.is_none());
 
         srv.abort();
     }
@@ -1793,7 +2551,7 @@ mod tests {
             xqueued_prod_token: Some("tok_p".into()),
             ..Default::default()
         };
-        let notifier = XqueuedInboundNotifier::spawn(&xs_cfg, op).unwrap();
+        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op, true).unwrap();
         notifier.try_enqueue(InboundNotifyJob {
             runtime_env: "staging".into(),
             api_env: "test".into(),
@@ -1814,11 +2572,23 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(600)).await;
+        notifier.drain(Duration::from_secs(2)).await;
         assert_eq!(stg_hits.load(Ordering::SeqCst), 1, "400 bad_host must not retry");
         assert_eq!(
             prd_hits.load(Ordering::SeqCst),
             1,
             "503 schema_version must not retry"
+        );
+        let all_health = notifier.health_handle().snapshot_all();
+        assert_eq!(all_health.staging.published_failed, 1);
+        assert_eq!(all_health.staging.last_error_status, Some(400));
+        assert_eq!(all_health.staging.last_error_code.as_deref(), Some("bad_host"));
+        assert_eq!(all_health.prod.published_failed, 1);
+        assert_eq!(all_health.prod.last_error_status, Some(503));
+        assert_eq!(all_health.prod.last_error_code.as_deref(), Some("unavailable"));
+        assert_eq!(
+            all_health.prod.last_error_reason.as_deref(),
+            Some("schema_version")
         );
 
         s1.abort();
@@ -1885,7 +2655,7 @@ mod tests {
             xqueued_prod_token: Some("tok_p".into()),
             ..Default::default()
         };
-        let notifier = XqueuedInboundNotifier::spawn(&xs_cfg, op).unwrap();
+        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op, true).unwrap();
 
         // Saturate ALL staging worker permits (4 in-flight + 1 queued) before enqueuing prod
         for i in 0..=XQUEUED_MAX_IN_FLIGHT_PER_ENV {
@@ -1973,5 +2743,352 @@ mod tests {
             .with_timezone(&Utc);
         let parsed_past = parse_retry_after("Mon, 14 Dec 2026 00:00:02 GMT", now_past).unwrap();
         assert_eq!(parsed_past, XQUEUED_RETRY_AFTER_MIN);
+    }
+
+    #[tokio::test]
+    async fn test_xqueued_cross_env_collision_fails_closed_before_per_env_degradation() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+
+        // 1. Token collision MUST fail closed even when staging URL is invalid or missing!
+        let cfg_tok = XshippingConfig {
+            xqueued_staging_url: Some("https://invalid-legacy.eucentral.queues.xsqld.dev".into()),
+            xqueued_staging_token: Some("shared_secret_token_xyz".into()),
+            xqueued_prod_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            xqueued_prod_token: Some("shared_secret_token_xyz".into()),
+            ..Default::default()
+        };
+        assert!(
+            XqueuedInboundNotifier::spawn(&cfg_tok, op.clone()).is_err(),
+            "identical staging/prod tokens must fail closed before per-env degradation"
+        );
+
+        let cfg_tok_missing_url = XshippingConfig {
+            xqueued_staging_url: None,
+            xqueued_staging_token: Some("shared_secret_token_xyz".into()),
+            xqueued_prod_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            xqueued_prod_token: Some("shared_secret_token_xyz".into()),
+            ..Default::default()
+        };
+        assert!(XqueuedInboundNotifier::spawn(&cfg_tok_missing_url, op.clone()).is_err());
+
+        // 2. Normalized URL collision (case + :443 + trailing slash) MUST fail closed
+        let cfg_url = XshippingConfig {
+            xqueued_staging_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            xqueued_staging_token: Some("tok_staging_unique".into()),
+            xqueued_prod_url: Some(
+                "HTTPS://01A26047B84479899E3D02FD6F5B849F.QUEUES.XSQLD.DEV:443/".into(),
+            ),
+            xqueued_prod_token: Some("tok_prod_unique".into()),
+            ..Default::default()
+        };
+        assert!(
+            XqueuedInboundNotifier::spawn(&cfg_url, op).is_err(),
+            "equivalent staging/prod URLs must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_xqueued_single_env_invalid_preserves_disabled_reason_and_priority() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+
+        // Single-env staging with legacy URL + invalid queue -> invalid_url wins over invalid_queue_name,
+        // and prod remains unconfigured (configured=false, disabled_reason=None).
+        let cfg = XshippingConfig {
+            xqueued_staging_url: Some(
+                "https://01a2521731ee7f76bf5613554d423dd0.eucentral.queues.xsqld.dev".into(),
+            ),
+            xqueued_staging_token: Some("tok_stg".into()),
+            xqueued_inbound_queue: "Bad Queue!".into(),
+            ..Default::default()
+        };
+        let notifier = XqueuedInboundNotifier::spawn(&cfg, op.clone()).unwrap();
+        let all = notifier.health_handle().snapshot_all();
+        assert!(all.staging.configured);
+        assert!(!all.staging.enabled);
+        assert_eq!(all.staging.disabled_reason, Some("legacy_regional_url"));
+        assert!(!all.prod.configured);
+        assert!(!all.prod.enabled);
+        assert_eq!(all.prod.disabled_reason, None);
+
+        // Valid URL + invalid queue containing secret-like string -> disabled_reason = invalid_queue_name
+        // and queue display MUST be strictly "<invalid>" (never reflecting any bytes of raw queue string!)
+        let cfg_q = XshippingConfig {
+            xqueued_staging_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            xqueued_staging_token: Some("tok_stg".into()),
+            xqueued_inbound_queue: "https://user:super_secret_paste@evil.example/q".into(),
+            ..Default::default()
+        };
+        let n_q = XqueuedInboundNotifier::spawn(&cfg_q, op.clone()).unwrap();
+        let all_q = n_q.health_handle().snapshot_all();
+        assert_eq!(all_q.queue, "<invalid>");
+        assert_eq!(all_q.staging.queue, "<invalid>");
+        assert_eq!(all_q.prod.queue, "<invalid>");
+        assert!(all_q.staging.configured);
+        assert!(!all_q.staging.enabled);
+        assert_eq!(all_q.staging.disabled_reason, Some("invalid_queue_name"));
+
+        // Missing token -> missing_token
+        let cfg_mt = XshippingConfig {
+            xqueued_prod_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            ..Default::default()
+        };
+        let n_mt = XqueuedInboundNotifier::spawn(&cfg_mt, op).unwrap();
+        let prd_mt = n_mt.health_handle().snapshot_for_env("production");
+        assert!(prd_mt.configured);
+        assert!(!prd_mt.enabled);
+        assert_eq!(prd_mt.disabled_reason, Some("missing_token"));
+    }
+
+    #[test]
+    fn test_xqueued_target_debug_redacts_token_and_config_zeroize() {
+        let target = XqueuedTarget {
+            env_label: "staging",
+            url: "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            token: Zeroizing::new("super_secret_token_999".into()),
+        };
+        let dbg = format!("{target:?}");
+        assert!(!dbg.contains("super_secret_token_999"));
+        assert!(dbg.contains("<redacted>"));
+
+        let mut cfg = XshippingConfig {
+            staging_token: Some("stg_secret".into()),
+            staging_token_next: Some("stg_next_secret".into()),
+            prod_token: Some("prd_secret".into()),
+            prod_token_next: Some("prd_next_secret".into()),
+            xqueued_staging_token: Some("xq_stg_secret".into()),
+            xqueued_prod_token: Some("xq_prd_secret".into()),
+            ..Default::default()
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        for leak in [
+            "stg_secret",
+            "stg_next_secret",
+            "prd_secret",
+            "prd_next_secret",
+            "xq_stg_secret",
+            "xq_prd_secret",
+        ] {
+            assert!(!cfg_dbg.contains(leak), "XshippingConfig Debug leaked {leak}");
+        }
+        assert!(cfg_dbg.contains("<redacted>"));
+
+        cfg.zeroize_secrets();
+        assert!(cfg.staging_token.is_none());
+        assert!(cfg.staging_token_next.is_none());
+        assert!(cfg.prod_token.is_none());
+        assert!(cfg.prod_token_next.is_none());
+        assert!(cfg.xqueued_staging_token.is_none());
+        assert!(cfg.xqueued_prod_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_xqueued_drain_flushes_buffered_cancels_retry_sleep_and_sanitizes_telemetry() {
+        use axum::{http::HeaderValue, response::IntoResponse, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let ok_hits_c = ok_hits.clone();
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let retry_hits_c = retry_hits.clone();
+        let retry_entered = Arc::new(Notify::new());
+        let retry_entered_c = retry_entered.clone();
+
+        // Staging returns 429 Retry-After: 5s with unsanitized reason containing spaces/quotes
+        let stg_app = Router::new().route(
+            "/v1/queues/sftp-inbound/messages",
+            post(move || {
+                let hits = retry_hits_c.clone();
+                let entered = retry_entered_c.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    // notify_one stores a permit even if called before notified().await (zero lost-wakeup flake)
+                    entered.notify_one();
+                    let mut resp = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": {
+                                "code": "rate_limited!!bad",
+                                "details": { "reason": "burst limit; secret=abc" }
+                            }
+                        })),
+                    )
+                        .into_response();
+                    resp.headers_mut()
+                        .insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("5"));
+                    resp
+                }
+            }),
+        );
+        // Prod accepts cleanly after 40ms
+        let prd_app = Router::new().route(
+            "/v1/queues/sftp-inbound/messages",
+            post(move || {
+                let hits = ok_hits_c.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({"messages": [{"id": "m_ok", "deduplicated": false}]}))
+                }
+            }),
+        );
+
+        let l_stg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_stg = l_stg.local_addr().unwrap();
+        let l_prd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_prd = l_prd.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l_stg, stg_app).await;
+        });
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l_prd, prd_app).await;
+        });
+
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let xs_cfg = XshippingConfig {
+            xqueued_staging_url: Some(format!("http://{a_stg}")),
+            xqueued_staging_token: Some("tok_s".into()),
+            xqueued_prod_url: Some(format!("http://{a_prd}")),
+            xqueued_prod_token: Some("tok_p".into()),
+            ..Default::default()
+        };
+        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op, true).unwrap();
+        // Clone notifier (simulating VirtualFs clones) to prove drain() still closes channel cleanly!
+        let _cloned_notifier = notifier.clone();
+
+        notifier.try_enqueue(InboundNotifyJob {
+            runtime_env: "staging".into(),
+            api_env: "test".into(),
+            binding_id: "b_stg".into(),
+            key: "retry_sleep.xml".into(),
+            filename: "retry_sleep.xml".into(),
+            s3_key: "xshipping/staging/test/b_stg/inbox/retry_sleep.xml".into(),
+            size_bytes: 10,
+        });
+        tokio::time::timeout(Duration::from_secs(2), retry_entered.notified())
+            .await
+            .unwrap();
+        // Give staging worker a moment to read response and enter the 5s Retry-After sleep_or_drain
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Enqueue 6 prod notifications (> XQUEUED_MAX_IN_FLIGHT_PER_ENV=4) to exercise full JoinSet
+        // concurrency + buffered queue flushing during drain().
+        for i in 0..6 {
+            notifier.try_enqueue(InboundNotifyJob {
+                runtime_env: "prod".into(),
+                api_env: "live".into(),
+                binding_id: "b_prd".into(),
+                key: format!("ack_{i}.xml"),
+                filename: format!("ack_{i}.xml"),
+                s3_key: format!("xshipping/prod/live/b_prd/inbox/ack_{i}.xml"),
+                size_bytes: 10,
+            });
+        }
+
+        let t0 = std::time::Instant::now();
+        notifier.drain(Duration::from_secs(3)).await;
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "drain must cancel 5s retry sleep immediately and flush prod cleanly (elapsed={elapsed:?})"
+        );
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 6, "all 6 buffered prod jobs (>4 concurrency) must flush during drain");
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 1, "staging retry sleep must be cancelled during drain");
+
+        let all = notifier.health_handle().snapshot_all();
+        assert_eq!(all.prod.published_ok, 6);
+        assert_eq!(all.prod.published_failed, 0);
+        assert_eq!(all.prod.in_flight, 0);
+        assert_eq!(all.staging.published_failed, 1);
+        assert_eq!(all.staging.in_flight, 0);
+        assert_eq!(all.staging.last_error_status, Some(429));
+        // Strict whole-string allowlist: malformed upstream code becomes "unclassified", arbitrary reason dropped
+        assert_eq!(all.staging.last_error_code.as_deref(), Some("unclassified"));
+        assert_eq!(all.staging.last_error_reason, None);
+
+        // Enqueueing after drain closes channel must NOT increment dropped_full
+        notifier.try_enqueue(InboundNotifyJob {
+            runtime_env: "prod".into(),
+            api_env: "live".into(),
+            binding_id: "b_prd".into(),
+            key: "late.xml".into(),
+            filename: "late.xml".into(),
+            s3_key: "xshipping/prod/live/b_prd/inbox/late.xml".into(),
+            size_bytes: 10,
+        });
+        assert_eq!(notifier.health_handle().snapshot_for_env("prod").dropped_full, 0);
+
+        s1.abort();
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_xqueued_drain_timeout_aborts_slow_worker_and_resets_in_flight() {
+        use axum::{routing::post, Json, Router};
+
+        let entered = Arc::new(Notify::new());
+        let entered_c = entered.clone();
+        let slow_app = Router::new().route(
+            "/v1/queues/sftp-inbound/messages",
+            post(move || {
+                let n = entered_c.clone();
+                async move {
+                    n.notify_one();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Json(serde_json::json!({"messages": [{"id": "m_slow", "deduplicated": false}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, slow_app).await;
+        });
+
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let xs_cfg = XshippingConfig {
+            xqueued_staging_url: Some(format!("http://{addr}")),
+            xqueued_staging_token: Some("tok_slow".into()),
+            ..Default::default()
+        };
+        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op, true).unwrap();
+        notifier.try_enqueue(InboundNotifyJob {
+            runtime_env: "staging".into(),
+            api_env: "test".into(),
+            binding_id: "b_slow".into(),
+            key: "slow.xml".into(),
+            filename: "slow.xml".into(),
+            s3_key: "xshipping/staging/test/b_slow/inbox/slow.xml".into(),
+            size_bytes: 10,
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(notifier.health_handle().snapshot_for_env("staging").in_flight, 1);
+
+        let t0 = std::time::Instant::now();
+        notifier.drain(Duration::from_millis(120)).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "drain timeout must abort slow worker promptly (elapsed={elapsed:?})"
+        );
+        assert_eq!(
+            notifier.health_handle().snapshot_for_env("staging").in_flight,
+            0,
+            "InFlightGuard must drop and reset in_flight to 0 after drain abort"
+        );
+
+        srv.abort();
     }
 }

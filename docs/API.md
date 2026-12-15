@@ -21,7 +21,7 @@ flowchart LR
 | 文档 | 适用对象 | 覆盖内容 |
 | --- | --- | --- |
 | **[本页 `docs/API.md`](API.md)** | 全部角色 / 外部对接方 | 架构总览、鉴权矩阵、**SFTP / FTP / FTPS 传输接入规范** |
-| **[`docs/api-gateway.md`](api-gateway.md)** | Xshipping / 内部服务开发 | 网关 `:8443` 全部 10 个 HTTPS 接口（控制面 + 外发 `framed-v1` + 入站 CAS）、`xqueued` 异步事件载荷与完整错误码表 |
+| **[`docs/api-gateway.md`](api-gateway.md)** | Xshipping / 内部服务开发 | 网关 `:8443` 全部 11 个 HTTPS 接口（控制面 + 外发 `framed-v1` + 入站 CAS + `/ready` 探活）、`xqueued` 异步事件载荷与完整错误码表 |
 | **[`docs/api-admin.md`](api-admin.md)** | 管理后台开发 / 运维脚本 | Cloudflare `admin-worker` 全部 `/api/*` REST 接口（Passkey/登录、用户/ACL、外发目标/路由/任务、拉取计划、IP 封禁、端口与 UpCloud 防火墙、审计日志） |
 | **[`docs/DEPLOY.md`](DEPLOY.md)** | 运维 / 发布负责人 | 生产部署红线、`./scripts/deploy.sh` 一键发布与回滚手册 |
 
