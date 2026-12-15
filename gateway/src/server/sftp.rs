@@ -103,6 +103,7 @@ pub async fn run_sftp_server(
     auth: AuthService,
     vfs: VirtualFs,
     mut shutdown_rx: watch::Receiver<bool>,
+    protocol_active_conns: Arc<AtomicUsize>,
 ) -> Result<()> {
     let key = load_or_generate_host_key(Path::new(&cfg.host_key_path))?;
 
@@ -118,6 +119,7 @@ pub async fn run_sftp_server(
         .await
         .with_context(|| format!("failed to bind SFTP listener on {}", cfg.listen_addr))?;
     let limiter = ConnectionLimiter::new(MAX_SFTP_CONNS, MAX_SFTP_CONNS_PER_IP);
+    let read_ahead_budget = SftpReadAheadBudget::new(MAX_GLOBAL_READ_AHEAD_BYTES);
     let active_sessions = Arc::new(AtomicUsize::new(0));
     let drained_notify = Arc::new(Notify::new());
 
@@ -163,18 +165,27 @@ pub async fn run_sftp_server(
         };
 
         let russh_cfg = russh_cfg.clone();
-        let handler = SshSessionHandler::new(auth.clone(), vfs.clone(), Some(peer_addr));
+        let handler = SshSessionHandler::new(
+            auth.clone(),
+            vfs.clone(),
+            Some(peer_addr),
+            read_ahead_budget.clone(),
+        );
         active_sessions.fetch_add(1, Ordering::AcqRel);
+        protocol_active_conns.fetch_add(1, Ordering::AcqRel);
         let active_c = active_sessions.clone();
+        let proto_active_c = protocol_active_conns.clone();
         let drained_c = drained_notify.clone();
 
         tokio::spawn(async move {
             struct SessionDrainGuard {
                 active: Arc<AtomicUsize>,
+                protocol_active: Arc<AtomicUsize>,
                 drained: Arc<Notify>,
             }
             impl Drop for SessionDrainGuard {
                 fn drop(&mut self) {
+                    self.protocol_active.fetch_sub(1, Ordering::AcqRel);
                     if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
                         self.drained.notify_waiters();
                     }
@@ -182,6 +193,7 @@ pub async fn run_sftp_server(
             }
             let _session_guard = SessionDrainGuard {
                 active: active_c,
+                protocol_active: proto_active_c,
                 drained: drained_c,
             };
             let _guard = conn_guard;
@@ -252,10 +264,16 @@ struct SshSessionHandler {
     user: Option<UserAccount>,
     channels: HashMap<ChannelId, Channel<Msg>>,
     active_subsystems: Arc<AtomicUsize>,
+    read_ahead_budget: SftpReadAheadBudget,
 }
 
 impl SshSessionHandler {
-    fn new(auth: AuthService, vfs: VirtualFs, peer_addr: Option<SocketAddr>) -> Self {
+    fn new(
+        auth: AuthService,
+        vfs: VirtualFs,
+        peer_addr: Option<SocketAddr>,
+        read_ahead_budget: SftpReadAheadBudget,
+    ) -> Self {
         Self {
             auth,
             vfs,
@@ -263,6 +281,7 @@ impl SshSessionHandler {
             user: None,
             channels: HashMap::new(),
             active_subsystems: Arc::new(AtomicUsize::new(0)),
+            read_ahead_budget,
         }
     }
 }
@@ -413,6 +432,7 @@ impl russh::server::Handler for SshSessionHandler {
             peer_ip,
             self.vfs.clone(),
             subsystem_permit,
+            self.read_ahead_budget.clone(),
         );
         russh_sftp::server::run(channel.into_stream(), sftp_handler).await;
         Ok(())
@@ -433,6 +453,7 @@ enum OpenHandle {
         bytes_read: u64,
         buf_start: u64,
         buf: Bytes,
+        buf_permit: Option<OwnedSemaphorePermit>,
     },
     Writer {
         writer: Option<opendal::Writer>,
@@ -446,7 +467,42 @@ enum OpenHandle {
 const MAX_OPEN_HANDLES: usize = 64;
 const READDIR_PAGE_SIZE: usize = 128;
 const MAX_SFTP_READ_LEN: u64 = 256 * 1024;
-const READ_AHEAD_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+const READ_AHEAD_CHUNK_SIZE: u64 = 512 * 1024;
+const READ_AHEAD_BUDGET_UNIT_BYTES: usize = 64 * 1024;
+const MAX_GLOBAL_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+struct SftpReadAheadBudget {
+    permits: Arc<Semaphore>,
+}
+
+impl SftpReadAheadBudget {
+    fn new(max_bytes: usize) -> Self {
+        let total_permits = max_bytes / READ_AHEAD_BUDGET_UNIT_BYTES;
+        Self {
+            permits: Arc::new(Semaphore::new(total_permits)),
+        }
+    }
+
+    fn permits_for_bytes(bytes: usize) -> u32 {
+        bytes
+            .div_ceil(READ_AHEAD_BUDGET_UNIT_BYTES)
+            .min(u32::MAX as usize) as u32
+    }
+
+    fn try_acquire(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        if bytes == 0 {
+            return None;
+        }
+        let needed = Self::permits_for_bytes(bytes);
+        self.permits.clone().try_acquire_many_owned(needed).ok()
+    }
+
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.permits.available_permits()
+    }
+}
 
 struct SftpSessionHandler {
     auth: AuthService,
@@ -457,6 +513,7 @@ struct SftpSessionHandler {
     next_handle_id: u64,
     handles: HashMap<SftpHandle, OpenHandle>,
     _subsystem_permit: SubsystemPermit,
+    read_ahead_budget: SftpReadAheadBudget,
 }
 
 impl Drop for SftpSessionHandler {
@@ -491,6 +548,7 @@ impl SftpSessionHandler {
         peer_ip: Option<IpAddr>,
         vfs: VirtualFs,
         subsystem_permit: SubsystemPermit,
+        read_ahead_budget: SftpReadAheadBudget,
     ) -> Self {
         let remote_ip = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
         Self {
@@ -502,6 +560,7 @@ impl SftpSessionHandler {
             next_handle_id: 1,
             handles: HashMap::new(),
             _subsystem_permit: subsystem_permit,
+            read_ahead_budget,
         }
     }
 
@@ -739,6 +798,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
                 bytes_read: 0,
                 buf_start: 0,
                 buf: Bytes::new(),
+                buf_permit: None,
             })?;
             Ok(Handle { id, handle })
         }
@@ -759,6 +819,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
             bytes_read,
             buf_start,
             buf,
+            buf_permit,
             ..
         }) = self.handles.get_mut(&handle)
         else {
@@ -784,14 +845,39 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         let buf_end = buf_start.saturating_add(buf.len() as u64);
 
         if offset < *buf_start || end > buf_end {
-            let fetch_len = READ_AHEAD_CHUNK_SIZE;
-            let fetch_end = offset.saturating_add(fetch_len).min(*size);
-            let fetched = reader
-                .read(offset..fetch_end)
-                .await
-                .map_err(|_| StatusCode::Failure)?;
-            *buf_start = offset;
-            *buf = fetched.to_bytes();
+            // Release any previous cached buffer & permits before requesting new budget
+            *buf = Bytes::new();
+            *buf_permit = None;
+
+            let fetch_end = offset.saturating_add(READ_AHEAD_CHUNK_SIZE).min(*size);
+            let fetch_len = (fetch_end - offset) as usize;
+
+            if let Some(permit) = self.read_ahead_budget.try_acquire(fetch_len) {
+                let fetched = reader
+                    .read(offset..fetch_end)
+                    .await
+                    .map_err(|_| StatusCode::Failure)?;
+                let data = fetched.to_bytes();
+                if data.is_empty() {
+                    drop(permit);
+                    return Err(StatusCode::Eof);
+                }
+                *buf_start = offset;
+                *buf = data;
+                *buf_permit = Some(permit);
+            } else {
+                // Global read-ahead budget exhausted: fall back cleanly to an unbuffered exact read
+                let fetched = reader
+                    .read(offset..end)
+                    .await
+                    .map_err(|_| StatusCode::Failure)?;
+                let data = fetched.to_bytes().to_vec();
+                if data.is_empty() {
+                    return Err(StatusCode::Eof);
+                }
+                *bytes_read += data.len() as u64;
+                return Ok(Data { id, data });
+            }
         }
 
         let rel_start = (offset - *buf_start) as usize;
@@ -1171,12 +1257,15 @@ mod tests {
         let permit = SubsystemPermit::try_acquire(&active_subsystems, MAX_CHANNELS_PER_SESSION)
             .expect("acquire permit");
 
+        let budget = SftpReadAheadBudget::new(MAX_GLOBAL_READ_AHEAD_BYTES);
+        let initial_permits = budget.available_permits();
         let mut handler = SftpSessionHandler::new(
             auth,
             "partner_a".into(),
             Some("198.51.100.10".parse().unwrap()),
             vfs,
             permit,
+            budget.clone(),
         );
 
         let open_res = handler
@@ -1189,11 +1278,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(read_res.data.len(), MAX_SFTP_READ_LEN as usize);
-        if let Some(OpenHandle::Reader { buf, .. }) = handler.handles.get(&open_res.handle) {
+        if let Some(OpenHandle::Reader { buf, buf_permit, .. }) = handler.handles.get(&open_res.handle) {
             assert_eq!(buf.len(), READ_AHEAD_CHUNK_SIZE as usize);
+            assert!(buf_permit.is_some());
         } else {
             panic!("expected Reader handle");
         }
+        assert_eq!(
+            budget.available_permits(),
+            initial_permits - (READ_AHEAD_CHUNK_SIZE as usize / READ_AHEAD_BUDGET_UNIT_BYTES)
+        );
 
         // Open a writer handle and drop the handler abruptly without closing
         let write_handle = handler
@@ -1212,8 +1306,96 @@ mod tests {
 
         drop(handler);
         assert_eq!(active_subsystems.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            budget.available_permits(),
+            initial_permits,
+            "dropping SftpSessionHandler must release all read-ahead permits"
+        );
         // Yield briefly so the spawned abort task executes cleanly
         tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn test_sftp_read_ahead_budget_exhaustion_falls_back_unbuffered_and_releases_on_close() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let payload = vec![b'R'; 1024 * 1024]; // 1 MiB
+        op.write("partners/a/outbox/sample.bin", payload).await.unwrap();
+
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        auth.insert_test_user(UserAccount {
+            id: "u-sftp-budget".into(),
+            username: "partner_a".into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Sftp]),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![PathRule {
+                virtual_path: "/outbox".into(),
+                s3_prefix: "partners/a/outbox".into(),
+                permissions: HashSet::from([Permission::List, Permission::Read]),
+            }],
+            managed_by: "manual".into(),
+            managed_env: None,
+            external_binding_id: None,
+            fencing_revision: 0,
+        });
+
+        let vfs = VirtualFs::new(op, db, Arc::new(Notify::new()));
+        // Budget allows only ONE 512 KiB read-ahead buffer across all handles
+        let budget = SftpReadAheadBudget::new(READ_AHEAD_CHUNK_SIZE as usize);
+        let active_subsystems = Arc::new(AtomicUsize::new(0));
+        let permit = SubsystemPermit::try_acquire(&active_subsystems, MAX_CHANNELS_PER_SESSION)
+            .expect("acquire permit");
+
+        let mut handler = SftpSessionHandler::new(
+            auth,
+            "partner_a".into(),
+            Some("198.51.100.10".parse().unwrap()),
+            vfs,
+            permit,
+            budget.clone(),
+        );
+
+        let h1 = handler
+            .open(1, "/outbox/sample.bin".into(), OpenFlags::READ, FileAttributes::default())
+            .await
+            .unwrap();
+        let h2 = handler
+            .open(2, "/outbox/sample.bin".into(), OpenFlags::READ, FileAttributes::default())
+            .await
+            .unwrap();
+
+        // First handle consumes the full 512 KiB read-ahead budget
+        let r1 = handler.read(3, h1.handle.clone(), 0, 64 * 1024).await.unwrap();
+        assert_eq!(r1.data.len(), 64 * 1024);
+        assert_eq!(budget.available_permits(), 0);
+
+        // Second handle must still succeed via unbuffered fallback without retaining a cached buffer
+        let r2 = handler.read(4, h2.handle.clone(), 0, 128 * 1024).await.unwrap();
+        assert_eq!(r2.data.len(), 128 * 1024);
+        if let Some(OpenHandle::Reader { buf, buf_permit, .. }) = handler.handles.get(&h2.handle) {
+            assert!(buf.is_empty(), "exhausted budget fallback must not cache buffer");
+            assert!(buf_permit.is_none());
+        } else {
+            panic!("expected Reader handle for h2");
+        }
+
+        // Closing h1 returns all permits so h2 can now cache read-ahead normally
+        handler.close(5, h1.handle).await.unwrap();
+        assert_eq!(
+            budget.available_permits(),
+            READ_AHEAD_CHUNK_SIZE as usize / READ_AHEAD_BUDGET_UNIT_BYTES
+        );
+        let r2_next = handler.read(6, h2.handle.clone(), 128 * 1024, 64 * 1024).await.unwrap();
+        assert_eq!(r2_next.data.len(), 64 * 1024);
+        assert_eq!(budget.available_permits(), 0);
+        handler.close(7, h2.handle).await.unwrap();
+        assert_eq!(
+            budget.available_permits(),
+            READ_AHEAD_CHUNK_SIZE as usize / READ_AHEAD_BUDGET_UNIT_BYTES
+        );
     }
 
     #[tokio::test]
@@ -1250,6 +1432,7 @@ mod tests {
             Some("198.51.100.10".parse().unwrap()),
             vfs,
             permit,
+            SftpReadAheadBudget::new(MAX_GLOBAL_READ_AHEAD_BYTES),
         );
 
         let h = handler

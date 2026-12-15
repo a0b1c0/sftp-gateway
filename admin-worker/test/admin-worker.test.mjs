@@ -9,7 +9,7 @@ import {
   validatePortConfig,
 } from "../src/upcloud.js";
 import worker, { validateS3Prefix, isReservedXshippingS3Path, normalizeIp } from "../src/index.js";
-import { encryptAes256Gcm, signSessionCookie } from "../src/crypto.js";
+import { encryptAes256Gcm, generateChecksummedUsername, signSessionCookie } from "../src/crypto.js";
 import { renderAppHtml, renderLoginHtml } from "../src/ui.js";
 import { getI18nClientSource } from "../src/ui-i18n.js";
 import { getAppClientScript, getLoginClientScript } from "../src/ui-client.js";
@@ -430,7 +430,7 @@ test("PUT /api/gateway-ports returns 202 pending without false rollback during 5
                 type: "ok",
                 response: {
                   result: {
-                    cols: [{ name: "value" }],
+                    cols: [{ name: "value" }, { name: "updated_at" }],
                     rows: [
                       [
                         {
@@ -445,6 +445,7 @@ test("PUT /api/gateway-ports returns 202 pending without false rollback during 5
                             reload_port: 8443,
                           }),
                         },
+                        { type: "integer", value: "1700000000000" },
                       ],
                     ],
                   },
@@ -455,11 +456,13 @@ test("PUT /api/gateway-ports returns 202 pending without false rollback during 5
           { status: 200 }
         );
       }
-      if (sql.includes("INSERT INTO gateway_settings")) {
-        const valArg = body.requests[0].stmt.args[1]?.value;
+      if (sql.includes("UPDATE gateway_settings SET value = ?")) {
+        const valArg = body.requests[0].stmt.args[0]?.value;
         persistedPortPayloads.push(JSON.parse(valArg));
         return new Response(
-          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          JSON.stringify({
+            results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }],
+          }),
           { status: 200 }
         );
       }
@@ -556,7 +559,7 @@ test("PUT /api/gateway-ports still rolls back DB when old process returns 503 ga
                 type: "ok",
                 response: {
                   result: {
-                    cols: [{ name: "value" }],
+                    cols: [{ name: "value" }, { name: "updated_at" }],
                     rows: [
                       [
                         {
@@ -571,6 +574,7 @@ test("PUT /api/gateway-ports still rolls back DB when old process returns 503 ga
                             reload_port: 8443,
                           }),
                         },
+                        { type: "integer", value: "1700000000000" },
                       ],
                     ],
                   },
@@ -581,11 +585,13 @@ test("PUT /api/gateway-ports still rolls back DB when old process returns 503 ga
           { status: 200 }
         );
       }
-      if (sql.includes("INSERT INTO gateway_settings")) {
-        const valArg = body.requests[0].stmt.args[1]?.value;
+      if (sql.includes("UPDATE gateway_settings SET value = ?")) {
+        const valArg = body.requests[0].stmt.args[0]?.value;
         persistedPortPayloads.push(JSON.parse(valArg));
         return new Response(
-          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+          JSON.stringify({
+            results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }],
+          }),
           { status: 200 }
         );
       }
@@ -1941,4 +1947,563 @@ test("POST /api/login invalid username checksum does not leak raw input prefix i
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("PUT /api/gateway-ports fails closed (503) on ports DB/JSON error or UpCloud secret error", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const payload = {
+    sftp_enabled: true,
+    sftp_port: 2223,
+    ftp_enabled: true,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  const origFetch = globalThis.fetch;
+
+  // Case 1: malformed gateway_settings JSON -> 503
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "value" }, { name: "updated_at" }],
+                  rows: [[{ type: "text", value: "{bad-json" }, { type: "integer", value: "100" }]],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+      status: 200,
+    });
+  };
+  try {
+    const res1 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {}
+    );
+    assert.equal(res1.status, 503);
+
+    // Case 2: UpCloud secret query fails -> 503 (never silently skip firewall)
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "value" }, { name: "updated_at" }],
+                    rows: [
+                      [
+                        {
+                          type: "text",
+                          value: JSON.stringify({ ...payload, sftp_port: 2222 }),
+                        },
+                        { type: "integer", value: "100" },
+                      ],
+                    ],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM app_secrets WHERE key = 'upcloud_firewall'")) {
+        return new Response("upstream timeout", { status: 500 });
+      }
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+        status: 200,
+      });
+    };
+    const res2 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {}
+    );
+    assert.equal(res2.status, 503);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PUT /api/gateway-ports returns 409 on concurrent update and skips clobbering rollback", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const payload = {
+    sftp_enabled: true,
+    sftp_port: 2224,
+    ftp_enabled: true,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, _ms, ...args) => origSetTimeout(fn, 0, ...args);
+
+  let restartCalled = false;
+  // Case 1: optimistic lock UPDATE affects 0 rows -> 409 and never restarts
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.endsWith("/internal/restart")) {
+      restartCalled = true;
+      return new Response("{}", { status: 200 });
+    }
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "value" }, { name: "updated_at" }],
+                  rows: [[{ type: "text", value: JSON.stringify({ ...payload, sftp_port: 2222 }) }, { type: "integer", value: "500" }]],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("UPDATE gateway_settings SET value = ?")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 0 } } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+      status: 200,
+    });
+  };
+  try {
+    const res409 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {}
+    );
+    assert.equal(res409.status, 409);
+    const j409 = await res409.json();
+    assert.equal(j409.code, "ports_concurrent_update");
+    assert.equal(restartCalled, false);
+
+    // Case 2: initial write succeeds, restart fails, rollback hits affected=0 (newer concurrent write won) -> rolled_back=false
+    let updateCalls = 0;
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/internal/restart")) {
+        throw new Error("gateway unreachable");
+      }
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "value" }, { name: "updated_at" }],
+                    rows: [[{ type: "text", value: JSON.stringify({ ...payload, sftp_port: 2222 }) }, { type: "integer", value: "500" }]],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("UPDATE gateway_settings SET value = ?")) {
+        updateCalls++;
+        const affected = updateCalls === 1 ? 1 : 0;
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: affected } } }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+        status: 200,
+      });
+    };
+    const resRbSkip = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {}
+    );
+    assert.equal(resRbSkip.status, 502);
+    const jRb = await resRbSkip.json();
+    assert.equal(jRb.rolled_back, false);
+    assert.match(jRb.error, /跳过回滚覆盖/);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("PUT /api/admin-auth rejects new_password with leading or trailing whitespace", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const validAdminUser = await generateChecksummedUsername("admin-user-v1", env.APP_MASTER_KEY);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+      status: 200,
+    });
+  try {
+    for (const badPw of [" StrongPass123!", "StrongPass123! ", "\tStrongPass123!"]) {
+      const res = await worker.fetch(
+        new Request("https://admin.example.com/api/admin-auth", {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ username: validAdminUser, new_password: badPw }),
+        }),
+        env,
+        {}
+      );
+      assert.equal(res.status, 400);
+      const data = await res.json();
+      assert.match(data.error, /首尾空格/);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("DELETE /api/targets/:id blocks active jobs and POST /api/jobs/:id/retry clears finished_at", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+  };
+  const targetId = "01950000-0000-7000-8000-000000000001";
+  const jobId = "01950000-0000-7000-8000-000000000002";
+  const retrySqls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("FROM delivery_jobs WHERE target_id = ? AND status IN ('pending', 'running')")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: { result: { cols: [{ name: "cnt" }], rows: [[{ type: "integer", value: "2" }]] } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM delivery_routes WHERE target_id") || sql.includes("FROM pull_schedules WHERE target_id")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: { result: { cols: [{ name: "cnt" }], rows: [[{ type: "integer", value: "0" }]] } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.startsWith("UPDATE delivery_jobs SET")) {
+      retrySqls.push(sql);
+      return new Response(
+        JSON.stringify({
+          results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+      status: 200,
+    });
+  };
+  try {
+    const delRes = await worker.fetch(
+      new Request(`https://admin.example.com/api/targets/${targetId}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(delRes.status, 409);
+    const delJson = await delRes.json();
+    assert.match(delJson.error, /2 个待执行\/运行中投递任务/);
+
+    const retryRes = await worker.fetch(
+      new Request(`https://admin.example.com/api/jobs/${jobId}/retry`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(retryRes.status, 200);
+    assert.equal(retrySqls.length, 1);
+    assert.match(retrySqls[0], /finished_at = NULL/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PUT /api/gateway-ports never touches UpCloud on 409 conflict and rolls back DB if UpCloud add fails", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const upcloudCt = await encryptAes256Gcm(
+    JSON.stringify({ server_uuid: "srv-uuid-1", auth_header: "Basic Zm9vOmJhcg==" }),
+    env.APP_MASTER_KEY,
+    "app_secrets:upcloud_firewall"
+  );
+  const payload = {
+    sftp_enabled: true,
+    sftp_port: 2225,
+    ftp_enabled: true,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  const origFetch = globalThis.fetch;
+
+  // Case 1: DB optimistic lock hits affected=0 (409) -> UpCloud API must NEVER be called
+  let upcloudCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    if (urlStr.includes("api.upcloud.com")) {
+      upcloudCalls++;
+      return new Response("{}", { status: 200 });
+    }
+    const body = JSON.parse(init.body);
+    const sql = body.requests[0].stmt.sql;
+    if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "value" }, { name: "updated_at" }],
+                  rows: [[{ type: "text", value: JSON.stringify({ ...payload, sftp_port: 2222 }) }, { type: "integer", value: "900" }]],
+                },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("FROM app_secrets WHERE key = 'upcloud_firewall'")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: { result: { cols: [{ name: "ciphertext" }], rows: [[{ type: "text", value: upcloudCt }]] } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (sql.includes("UPDATE gateway_settings SET value = ?")) {
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 0 } } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+      status: 200,
+    });
+  };
+  try {
+    const res409 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {}
+    );
+    assert.equal(res409.status, 409);
+    assert.equal(upcloudCalls, 0, "UpCloud firewall must NOT be called when DB optimistic lock loses");
+
+    // Case 2: DB write wins, UpCloud addMissingManagedRules fails -> DB is conditionally rolled back and 502 returned
+    const updatedPortValues = [];
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes("api.upcloud.com")) {
+        return new Response("upcloud error", { status: 500 });
+      }
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      if (sql.includes("FROM gateway_settings WHERE key = 'ports'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "value" }, { name: "updated_at" }],
+                    rows: [[{ type: "text", value: JSON.stringify({ ...payload, sftp_port: 2222 }) }, { type: "integer", value: "900" }]],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM app_secrets WHERE key = 'upcloud_firewall'")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: { result: { cols: [{ name: "ciphertext" }], rows: [[{ type: "text", value: upcloudCt }]] } },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("UPDATE gateway_settings SET value = ?")) {
+        updatedPortValues.push(JSON.parse(body.requests[0].stmt.args[0].value).sftp_port);
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [], affected_row_count: 1 } } }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), {
+        status: 200,
+      });
+    };
+    const res502 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-ports", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {}
+    );
+    assert.equal(res502.status, 502);
+    const j502 = await res502.json();
+    assert.equal(j502.rolled_back, true);
+    assert.deepEqual(updatedPortValues, [2225, 2222]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("ui-i18n translateError accurately handles 409 concurrent/active-jobs and 503 UpCloud cred errors in zh/en", () => {
+  const i18nSrc = getI18nClientSource();
+  const mockWindow = {};
+  const mockDocument = { documentElement: { lang: "zh-CN" }, querySelectorAll: () => [] };
+  const store = { sftp_gw_lang: "zh" };
+  const mockStorage = {
+    getItem: (k) => store[k] || null,
+    setItem: (k, v) => {
+      store[k] = String(v);
+    },
+  };
+  const fn = new Function(
+    "window",
+    "document",
+    "localStorage",
+    `${i18nSrc}; return { translateError, setLang };`
+  );
+  const { translateError, setLang } = fn(mockWindow, mockDocument, mockStorage);
+
+  setLang("zh");
+  const zh409 = translateError(409, "端口配置已被其他操作并发修改，请刷新后重试");
+  assert.match(zh409, /并发修改/);
+
+  setLang("en");
+  const en409 = translateError(409, "端口配置已被其他操作并发修改，请刷新后重试");
+  assert.match(en409, /concurrently/i);
+
+  const enTarget409 = translateError(
+    409,
+    "该目标正被 0 条自动路由、0 个定时拉取任务和 2 个待执行/运行中投递任务引用，请先处理后再删除"
+  );
+  assert.match(enTarget409, /pending\/running delivery jobs/i);
+
+  const en503Upcloud = translateError(
+    503,
+    "UpCloud 防火墙凭据读取失败，拒绝在未同步防火墙的情况下修改端口"
+  );
+  assert.match(en503Upcloud, /UpCloud firewall credentials/i);
+  assert.equal(/防火墙/.test(en503Upcloud), false, "English 503 UpCloud message must not mix raw Chinese");
+
+  const en400Ws = translateError(400, "管理员新密码不能包含首尾空格");
+  assert.match(en400Ws, /start or end with spaces/i);
 });

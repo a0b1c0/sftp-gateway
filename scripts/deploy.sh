@@ -86,23 +86,58 @@ resolve_wrangler() {
   exit 1
 }
 
-snapshot_cohosted_pids() {
-  if [[ -z "$COHOSTED_SERVICES" ]]; then
-    return
+validate_unit_name() {
+  local label="$1"
+  local svc="$2"
+  if [[ ! "$svc" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]*$ ]]; then
+    echo "ERROR: invalid systemd unit name in ${label}: '${svc}'" >&2
+    exit 1
   fi
-  # shellcheck disable=SC2086
-  ssh -o BatchMode=yes -o ConnectTimeout=8 "$DEPLOY_SSH_HOST" \
-    "systemctl show -p Id -p MainPID -p ActiveState $COHOSTED_SERVICES"
+}
+
+parse_cohosted_services() {
+  validate_unit_name "GATEWAY_SERVICE_NAME" "$GATEWAY_SERVICE_NAME"
+  COHOSTED_ARR=()
+  if [[ -z "${COHOSTED_SERVICES//[[:space:]]/}" ]]; then
+    return 0
+  fi
+  read -r -a COHOSTED_ARR <<< "$COHOSTED_SERVICES"
+  local svc
+  for svc in ${COHOSTED_ARR[@]+"${COHOSTED_ARR[@]}"}; do
+    validate_unit_name "COHOSTED_SERVICES" "$svc"
+  done
+}
+
+run_remote_bash() {
+  local escaped_args=""
+  local arg
+  for arg in "$@"; do
+    escaped_args+=" $(printf '%q' "$arg")"
+  done
+  ssh -o BatchMode=yes -o ConnectTimeout=8 "$DEPLOY_SSH_HOST" "bash -s --${escaped_args}"
+}
+
+snapshot_cohosted_pids() {
+  parse_cohosted_services
+  if (( ${#COHOSTED_ARR[@]} == 0 )); then
+    return 0
+  fi
+  run_remote_bash "${COHOSTED_ARR[@]}" <<'EOF'
+set -euo pipefail
+systemctl show -p Id -p MainPID -p ActiveState -- "$@"
+EOF
 }
 
 cmd_preflight() {
   require_var DEPLOY_SSH_HOST
+  parse_cohosted_services
   echo "=== [preflight] Host: $DEPLOY_SSH_HOST ==="
-  ssh -o BatchMode=yes -o ConnectTimeout=8 "$DEPLOY_SSH_HOST" bash -s -- "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" "$COHOSTED_SERVICES" <<'EOF'
+  run_remote_bash "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" ${COHOSTED_ARR[@]+"${COHOSTED_ARR[@]}"} <<'EOF'
 set -euo pipefail
 REMOTE_DIR="$1"
 SVC="$2"
-COHOSTED="$3"
+shift 2
+COHOSTED=("$@")
 
 echo "--- Files in $REMOTE_DIR ---"
 ls -la "$REMOTE_DIR"
@@ -110,7 +145,7 @@ echo "--- Resources ---"
 free -h
 df -h /
 echo "--- Service status ---"
-systemctl show -p Id -p MainPID -p ActiveState -p MemoryCurrent -p MemoryHigh -p MemoryMax "$SVC" $COHOSTED
+systemctl show -p Id -p MainPID -p ActiveState -p MemoryCurrent -p MemoryHigh -p MemoryMax -- "$SVC" ${COHOSTED[@]+"${COHOSTED[@]}"}
 echo "--- Listening ports ---"
 ss -tlnp | grep -E ':(21|2222|8443|26379|8788)\b' || true
 echo "--- DB quick schema check ---"
@@ -140,47 +175,65 @@ cmd_gateway() {
   echo "Stripped binary: $(ls -lh "$bin_path" | awk '{print $5}')  SHA-256: $local_sha"
 
   echo "=== [3/5] Snapshotting co-hosted service PIDs BEFORE swap ==="
+  parse_cohosted_services
   local pids_before=""
-  if [[ -n "$COHOSTED_SERVICES" ]]; then
+  if (( ${#COHOSTED_ARR[@]} > 0 )); then
     pids_before="$(snapshot_cohosted_pids)"
     echo "$pids_before"
   fi
 
   echo "=== [4/5] Uploading binary + systemd unit and atomically swapping ONLY $GATEWAY_SERVICE_NAME ==="
   scp -o BatchMode=yes "$bin_path" "$DEPLOY_SSH_HOST:$GATEWAY_REMOTE_DIR/sftp-gateway.new"
-  scp -o BatchMode=yes "$ROOT_DIR/gateway/deploy/sftp-gateway.service" "$DEPLOY_SSH_HOST:/etc/systemd/system/${GATEWAY_SERVICE_NAME}.service"
+  scp -o BatchMode=yes "$ROOT_DIR/gateway/deploy/sftp-gateway.service" "$DEPLOY_SSH_HOST:$GATEWAY_REMOTE_DIR/${GATEWAY_SERVICE_NAME}.service.new"
 
-  ssh -o BatchMode=yes "$DEPLOY_SSH_HOST" bash -s -- "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" "$local_sha" <<'EOF'
+  run_remote_bash "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" "$local_sha" <<'EOF'
 set -euo pipefail
 REMOTE_DIR="$1"
 SVC="$2"
 EXPECTED_SHA="$3"
 
+test -f "$REMOTE_DIR/${SVC}.service.new"
 ACTUAL_SHA="$(sha256sum "$REMOTE_DIR/sftp-gateway.new" | awk '{print $1}')"
 if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
   echo "ERROR: SHA-256 mismatch! expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
-  rm -f "$REMOTE_DIR/sftp-gateway.new"
+  rm -f "$REMOTE_DIR/sftp-gateway.new" "$REMOTE_DIR/${SVC}.service.new"
   exit 1
 fi
 
 chmod 0755 "$REMOTE_DIR/sftp-gateway.new"
+chmod 0644 "$REMOTE_DIR/${SVC}.service.new"
 if [[ -f "$REMOTE_DIR/sftp-gateway" ]]; then
   cp -a "$REMOTE_DIR/sftp-gateway" "$REMOTE_DIR/sftp-gateway.bak"
 fi
+if [[ -f "/etc/systemd/system/${SVC}.service" ]]; then
+  cp -a "/etc/systemd/system/${SVC}.service" "/etc/systemd/system/${SVC}.service.bak"
+fi
 mv -f "$REMOTE_DIR/sftp-gateway.new" "$REMOTE_DIR/sftp-gateway"
+mv -f "$REMOTE_DIR/${SVC}.service.new" "/etc/systemd/system/${SVC}.service"
+
 systemctl daemon-reload
 systemctl restart "$SVC"
+ready=0
 for _ in $(seq 1 20); do
-  if systemctl is-active --quiet "$SVC" && curl -sk --max-time 2 -o /dev/null https://127.0.0.1:8443/internal/reload; then
-    break
+  if systemctl is-active --quiet "$SVC"; then
+    st_probe="$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:8443/internal/reload || true)"
+    if [[ "$st_probe" == "404" ]]; then
+      ready=1
+      break
+    fi
   fi
   sleep 0.5
 done
+if [[ "$ready" -ne 1 ]]; then
+  echo "ERROR: $SVC failed :8443 readiness probe after restart (expected HTTP 404 on unauth POST /internal/reload)" >&2
+  systemctl status "$SVC" --no-pager -n 20 || true
+  exit 1
+fi
 systemctl is-active "$SVC"
 EOF
 
   echo "=== [5/5] Verifying co-hosted service PIDs unchanged & running smoke test ==="
-  if [[ -n "$COHOSTED_SERVICES" ]]; then
+  if (( ${#COHOSTED_ARR[@]} > 0 )); then
     local pids_after
     pids_after="$(snapshot_cohosted_pids)"
     if [[ "$pids_before" != "$pids_after" ]]; then
@@ -205,7 +258,10 @@ cmd_worker() {
   require_var CLOUDFLARE_API_TOKEN
 
   echo "=== [1/3] Running admin-worker syntax & unit tests ==="
-  node --check "$ROOT_DIR"/admin-worker/src/*.js
+  local f
+  for f in "$ROOT_DIR"/admin-worker/src/*.js; do
+    node --check "$f"
+  done
   node --test "$ROOT_DIR/admin-worker/test/admin-worker.test.mjs"
 
   local wrangler
@@ -235,14 +291,16 @@ cmd_worker() {
 
 cmd_smoke() {
   require_var DEPLOY_SSH_HOST
+  parse_cohosted_services
   echo "=== [smoke] Checking remote gateway & co-hosted services ==="
-  ssh -o BatchMode=yes "$DEPLOY_SSH_HOST" bash -s -- "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" "$COHOSTED_SERVICES" <<'EOF'
+  run_remote_bash "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" ${COHOSTED_ARR[@]+"${COHOSTED_ARR[@]}"} <<'EOF'
 set -euo pipefail
 REMOTE_DIR="$1"
 SVC="$2"
-COHOSTED="$3"
+shift 2
+COHOSTED=("$@")
 
-systemctl show -p Id -p MainPID -p ActiveState -p MemoryCurrent -p MemoryHigh -p MemoryMax "$SVC" $COHOSTED
+systemctl show -p Id -p MainPID -p ActiveState -p MemoryCurrent -p MemoryHigh -p MemoryMax -- "$SVC" ${COHOSTED[@]+"${COHOSTED[@]}"}
 free -h
 st_reload="$(curl -sk -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:8443/internal/reload)"
 st_xs="$(curl -sk -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:8443/internal/v1/xshipping/outbound/push)"
@@ -272,22 +330,61 @@ EOF
 
 cmd_rollback_gateway() {
   require_var DEPLOY_SSH_HOST
-  echo "=== [rollback-gateway] Restoring $GATEWAY_REMOTE_DIR/sftp-gateway.bak ==="
-  ssh -o BatchMode=yes "$DEPLOY_SSH_HOST" bash -s -- "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" <<'EOF'
+  parse_cohosted_services
+  echo "=== [rollback-gateway] Snapshotting co-hosted PIDs & restoring $GATEWAY_REMOTE_DIR/sftp-gateway.bak ==="
+  local pids_before=""
+  if (( ${#COHOSTED_ARR[@]} > 0 )); then
+    pids_before="$(snapshot_cohosted_pids)"
+    echo "$pids_before"
+  fi
+
+  run_remote_bash "$GATEWAY_REMOTE_DIR" "$GATEWAY_SERVICE_NAME" <<'EOF'
 set -euo pipefail
 REMOTE_DIR="$1"
 SVC="$2"
 test -f "$REMOTE_DIR/sftp-gateway.bak"
-mv -f "$REMOTE_DIR/sftp-gateway.bak" "$REMOTE_DIR/sftp-gateway"
+# Copy via temp file + atomic mv so `.bak` remains intact if restart/probe needs retry
+cp -a "$REMOTE_DIR/sftp-gateway.bak" "$REMOTE_DIR/sftp-gateway.rollback"
+mv -f "$REMOTE_DIR/sftp-gateway.rollback" "$REMOTE_DIR/sftp-gateway"
+if [[ -f "/etc/systemd/system/${SVC}.service.bak" ]]; then
+  cp -a "/etc/systemd/system/${SVC}.service.bak" "/etc/systemd/system/${SVC}.service.rollback"
+  mv -f "/etc/systemd/system/${SVC}.service.rollback" "/etc/systemd/system/${SVC}.service"
+  systemctl daemon-reload
+fi
 systemctl restart "$SVC"
+ready=0
 for _ in $(seq 1 20); do
-  if systemctl is-active --quiet "$SVC" && curl -sk --max-time 2 -o /dev/null https://127.0.0.1:8443/internal/reload; then
-    break
+  if systemctl is-active --quiet "$SVC"; then
+    st_probe="$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:8443/internal/reload || true)"
+    if [[ "$st_probe" == "404" ]]; then
+      ready=1
+      break
+    fi
   fi
   sleep 0.5
 done
+if [[ "$ready" -ne 1 ]]; then
+  echo "ERROR: $SVC failed :8443 readiness probe after rollback" >&2
+  systemctl status "$SVC" --no-pager -n 20 || true
+  exit 1
+fi
 systemctl is-active "$SVC"
 EOF
+
+  if (( ${#COHOSTED_ARR[@]} > 0 )); then
+    local pids_after
+    pids_after="$(snapshot_cohosted_pids)"
+    if [[ "$pids_before" != "$pids_after" ]]; then
+      echo "WARNING: co-hosted service PID state changed during rollback!" >&2
+      echo "--- BEFORE ---" >&2
+      echo "$pids_before" >&2
+      echo "--- AFTER ---" >&2
+      echo "$pids_after" >&2
+      exit 1
+    fi
+    echo "Verified: all co-hosted services kept identical PIDs during rollback (zero impact)."
+  fi
+  cmd_smoke
 }
 
 cmd_rollback_worker() {

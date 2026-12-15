@@ -14,6 +14,17 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+const AUTH_PASSWORD_CPU_CONCURRENCY: usize = 2;
+const AUTH_PASSWORD_SEMAPHORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub enum PasswordAuthOutcome {
+    Accepted(UserAccount),
+    Rejected,
+    Overloaded,
+}
 
 #[derive(Clone)]
 pub struct AuthService {
@@ -21,6 +32,7 @@ pub struct AuthService {
     users: Arc<RwLock<HashMap<String, UserAccount>>>,
     ban_guard: IpBanGuard,
     reload_lock: Arc<tokio::sync::Mutex<()>>,
+    password_verify_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl AuthService {
@@ -30,6 +42,9 @@ impl AuthService {
             users: Arc::new(RwLock::new(HashMap::new())),
             ban_guard: IpBanGuard::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            password_verify_sem: Arc::new(tokio::sync::Semaphore::new(
+                AUTH_PASSWORD_CPU_CONCURRENCY,
+            )),
         }
     }
 
@@ -93,38 +108,81 @@ impl AuthService {
         protocol: Protocol,
         remote_ip: Option<IpAddr>,
     ) -> Option<UserAccount> {
+        match self
+            .authenticate_password_outcome(username, password, protocol, remote_ip)
+            .await
+        {
+            PasswordAuthOutcome::Accepted(user) => Some(user),
+            PasswordAuthOutcome::Rejected | PasswordAuthOutcome::Overloaded => None,
+        }
+    }
+
+    pub async fn authenticate_password_outcome(
+        &self,
+        username: &str,
+        password: &str,
+        protocol: Protocol,
+        remote_ip: Option<IpAddr>,
+    ) -> PasswordAuthOutcome {
         if let Some(ip) = remote_ip {
             if self.ban_guard.is_banned(ip) {
                 tracing::debug!(%ip, username, "rejected password auth from banned IP");
-                return None;
+                return PasswordAuthOutcome::Rejected;
             }
         }
 
         let ip_str = remote_ip.map(|ip| ip.to_string()).unwrap_or_default();
         let Some(user) = self.get_cached_user(username) else {
             self.record_auth_failure(protocol, username, "user not found", remote_ip);
-            return None;
+            return PasswordAuthOutcome::Rejected;
         };
 
         if let Err(reason) = check_common_policy(&user, protocol, remote_ip) {
             self.record_auth_failure(protocol, username, reason, remote_ip);
-            return None;
+            return PasswordAuthOutcome::Rejected;
         }
 
         let Some(ref stored_hash) = user.password_hash else {
             self.record_auth_failure(protocol, username, "password login disabled", remote_ip);
-            return None;
+            return PasswordAuthOutcome::Rejected;
         };
 
-        if verify_password(password, stored_hash) {
+        let verify_permit = match tokio::time::timeout(
+            AUTH_PASSWORD_SEMAPHORE_TIMEOUT,
+            self.password_verify_sem.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                tracing::warn!(
+                    username,
+                    "password verification concurrency queue saturated; rejecting auth without IP penalty"
+                );
+                return PasswordAuthOutcome::Overloaded;
+            }
+        };
+
+        let password_owned = password.to_string();
+        let hash_owned = stored_hash.clone();
+        // Keep `verify_permit` owned inside the blocking task so client disconnect / future drop
+        // CANNOT prematurely release the semaphore slot while CPU-heavy hashing is still running.
+        let verified = tokio::task::spawn_blocking(move || {
+            let _permit = verify_permit;
+            verify_password(&password_owned, &hash_owned)
+        })
+        .await
+        .unwrap_or(false);
+
+        if verified {
             if let Some(ip) = remote_ip {
                 self.ban_guard.record_success(ip);
             }
             self.spawn_audit_login(protocol, username, "ok", "password auth", &ip_str);
-            Some(user)
+            PasswordAuthOutcome::Accepted(user)
         } else {
             self.record_auth_failure(protocol, username, "bad password", remote_ip);
-            None
+            PasswordAuthOutcome::Rejected
         }
     }
 
@@ -632,5 +690,56 @@ mod tests {
         assert!(!cached.enabled);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_password_auth_outcome_distinguishes_overloaded_without_ip_ban() {
+        let db = XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap();
+        let auth = AuthService::new(db);
+        let hash = hash_password_pbkdf2("correct-pass-123");
+        auth.insert_test_user(UserAccount {
+            id: "u-auth-1".into(),
+            username: "alice".into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Ftp, Protocol::Ftps, Protocol::Sftp]),
+            password_hash: Some(hash),
+            ssh_public_keys: vec![],
+            allowed_ips: vec![],
+            path_rules: vec![],
+            managed_by: "manual".into(),
+            managed_env: None,
+            external_binding_id: None,
+            fencing_revision: 0,
+        });
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+
+        // 1. Valid password returns Accepted and permit returns to full capacity
+        let ok = auth
+            .authenticate_password_outcome("alice", "correct-pass-123", Protocol::Ftps, Some(ip))
+            .await;
+        assert!(matches!(ok, PasswordAuthOutcome::Accepted(_)));
+        assert_eq!(
+            auth.password_verify_sem.available_permits(),
+            AUTH_PASSWORD_CPU_CONCURRENCY
+        );
+
+        // 2. Wrong password returns Rejected
+        let bad = auth
+            .authenticate_password_outcome("alice", "wrong-pass", Protocol::Ftps, Some(ip))
+            .await;
+        assert!(matches!(bad, PasswordAuthOutcome::Rejected));
+
+        // 3. When password verification queue is unavailable/saturated -> Overloaded (must NOT ban IP)
+        auth.password_verify_sem.close();
+        for _ in 0..6 {
+            let res = auth
+                .authenticate_password_outcome("alice", "correct-pass-123", Protocol::Ftps, Some(ip))
+                .await;
+            assert!(matches!(res, PasswordAuthOutcome::Overloaded));
+        }
+        assert!(
+            !auth.is_ip_banned(ip),
+            "Overloaded password verification must never trigger IP ban"
+        );
     }
 }

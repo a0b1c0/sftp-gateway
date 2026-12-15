@@ -1,5 +1,5 @@
 use crate::auth::acl::{normalize_virtual_path, resolve_path};
-use crate::auth::{check_active_session_policy, AuthService};
+use crate::auth::{check_active_session_policy, AuthService, PasswordAuthOutcome};
 use crate::config::FtpConfig;
 use crate::db::models::{Permission, Protocol, UserAccount};
 use crate::storage::vfs::{
@@ -13,6 +13,7 @@ use std::fmt::{Debug, Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -39,15 +40,33 @@ const MAX_PENDING_SESSIONS: usize = 4096;
 const POLICY_RECHECK_BYTES: u64 = 256 * 1024;
 const POLICY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+pub struct FtpSessionPermit {
+    _permit: OwnedSemaphorePermit,
+    active_conns: Arc<AtomicUsize>,
+}
+
+impl Drop for FtpSessionPermit {
+    fn drop(&mut self) {
+        self.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 pub struct FtpConnectionLimiter {
     global: Arc<Semaphore>,
+    active_conns: Arc<AtomicUsize>,
 }
 
 impl FtpConnectionLimiter {
+    #[cfg(test)]
     pub fn new(max_connections: usize) -> Self {
+        Self::new_with_counter(max_connections, Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub fn new_with_counter(max_connections: usize, active_conns: Arc<AtomicUsize>) -> Self {
         Self {
             global: Arc::new(Semaphore::new(max_connections.max(1))),
+            active_conns,
         }
     }
 
@@ -55,8 +74,13 @@ impl FtpConnectionLimiter {
         self.global.available_permits() > 0
     }
 
-    pub fn try_acquire(&self) -> Option<Arc<OwnedSemaphorePermit>> {
-        self.global.clone().try_acquire_owned().ok().map(Arc::new)
+    pub fn try_acquire(&self) -> Option<Arc<FtpSessionPermit>> {
+        let permit = self.global.clone().try_acquire_owned().ok()?;
+        self.active_conns.fetch_add(1, Ordering::AcqRel);
+        Some(Arc::new(FtpSessionPermit {
+            _permit: permit,
+            active_conns: self.active_conns.clone(),
+        }))
     }
 }
 
@@ -65,12 +89,26 @@ pub async fn run_ftp_server(
     auth: AuthService,
     vfs: VirtualFs,
     mut shutdown_rx: watch::Receiver<bool>,
+    protocol_active_conns: Arc<AtomicUsize>,
+    drain_timeout: Duration,
 ) -> Result<()> {
     let ftps_enabled = !cfg.ftps_cert_path.is_empty() && !cfg.ftps_key_path.is_empty();
-    let require_ftps = ftps_enabled && cfg.ftps_required;
+    if cfg.ftps_required && !ftps_enabled {
+        anyhow::bail!(
+            "FTP_FTPS_REQUIRED is true, but FTPS cert/key paths are not both configured \
+             (refusing to start plaintext-only FTP server)"
+        );
+    }
+    if cfg.ftps_cert_path.is_empty() != cfg.ftps_key_path.is_empty() {
+        tracing::warn!(
+            "only one of FTPS cert/key path is configured; FTPS TLS will remain disabled"
+        );
+    }
+    let require_ftps = cfg.ftps_required;
 
     let pending_sessions: PendingSessions = Arc::new(Mutex::new(HashMap::new()));
-    let conn_limiter = FtpConnectionLimiter::new(cfg.max_connections);
+    let conn_limiter =
+        FtpConnectionLimiter::new_with_counter(cfg.max_connections, protocol_active_conns);
 
     let authenticator = Arc::new(FtpAuthenticator {
         auth: auth.clone(),
@@ -108,7 +146,7 @@ pub async fn run_ftp_server(
                 break;
             }
         }
-        libunftp::options::Shutdown::new().grace_period(Duration::from_secs(5))
+        libunftp::options::Shutdown::new().grace_period(drain_timeout)
     });
 
     if let Ok(ip) = cfg.passive_host.parse::<Ipv4Addr>() {
@@ -146,7 +184,7 @@ struct FtpUser {
     peer_ip: Option<IpAddr>,
     remote_ip: String,
     protocol: Protocol,
-    _session_permit: Option<Arc<OwnedSemaphorePermit>>,
+    _session_permit: Option<Arc<FtpSessionPermit>>,
 }
 
 impl Debug for FtpUser {
@@ -211,36 +249,39 @@ impl Authenticator for FtpAuthenticator {
             }
         };
 
-        if self
+        match self
             .auth
-            .authenticate_password(username, password, proto, Some(creds.source_ip))
+            .authenticate_password_outcome(username, password, proto, Some(creds.source_ip))
             .await
-            .is_some()
         {
-            let token = uuid::Uuid::now_v7().to_string();
-            let mut map = self
-                .pending_sessions
-                .lock()
-                .map_err(|_| AuthenticationError::new("pending sessions unavailable"))?;
-            let now = Instant::now();
-            map.retain(|_, s| now.saturating_duration_since(s.created_at) <= PENDING_SESSION_TTL);
-            if map.len() >= MAX_PENDING_SESSIONS {
-                return Err(AuthenticationError::new(
-                    "too many pending FTP login sessions",
-                ));
+            PasswordAuthOutcome::Accepted(_) => {
+                let token = uuid::Uuid::now_v7().to_string();
+                let mut map = self
+                    .pending_sessions
+                    .lock()
+                    .map_err(|_| AuthenticationError::new("pending sessions unavailable"))?;
+                let now = Instant::now();
+                map.retain(|_, s| now.saturating_duration_since(s.created_at) <= PENDING_SESSION_TTL);
+                if map.len() >= MAX_PENDING_SESSIONS {
+                    return Err(AuthenticationError::new(
+                        "too many pending FTP login sessions",
+                    ));
+                }
+                map.insert(
+                    token.clone(),
+                    PendingSession {
+                        username: username.to_string(),
+                        source_ip: creds.source_ip,
+                        protocol: proto,
+                        created_at: now,
+                    },
+                );
+                Ok(Principal { username: token })
             }
-            map.insert(
-                token.clone(),
-                PendingSession {
-                    username: username.to_string(),
-                    source_ip: creds.source_ip,
-                    protocol: proto,
-                    created_at: now,
-                },
-            );
-            Ok(Principal { username: token })
-        } else {
-            Err(AuthenticationError::BadPassword)
+            PasswordAuthOutcome::Overloaded => Err(AuthenticationError::new(
+                "authentication service temporarily busy",
+            )),
+            PasswordAuthOutcome::Rejected => Err(AuthenticationError::BadPassword),
         }
     }
 }
@@ -1049,5 +1090,58 @@ mod tests {
             )
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_ftp_ftps_required_without_certs_fails_closed() {
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let vfs = VirtualFs::new(op, db, Arc::new(tokio::sync::Notify::new()));
+        let (_tx, rx) = watch::channel(false);
+        let cfg = FtpConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".into(),
+            passive_host: "127.0.0.1".into(),
+            passive_port_start: 50000,
+            passive_port_end: 50009,
+            ftps_cert_path: String::new(),
+            ftps_key_path: String::new(),
+            ftps_required: true,
+            max_connections: 16,
+        };
+        let err = run_ftp_server(
+            cfg,
+            auth,
+            vfs,
+            rx,
+            Arc::new(AtomicUsize::new(0)),
+            Duration::from_secs(55),
+        )
+            .await
+            .expect_err("ftps_required=true with empty cert/key must fail closed");
+        assert!(
+            err.to_string().contains("FTP_FTPS_REQUIRED"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_ftp_connection_limiter_tracks_shared_protocol_counter() {
+        let shared = Arc::new(AtomicUsize::new(0));
+        let limiter = FtpConnectionLimiter::new_with_counter(2, shared.clone());
+        let p1 = limiter.try_acquire().expect("first permit");
+        let p1_clone = p1.clone();
+        assert_eq!(shared.load(Ordering::Acquire), 1);
+        let p2 = limiter.try_acquire().expect("second permit");
+        assert_eq!(shared.load(Ordering::Acquire), 2);
+        assert!(limiter.try_acquire().is_none());
+
+        drop(p1_clone);
+        assert_eq!(shared.load(Ordering::Acquire), 2);
+        drop(p1);
+        assert_eq!(shared.load(Ordering::Acquire), 1);
+        drop(p2);
+        assert_eq!(shared.load(Ordering::Acquire), 0);
     }
 }

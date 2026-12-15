@@ -66,7 +66,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 | --- | --- | --- |
 | `GET /api/admin-auth` | 查看当前管理员账号状态 | `{"username":"...","source":"db_encrypted\|worker_secret","has_custom_password":true,"updated_at":1796983425818}` |
 | `POST /api/admin-auth/generate-username` | 生成带合法 HMAC 校验位的新管理员用户名 | `{"username":"..."}` |
-| `PUT /api/admin-auth` | 修改管理员用户名和/或密码 | Body: `{"username":"...","new_password":"<可选，若填须>=10位>"}`；成功后自动递增 `session_version` 并下发新 Cookie |
+| `PUT /api/admin-auth` | 修改管理员用户名和/或密码 | Body: `{"username":"...","new_password":"<可选，若填须>=10位且不可含首尾空格>"}`；成功后自动递增 `session_version` 并下发新 Cookie |
 | `GET /api/passkeys` | 列出已绑定的 Passkey 设备 | `{"passkeys":[{"id","name","alg","sign_count","transports","created_at","last_used_at"}]}` |
 | `POST /api/passkeys/register/options` | 生成 Passkey 绑定挑战参数 | 返回 WebAuthn `PublicKeyCredentialCreationOptions`（支持 ES256 `-7` / RS256 `-257`） |
 | `POST /api/passkeys/register/verify` | 提交浏览器注册结果完成绑定 | 返回 `201 Created` 新 Passkey 记录并写审计日志 |
@@ -121,7 +121,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 - `GET /api/targets`：列出所有外发目标（密码与私钥不返明文，仅返 `has_password` / `has_ssh_key`）。
 - `POST /api/targets`：新建目标（返回 `201 {"id"}`）。密码与私钥使用 `APP_MASTER_KEY` 按行列 AAD 作用域（`delivery_targets:{id}:{column}`）以 `aes256gcm2$` 加密落库。
 - `PUT /api/targets/:id`：更新目标（`password` / `ssh_private_key` 留空时保留原密文；重填时自动以 `aes256gcm2$` 覆盖）。
-- `DELETE /api/targets/:id`：删除目标；若仍被 `delivery_routes` 或 `pull_schedules` 引用则返回 **`409 Conflict`**。
+- `DELETE /api/targets/:id`：删除目标；若仍被 `delivery_routes`、`pull_schedules` 或处于 `pending`/`running` 状态的 `delivery_jobs` 引用则返回 **`409 Conflict`**。
 
 | 字段 | 类型 | 必填 | 默认值 | 说明与安全约束 |
 | --- | --- | --- | --- | --- |
@@ -147,7 +147,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 - `GET /api/jobs`：返回最新 100 条任务（按 UUID v7 `id DESC` 排序）。
 - `POST /api/jobs`：提交手工外发任务（`201 {"id"}`，默认 `max_retries = 5`）。
   - 字段：`target_id`（必填）、`source_s3_key`（必填相对路径，禁止 `xshipping/`）、`remote_filename`（可选，默认取源文件名）、`remote_subpath`（可选相对子目录）。
-- `POST /api/jobs/:id/retry`：将 `failed` 或 `pending` 状态的任务重置为立即重试（`running` 或 `completed` 返 **`409`**）。
+- `POST /api/jobs/:id/retry`：将 `failed` 或 `pending` 状态的任务重置为立即重试（同时清空 `last_error` 与 `finished_at = NULL`；`running` 或 `completed` 返 **`409`**）。
 
 ---
 
@@ -221,15 +221,18 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
   | `pasv_start` / `pasv_end` | integer | `1024–65535`，最多 10 个连续端口，不可包含 `8443` 或系统保留端口 |
   | `reload_port` | integer | **全局锁定为 `8443`**，传其他值返回 `400` |
 - **编排与响应语义**：
-  1. 先向 UpCloud 防火墙追加新端口规则（先增后删，`:8443` 规则受永久保护绝不被清理）；
-  2. 写入 XSQLD `gateway_settings['ports']`；
-  3. 调用网关 `:8443/internal/restart` 并轮询 `:8443/internal/reload`（10 次 × 1.5s ≈ 15s）；
-  4. **3 种结果**：
+  1. 严格读取当前 `gateway_settings['ports']` 与 `app_secrets['upcloud_firewall']`（读库/解密/JSON 异常直接返 **`503`**，绝不静默回退默认值或跳过防火墙）；
+  2. 基于 `updated_at` 乐观并发锁写入 XSQLD `gateway_settings['ports']`（若并发冲突 `affected === 0` 直接返 **`409 {"code":"ports_concurrent_update"}`**，不触碰 UpCloud 防火墙）；
+  3. 先向 UpCloud 防火墙追加新端口规则（先增后删，`:8443` 规则受永久保护绝不被清理；若放行失败则条件回滚 DB 并返 `502`）；
+  4. 调用网关 `:8443/internal/restart` 并轮询 `:8443/internal/reload`（10 次 × 1.5s ≈ 15s）；
+  5. **主要结果**：
      - **`200 OK`（即时生效）**：新端口校验通过并已清理旧托管防火墙规则：
        `{"ok": true, "ports": {...}, "firewall_synced": true, "restarted": true, "verified": true, "pruned": true}`
      - **`202 Accepted`（活跃排空中，不误回滚）**：网关回报 `draining: true` 或轮询收到 `503 service_not_ready`（正优雅排空在途传输，默认最长 55s），**保留新配置与新防火墙规则不回滚**；前端随后定时调用 `POST /api/gateway-ports/verify` 完成就绪核验与旧规则清理：
        `{"ok": true, "pending": true, "restarted": true, "verified": false, "firewall_synced": true, "firewall_pruned": false, "drain_timeout_secs": 55, "ports": {...}, "message": "..."}`
-     - **`502 Bad Gateway`（失败自动回滚）**：重启指令未送达或空闲启动校验失败，自动回滚 DB `gateway_settings['ports']`、尝试拉回迟起进程并清理无效防火墙规则：
+     - **`409 Conflict`（并发冲突）**：`{"error": "...", "code": "ports_concurrent_update"}`（未修改云防火墙也未触发重启）；
+     - **`503 Service Unavailable`（严格读取失败）**：端口配置或 UpCloud 凭据读取/解密失败，拒绝盲改；
+     - **`502 Bad Gateway`（失败自动回滚）**：防火墙追加失败、重启指令未送达或空闲启动校验失败，仅当本请求写入仍为最新版本（`WHERE key = 'ports' AND updated_at = ?`）时才条件回滚 DB `gateway_settings['ports']`、尝试拉回迟起进程并清理无效防火墙规则，避免覆盖更新的并发变更：
        `{"ok": false, "rolled_back": true, "late_restart_sent": false, "firewall_rolled_back": true, "restarted": false, "verified": false, "error": "..."}`
 
 ### 8.3 无副作用日常探活并重载网关内存

@@ -32,7 +32,7 @@
    - **轻控制面独立并发池**（`PUT inbound/accounts`、`ack`、`quarantine`、`stale-files`、`ack-remote`）：固定 Prod `16` / Staging `8`，与 35s 慢外发隔离，永不饿死管理与确认请求。
    - **全局工作集内存预算**：`XSHIPPING_MEMORY_BUDGET_MIB`（默认 `96 MiB`，范围 `32–512 MiB`），覆盖入参缓冲、gzip 解压工作集、`pull-ack` 与 `GET inbound/files` 解压缓冲区，无锁 RAII 自动归还，耗尽时返 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`。
    - **单账号并发池**：`XSHIPPING_PER_ACCOUNT_CONCURRENCY`（默认 `2`，按 `runtime_env + host + port + username` 隔离），满载返回 `429 MANIFEST_ACCOUNT_BUSY`。
-   - **CPU 密集任务池**：`gzip`/`zip` 解压与 `PBKDF2` 哈希共用 `spawn_blocking` + 并发上限 `2`，排队超 `5s` 快速返回 `503 CPU_POOL_BUSY` + `Retry-After: 5`。
+   - **CPU 密集任务池**：Xshipping `gzip`/`zip` 解压与 `PBKDF2` 哈希使用 `spawn_blocking` + 并发上限 `2`（排队超 `5s` 返 `503 CPU_POOL_BUSY`）；SFTP/FTP 密码登录校验同样通过 `spawn_blocking` + 有界信号量（并发上限 `2`、`5s` 超时）执行，信号量随阻塞任务全程持有防断连绕过，队列饱和时返回临时过载且不误封来源 IP。
 
 ---
 
@@ -79,7 +79,7 @@ curl -sS -X POST "https://<gateway-host>:8443/internal/reload" \
 
 - **Endpoint**：`POST /internal/restart`
 - **鉴权**：`Authorization: Bearer <reload_token>`（失败返回 `404`）
-- **行为**：立即将 `draining` 置 `true`、`ready` 置 `false`（后续 `/internal/reload` 返 `503 gateway_draining`），约 `50ms` 后进入 `3s` 软排水窗口（从总排空超时内切出，Xshipping 新请求获可重试 `503 GATEWAY_DRAINING`），随后关闭监听并等待在途传输排空（总计最长 `drain_timeout_secs` 秒），最后退出进程由 `systemd` 自动拉起加载新端口。
+- **行为**：立即将 `draining` 置 `true`、`ready` 置 `false`（后续 `/internal/reload` 返 `503 gateway_draining`），约 `50ms` 后进入 `3s` 软排水窗口（从总排空超时内切出，Xshipping 新请求获可重试 `503 GATEWAY_DRAINING`），随后关闭监听并等待在途 `:8443`、SFTP 及 FTP/FTPS 传输排空（总计最长 `drain_timeout_secs` 秒），最后退出进程由 `systemd` 自动拉起加载新端口。
 - **响应（`200 OK`）**：
   ```json
   {
@@ -87,10 +87,12 @@ curl -sS -X POST "https://<gateway-host>:8443/internal/reload" \
     "restarting": true,
     "draining": false,
     "active_conns": 1,
+    "https_active_conns": 1,
+    "protocol_active_conns": 0,
     "drain_timeout_secs": 55
   }
   ```
-  - `draining`：`active_conns > 1` 时为 `true`，供管理后台区分「正在排空活跃传输」与「启动失败」。
+  - `draining`：`https_active_conns > 1 || protocol_active_conns > 0` 时为 `true`（同时计入活跃的 SFTP 与 FTP/FTPS 会话），供管理后台区分「正在排空活跃传输」与「启动失败」。
 
 ---
 

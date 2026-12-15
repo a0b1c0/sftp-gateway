@@ -8,7 +8,7 @@
 
 1. **绝不碰同机其他业务服务**：共用主机上除了 `sftp-gateway`（以及明确核实为 0 容器、0 镜像的空闲 Docker）外，同机共存服务（如 `agent-bridge-rs`、`cloudflared`、`valkey-sentinel-arbiter` 等）**严禁重启、严禁改配置、严禁顺带清理波及**。每次更新网关前后必须比对同机服务 `MainPID`，确保 100% 零影响。
 2. **严禁在 1 核小内存目标机上编译或跑 Docker**：在本地开发机 `cargo build --release` + `strip`（体积从 ~36 MiB 压到 ~28 MiB），校验 `SHA-256` 后 `scp` 上传、保留 `.bak` 原子替换。
-3. **严格遵守「先扩表 → 再发代码」顺序**：涉及新列或新索引（如 `sql/migrations/0002_xshipping_managed_users.sql`、`idx_audit_logs_admin_ip`），必须先执行幂等增量 SQL，再发布 Worker 和 Rust 网关。
+3. **严格遵守「先扩表 → 再发代码」顺序**：涉及新列或新索引（如 `sql/migrations/0002_xshipping_managed_users.sql`、`sql/migrations/0003_audit_logs_admin_ip_idx.sql`），必须先执行幂等增量 SQL，再发布 Worker 和 Rust 网关。
 4. **绝不把真实配置与令牌提交进 Git**：非密钥部署参数放 `env/deploy.env`，令牌放 `env/secrets.env`（均已加入 `.gitignore`，并设置 `chmod 600`）；仓库内只保留脱敏模板 `env/*.example`。
 5. **发布 `admin-worker` 必须显式传真实 `--var` 与 `--keep-vars`**：仓库中的 `admin-worker/wrangler.toml` 是脱敏示例占位值，直接 `wrangler deploy` 会覆盖线上 `XSQLD_DB_URL`、`GATEWAY_HOST`、`S3_BUCKET_LABEL`！
 
@@ -45,7 +45,7 @@ chmod 600 env/deploy.env env/secrets.env
 # 4. 独立执行全链路冒烟验收
 ./scripts/deploy.sh smoke
 
-# 5. 秒级回滚（任一侧异常 10 秒恢复）
+# 5. 秒级回滚（幂等恢复 .bak 二进制与 .service.bak 单元、校验同机 PID 未变并自动冒烟）
 ./scripts/deploy.sh rollback-gateway
 ./scripts/deploy.sh rollback-worker
 ```

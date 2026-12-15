@@ -210,8 +210,8 @@ pub(crate) fn parse_retry_after(header_val: &str, now: DateTime<Utc>) -> Option<
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
         let diff = dt.with_timezone(&Utc).signed_duration_since(now);
-        let secs = diff.num_seconds().max(0) as u64;
-        let clamped = Duration::from_secs(secs)
+        let dur = diff.to_std().unwrap_or(Duration::ZERO);
+        let clamped = dur
             .min(XQUEUED_RETRY_AFTER_CAP)
             .max(XQUEUED_RETRY_AFTER_MIN);
         return Some(clamped);
@@ -460,7 +460,19 @@ async fn dispatch_xqueued_inbound_notification(
         let resp = match send_res {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
+                let is_builder = e.is_builder();
                 let safe_err = e.without_url();
+                if is_builder {
+                    tracing::error!(
+                        runtime_env = target.env_label,
+                        binding_id = %job.binding_id,
+                        key = %job.key,
+                        attempt,
+                        error = %safe_err,
+                        "xqueued publish request build error (permanent; skipping retries)"
+                    );
+                    return;
+                }
                 if attempt < XQUEUED_MAX_ATTEMPTS {
                     let delay = jittered_backoff(attempt - 1);
                     tracing::warn!(
@@ -1805,16 +1817,31 @@ mod tests {
     #[tokio::test]
     async fn test_xqueued_slow_staging_does_not_block_prod() {
         use axum::{routing::post, Json, Router};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let prod_done = Arc::new(AtomicBool::new(false));
         let prod_done_c = prod_done.clone();
+        let stg_entered = Arc::new(AtomicUsize::new(0));
+        let stg_entered_c = stg_entered.clone();
+        let stg_all_entered = Arc::new(Notify::new());
+        let stg_all_entered_c = stg_all_entered.clone();
+        let release_stg = Arc::new(Notify::new());
+        let release_stg_c = release_stg.clone();
 
         let slow_stg = Router::new().route(
             "/v1/queues/sftp-inbound/messages",
-            post(|| async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                Json(serde_json::json!({"messages": [{"id": "m_stg", "deduplicated": false}]}))
+            post(move || {
+                let entered = stg_entered_c.clone();
+                let all_entered = stg_all_entered_c.clone();
+                let release = release_stg_c.clone();
+                async move {
+                    let count = entered.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count >= XQUEUED_MAX_IN_FLIGHT_PER_ENV {
+                        all_entered.notify_waiters();
+                    }
+                    release.notified().await;
+                    Json(serde_json::json!({"messages": [{"id": "m_stg", "deduplicated": false}]}))
+                }
             }),
         );
         let fast_prd = Router::new().route(
@@ -1849,16 +1876,35 @@ mod tests {
         };
         let notifier = XqueuedInboundNotifier::spawn(&xs_cfg, op).unwrap();
 
+        // Saturate ALL staging worker permits (4 in-flight + 1 queued) before enqueuing prod
+        for i in 0..=XQUEUED_MAX_IN_FLIGHT_PER_ENV {
+            notifier.try_enqueue(InboundNotifyJob {
+                runtime_env: "staging".into(),
+                api_env: "test".into(),
+                binding_id: "b_stg".into(),
+                key: format!("slow_{i}.xml"),
+                filename: format!("slow_{i}.xml"),
+                s3_key: format!("xshipping/staging/test/b_stg/inbox/slow_{i}.xml"),
+                size_bytes: 10,
+            });
+        }
+
+        // Wait until all 4 staging permits are actively blocked in-flight
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = stg_all_entered.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if stg_entered.load(Ordering::SeqCst) >= XQUEUED_MAX_IN_FLIGHT_PER_ENV {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("staging workers should saturate all 4 in-flight permits");
+
         let started = std::time::Instant::now();
-        notifier.try_enqueue(InboundNotifyJob {
-            runtime_env: "staging".into(),
-            api_env: "test".into(),
-            binding_id: "b_stg".into(),
-            key: "slow.xml".into(),
-            filename: "slow.xml".into(),
-            s3_key: "xshipping/staging/test/b_stg/inbox/slow.xml".into(),
-            size_bytes: 10,
-        });
         notifier.try_enqueue(InboundNotifyJob {
             runtime_env: "prod".into(),
             api_env: "live".into(),
@@ -1875,14 +1921,46 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(prod_done.load(Ordering::SeqCst), "prod must complete immediately");
+        assert!(
+            prod_done.load(Ordering::SeqCst),
+            "prod must complete immediately even when staging is 100% saturated"
+        );
+        assert_eq!(
+            stg_entered.load(Ordering::SeqCst),
+            XQUEUED_MAX_IN_FLIGHT_PER_ENV,
+            "all 4 staging permits should still be saturated while prod finishes"
+        );
         assert!(
             started.elapsed() < Duration::from_millis(600),
-            "prod notification was blocked by slow staging (elapsed={:?})",
+            "prod notification was blocked by saturated staging (elapsed={:?})",
             started.elapsed()
         );
 
+        release_stg.notify_waiters();
         s1.abort();
         s2.abort();
+    }
+
+    #[test]
+    fn test_parse_retry_after_http_date_preserves_subsecond_precision() {
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00.250Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parsed = parse_retry_after("Mon, 14 Dec 2026 00:00:02 GMT", now).unwrap();
+        assert_eq!(parsed, Duration::from_millis(1750));
+
+        // Slightly in the future (< 1s) should preserve exact sub-second value (>= 100ms floor)
+        let now_close = DateTime::parse_from_rfc3339("2026-12-14T00:00:01.400Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parsed_close = parse_retry_after("Mon, 14 Dec 2026 00:00:02 GMT", now_close).unwrap();
+        assert_eq!(parsed_close, Duration::from_millis(600));
+
+        // Past HTTP-date clamps to 100ms minimum floor
+        let now_past = DateTime::parse_from_rfc3339("2026-12-14T00:00:05.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parsed_past = parse_retry_after("Mon, 14 Dec 2026 00:00:02 GMT", now_past).unwrap();
+        assert_eq!(parsed_past, XQUEUED_RETRY_AFTER_MIN);
     }
 }

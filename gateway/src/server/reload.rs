@@ -154,6 +154,7 @@ struct ReloadState {
     ready: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
+    protocol_active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
 }
 
@@ -245,10 +246,14 @@ async fn handle_restart(State(state): State<ReloadState>, headers: HeaderMap) ->
         )
             .into_response();
     }
-    let active = state.active_conns.load(Ordering::Acquire);
-    let draining = active > 1;
+    let https_active = state.active_conns.load(Ordering::Acquire);
+    let protocol_active = state.protocol_active_conns.load(Ordering::Acquire);
+    let total_active = https_active.saturating_add(protocol_active);
+    let draining = https_active > 1 || protocol_active > 0;
     tracing::info!(
-        active_conns = active,
+        active_conns = total_active,
+        https_active_conns = https_active,
+        protocol_active_conns = protocol_active,
         draining,
         drain_timeout_secs = state.drain_timeout_secs,
         "accepted graceful restart request via /internal/restart"
@@ -267,7 +272,9 @@ async fn handle_restart(State(state): State<ReloadState>, headers: HeaderMap) ->
             "ok": true,
             "restarting": true,
             "draining": draining,
-            "active_conns": active,
+            "active_conns": total_active,
+            "https_active_conns": https_active,
+            "protocol_active_conns": protocol_active,
             "drain_timeout_secs": state.drain_timeout_secs,
         })),
     )
@@ -292,6 +299,7 @@ pub fn build_internal_https_router(
         Arc::new(AtomicBool::new(false)),
         xshipping_state,
         Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
         DEFAULT_GRACEFUL_DRAIN_SECS,
     )
 }
@@ -306,6 +314,7 @@ fn build_internal_https_router_with_metrics(
     draining: Arc<AtomicBool>,
     xshipping_state: Arc<XshippingApiState>,
     active_conns: Arc<AtomicUsize>,
+    protocol_active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
 ) -> Router {
     let reload_state = ReloadState {
@@ -316,6 +325,7 @@ fn build_internal_https_router_with_metrics(
         ready,
         draining,
         active_conns,
+        protocol_active_conns,
         drain_timeout_secs,
     };
 
@@ -677,6 +687,7 @@ pub async fn run_reload_server(
     ready: Arc<AtomicBool>,
     xshipping_state: Arc<XshippingApiState>,
     drain_timeout: Duration,
+    protocol_active_conns: Arc<AtomicUsize>,
 ) -> Result<()> {
     let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
     let listener = TcpListener::bind(&listen_addr)
@@ -694,6 +705,7 @@ pub async fn run_reload_server(
         draining.clone(),
         xshipping_state,
         active_conns.clone(),
+        protocol_active_conns,
         drain_timeout.as_secs(),
     );
 
@@ -1088,5 +1100,61 @@ mod tests {
                 .expect("wait_for_active_conns_drain lost wakeup!")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_restart_reports_draining_when_protocol_sessions_active() {
+        let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let ready = Arc::new(AtomicBool::new(true));
+        let draining_flag = Arc::new(AtomicBool::new(false));
+        let xs_state = Arc::new(
+            XshippingApiState::from_config(&XshippingConfig::default(), db, auth.clone(), op)
+                .unwrap(),
+        );
+        let https_active = Arc::new(AtomicUsize::new(1));
+        let proto_active = Arc::new(AtomicUsize::new(2));
+
+        let app = build_internal_https_router_with_metrics(
+            "secret-reload-tok".into(),
+            auth,
+            shutdown_tx,
+            RuntimePorts {
+                sftp_enabled: true,
+                sftp_port: 2222,
+                ftp_enabled: true,
+                ftp_port: 21,
+                pasv_start: 50000,
+                pasv_end: 50009,
+                reload_port: 8443,
+            },
+            ready,
+            draining_flag,
+            xs_state,
+            https_active,
+            proto_active,
+            55,
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/restart")
+                    .header("authorization", "Bearer secret-reload-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["draining"], true);
+        assert_eq!(json["active_conns"], 3);
+        assert_eq!(json["https_active_conns"], 1);
+        assert_eq!(json["protocol_active_conns"], 2);
     }
 }

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::io::{Cursor, Read};
 
 pub const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024; // 16 MiB bomb ceiling
@@ -26,7 +26,7 @@ impl std::error::Error for DecompressError {}
 
 pub fn decompress_gzip_bounded(input: &[u8], max_bytes: usize) -> std::result::Result<Vec<u8>, DecompressError> {
     let cap = max_bytes.min(MAX_DECOMPRESSED_BYTES);
-    let decoder = GzDecoder::new(input);
+    let decoder = MultiGzDecoder::new(input);
     let mut limited = decoder.take((cap as u64).saturating_add(1));
     let mut out = Vec::new();
     limited
@@ -197,6 +197,36 @@ mod tests {
             decompress_gzip_bounded(&bomb, MAX_DECOMPRESSED_BYTES),
             Err(DecompressError::BombExceeded)
         );
+    }
+
+    #[test]
+    fn test_gzip_decompress_multi_member_cap_and_corrupt() {
+        let mut enc1 = GzEncoder::new(Vec::new(), Compression::default());
+        enc1.write_all(b"part-one-").unwrap();
+        let mut combined = enc1.finish().unwrap();
+
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(b"part-two").unwrap();
+        combined.extend_from_slice(&enc2.finish().unwrap());
+
+        let plain = decompress_gzip_bounded(&combined, MAX_DECOMPRESSED_BYTES).unwrap();
+        assert_eq!(plain, b"part-one-part-two");
+
+        // Multi-member exceeding cap must still fail closed with BombExceeded
+        assert_eq!(
+            decompress_gzip_bounded(&combined, 12),
+            Err(DecompressError::BombExceeded)
+        );
+
+        // Corrupted trailing bytes after a valid first member must return InvalidArchive
+        let mut enc_ok = GzEncoder::new(Vec::new(), Compression::default());
+        enc_ok.write_all(b"valid-first").unwrap();
+        let mut corrupted = enc_ok.finish().unwrap();
+        corrupted.extend_from_slice(&[0x1f, 0x8b, 0x08, 0xff, 0x00]);
+        assert!(matches!(
+            decompress_gzip_bounded(&corrupted, MAX_DECOMPRESSED_BYTES),
+            Err(DecompressError::InvalidArchive(_))
+        ));
     }
 
     #[test]

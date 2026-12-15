@@ -204,16 +204,30 @@ async fn main() -> Result<()> {
 
     // Start core SFTP and FTP servers FIRST so startup bind/cert failures are caught
     // before the internal reload webhook ever reports runtime_ports as live.
+    let drain_secs = cfg
+        .xshipping
+        .graceful_shutdown_secs
+        .clamp(5, MAX_GRACEFUL_DRAIN_SECS);
+    let drain_timeout = Duration::from_secs(drain_secs);
+    let protocol_active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     if cfg.sftp.enabled {
         let sftp_cfg = cfg.sftp.clone();
         let sftp_auth = auth.clone();
         let sftp_vfs = vfs.clone();
         let sftp_shutdown = shutdown_rx.clone();
         let sftp_shutdown_check = shutdown_rx.clone();
+        let sftp_active_conns = protocol_active_conns.clone();
         let tx = fatal_tx.clone();
         critical_tasks.spawn(async move {
-            let res =
-                server::sftp::run_sftp_server(sftp_cfg, sftp_auth, sftp_vfs, sftp_shutdown).await;
+            let res = server::sftp::run_sftp_server(
+                sftp_cfg,
+                sftp_auth,
+                sftp_vfs,
+                sftp_shutdown,
+                sftp_active_conns,
+            )
+            .await;
             let reason = match &res {
                 Err(e) => format!("SFTP server failed: {e:#}"),
                 Ok(()) => "SFTP server exited unexpectedly".to_string(),
@@ -232,9 +246,19 @@ async fn main() -> Result<()> {
         let ftp_vfs = vfs.clone();
         let ftp_shutdown = shutdown_rx.clone();
         let ftp_shutdown_check = shutdown_rx.clone();
+        let ftp_active_conns = protocol_active_conns.clone();
+        let ftp_drain_timeout = drain_timeout;
         let tx = fatal_tx.clone();
         critical_tasks.spawn(async move {
-            let res = server::ftp::run_ftp_server(ftp_cfg, ftp_auth, ftp_vfs, ftp_shutdown).await;
+            let res = server::ftp::run_ftp_server(
+                ftp_cfg,
+                ftp_auth,
+                ftp_vfs,
+                ftp_shutdown,
+                ftp_active_conns,
+                ftp_drain_timeout,
+            )
+            .await;
             let reason = match &res {
                 Err(e) => format!("FTP server failed: {e:#}"),
                 Ok(()) => "FTP server exited unexpectedly".to_string(),
@@ -268,12 +292,6 @@ async fn main() -> Result<()> {
 
     startup_ready.store(true, Ordering::Release);
 
-    let drain_secs = cfg
-        .xshipping
-        .graceful_shutdown_secs
-        .clamp(5, MAX_GRACEFUL_DRAIN_SECS);
-    let drain_timeout = Duration::from_secs(drain_secs);
-
     // Optional internal HTTPS server (:8443 locked) hosting /internal/reload, /internal/restart,
     // and /internal/v1/xshipping/* with 55s default (60s max) graceful drain.
     let mut reload_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
@@ -298,6 +316,7 @@ async fn main() -> Result<()> {
                 let r_shutdown_check = shutdown_rx.clone();
                 let r_ready = startup_ready.clone();
                 let r_xs = xshipping_state.clone();
+                let r_proto_active = protocol_active_conns.clone();
                 let tx = fatal_tx.clone();
                 let runtime_ports = server::reload::RuntimePorts {
                     sftp_enabled: cfg.sftp.enabled,
@@ -321,6 +340,7 @@ async fn main() -> Result<()> {
                         r_ready,
                         r_xs,
                         drain_timeout,
+                        r_proto_active,
                     )
                     .await;
                     if !*r_shutdown_check.borrow() {

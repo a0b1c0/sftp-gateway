@@ -539,6 +539,33 @@ async function loadGatewayPorts(env) {
   return { ...DEFAULT_PORTS, reload_port: LOCKED_RELOAD_PORT };
 }
 
+async function loadGatewayPortsStrict(env) {
+  const { rows } = await xsqldQuery(
+    env,
+    "SELECT value, updated_at FROM gateway_settings WHERE key = 'ports' LIMIT 1"
+  );
+  if (!rows || rows.length === 0) {
+    return {
+      ports: { ...DEFAULT_PORTS, reload_port: LOCKED_RELOAD_PORT },
+      updatedAt: null,
+      exists: false,
+    };
+  }
+  const raw = rows[0]?.value;
+  if (!raw) {
+    throw new Error("gateway_settings['ports'] row is corrupted (empty value)");
+  }
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("gateway_settings['ports'] payload is not a valid JSON object");
+  }
+  return {
+    ports: { ...DEFAULT_PORTS, ...parsed, reload_port: LOCKED_RELOAD_PORT },
+    updatedAt: rows[0]?.updated_at ?? null,
+    exists: true,
+  };
+}
+
 async function isXshippingManagedUser(env, userId) {
   const { rows } = await xsqldQuery(
     env,
@@ -607,6 +634,27 @@ async function loadUpcloudFirewallCred(env) {
   });
   const parsed = JSON.parse(plain);
   if (!parsed?.server_uuid || !parsed?.auth_header) return null;
+  return parsed;
+}
+
+async function loadUpcloudFirewallCredStrict(env) {
+  if (!env.APP_MASTER_KEY) return null;
+  const { rows } = await xsqldQuery(
+    env,
+    "SELECT ciphertext FROM app_secrets WHERE key = 'upcloud_firewall' LIMIT 1"
+  );
+  if (!rows || rows.length === 0) return null;
+  const ct = rows[0]?.ciphertext;
+  if (!ct) {
+    throw new Error("upcloud_firewall secret row is corrupted (empty ciphertext)");
+  }
+  const plain = await decryptAes256Gcm(ct, env.APP_MASTER_KEY, "app_secrets:upcloud_firewall", {
+    allowLegacy: true,
+  });
+  const parsed = JSON.parse(plain);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !parsed.server_uuid || !parsed.auth_header) {
+    throw new Error("upcloud_firewall payload is invalid");
+  }
   return parsed;
 }
 
@@ -1447,15 +1495,23 @@ export default {
 
       if (targetMatch && method === "DELETE") {
         const tid = uuidBlob(targetMatch[1]);
-        const [rRef, pRef] = await Promise.all([
+        const [rRef, pRef, jRef] = await Promise.all([
           xsqldQuery(env, "SELECT COUNT(*) AS cnt FROM delivery_routes WHERE target_id = ?", [tid]),
           xsqldQuery(env, "SELECT COUNT(*) AS cnt FROM pull_schedules WHERE target_id = ?", [tid]),
+          xsqldQuery(
+            env,
+            "SELECT COUNT(*) AS cnt FROM delivery_jobs WHERE target_id = ? AND status IN ('pending', 'running')",
+            [tid]
+          ),
         ]);
         const rCnt = Number(rRef.rows?.[0]?.cnt || 0);
         const pCnt = Number(pRef.rows?.[0]?.cnt || 0);
-        if (rCnt > 0 || pCnt > 0) {
+        const jCnt = Number(jRef.rows?.[0]?.cnt || 0);
+        if (rCnt > 0 || pCnt > 0 || jCnt > 0) {
           return json(
-            { error: `该目标正被 ${rCnt} 条自动路由和 ${pCnt} 个定时拉取任务引用，请先删除关联配置` },
+            {
+              error: `该目标正被 ${rCnt} 条自动路由、${pCnt} 个定时拉取任务和 ${jCnt} 个待执行/运行中投递任务引用，请先处理后再删除`,
+            },
             409
           );
         }
@@ -1696,7 +1752,7 @@ export default {
       if (retryMatch && method === "POST") {
         const { affected } = await xsqldQuery(
           env,
-          "UPDATE delivery_jobs SET status = 'pending', retry_count = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE id = ? AND status IN ('failed', 'pending')",
+          "UPDATE delivery_jobs SET status = 'pending', retry_count = 0, next_retry_at = ?, last_error = '', finished_at = NULL, updated_at = ? WHERE id = ? AND status IN ('failed', 'pending')",
           [now, now, uuidBlob(retryMatch[1])]
         );
         if (affected === 0) {
@@ -1814,6 +1870,9 @@ export default {
 
         let password_hash = existing.password_hash || null;
         if (newPassword.length > 0) {
+          if (newPassword !== newPassword.trim()) {
+            return json({ error: "管理员新密码不能包含首尾空格" }, 400);
+          }
           if (newPassword.length < 10) {
             return json({ error: "管理员新密码长度不能少于 10 位" }, 400);
           }
@@ -2197,23 +2256,100 @@ export default {
           return json({ error: e.message }, 400);
         }
 
-        const oldPorts = await loadGatewayPorts(env);
-        const cred = await loadUpcloudFirewallCred(env).catch(() => null);
+        let oldState;
+        try {
+          oldState = await loadGatewayPortsStrict(env);
+        } catch {
+          return json({ error: "当前端口配置读取失败，拒绝覆盖修改，请稍后重试" }, 503);
+        }
+        const oldPorts = oldState.ports;
+
+        let cred;
+        try {
+          cred = await loadUpcloudFirewallCredStrict(env);
+        } catch {
+          return json({ error: "UpCloud 防火墙凭据读取失败，拒绝在未同步防火墙的情况下修改端口" }, 503);
+        }
         const desired = buildDesiredManagedRules(nextPorts);
 
-        // 1. Add new UpCloud firewall rules FIRST (safe add-before-delete)
-        if (cred) {
-          await addMissingManagedRules(cred, desired);
+        // 1. Persist new ports to XSQLD gateway_settings with optimistic concurrency check FIRST
+        // (avoids mutating UpCloud firewall rules on 409 conflicts or DB errors; gateway does not switch ports until step 3)
+        const writeNow =
+          oldState.updatedAt !== null && Number.isFinite(Number(oldState.updatedAt))
+            ? Math.max(now, Number(oldState.updatedAt) + 1)
+            : now;
+        let writeRes;
+        if (oldState.exists) {
+          if (oldState.updatedAt !== null && oldState.updatedAt !== undefined) {
+            writeRes = await xsqldQuery(
+              env,
+              "UPDATE gateway_settings SET value = ?, updated_at = ? WHERE key = 'ports' AND updated_at = ?",
+              [JSON.stringify(nextPorts), writeNow, oldState.updatedAt]
+            );
+          } else {
+            writeRes = await xsqldQuery(
+              env,
+              "UPDATE gateway_settings SET value = ?, updated_at = ? WHERE key = 'ports' AND updated_at IS NULL",
+              [JSON.stringify(nextPorts), writeNow]
+            );
+          }
+        } else {
+          writeRes = await xsqldQuery(
+            env,
+            "INSERT INTO gateway_settings (id, key, value, updated_at) VALUES (?, 'ports', ?, ?) ON CONFLICT(key) DO NOTHING",
+            [uuidBlob(newId()), JSON.stringify(nextPorts), writeNow]
+          );
+        }
+        if (writeRes.affected === 0) {
+          return json(
+            {
+              error: "端口配置已被其他操作并发修改，请刷新后重试",
+              code: "ports_concurrent_update",
+            },
+            409
+          );
         }
 
-        // 2. Persist new ports to XSQLD gateway_settings
-        const id = newId();
-        await xsqldQuery(
-          env,
-          `INSERT INTO gateway_settings (id, key, value, updated_at) VALUES (?, 'ports', ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-          [uuidBlob(id), JSON.stringify(nextPorts), now]
-        );
+        // 2. Add new UpCloud firewall rules BEFORE triggering gateway restart (safe add-before-delete).
+        // If UpCloud API fails, conditionally roll back our DB write so DB stays aligned.
+        if (cred) {
+          try {
+            await addMissingManagedRules(cred, desired);
+          } catch (e) {
+            let fwFailRolledBack = false;
+            try {
+              const rbRes = oldState.exists
+                ? await xsqldQuery(
+                    env,
+                    "UPDATE gateway_settings SET value = ?, updated_at = ? WHERE key = 'ports' AND updated_at = ?",
+                    [JSON.stringify(oldPorts), Math.max(Date.now(), writeNow + 1), writeNow]
+                  )
+                : await xsqldQuery(
+                    env,
+                    "DELETE FROM gateway_settings WHERE key = 'ports' AND updated_at = ?",
+                    [writeNow]
+                  );
+              fwFailRolledBack = rbRes.affected > 0;
+            } catch {
+              fwFailRolledBack = false;
+            }
+            const fwErr = e?.message || String(e);
+            await writeAdminAudit(env, request, {
+              action: "ports_update",
+              path: `sftp:${nextPorts.sftp_enabled ? nextPorts.sftp_port : "off"},ftp:${nextPorts.ftp_enabled ? nextPorts.ftp_port : "off"}`,
+              status: "error",
+              detail: `upcloud_add_failed=${fwErr}, rolled_back=${fwFailRolledBack}`,
+            });
+            return json(
+              {
+                ok: false,
+                rolled_back: fwFailRolledBack,
+                error: `UpCloud 防火墙放行新端口失败，已中止重启${fwFailRolledBack ? "并回滚端口配置" : "（DB 回滚未覆盖更新变更）"}：${fwErr}`,
+              },
+              502
+            );
+          }
+        }
 
         // 3. Trigger graceful gateway restart via old reload port
         let restarted = false;
@@ -2290,16 +2426,28 @@ export default {
           let fwPrunedOnRollback = false;
           const rollbackErrs = [];
 
-          // 5a. Roll back gateway_settings['ports'] in XSQLD to oldPorts
+          // 5a. Conditionally roll back gateway_settings['ports'] ONLY if our write is still latest
           try {
-            const rbNow = Date.now();
-            await xsqldQuery(
-              env,
-              `INSERT INTO gateway_settings (id, key, value, updated_at) VALUES (?, 'ports', ?, ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-              [uuidBlob(newId()), JSON.stringify(oldPorts), rbNow]
-            );
-            rolledBack = true;
+            let rbRes;
+            if (oldState.exists) {
+              const rbNow = Math.max(Date.now(), writeNow + 1);
+              rbRes = await xsqldQuery(
+                env,
+                "UPDATE gateway_settings SET value = ?, updated_at = ? WHERE key = 'ports' AND updated_at = ?",
+                [JSON.stringify(oldPorts), rbNow, writeNow]
+              );
+            } else {
+              rbRes = await xsqldQuery(
+                env,
+                "DELETE FROM gateway_settings WHERE key = 'ports' AND updated_at = ?",
+                [writeNow]
+              );
+            }
+            if (rbRes.affected === 0) {
+              rollbackErrs.push("检测到更新的并发端口变更，已跳过回滚覆盖");
+            } else {
+              rolledBack = true;
+            }
           } catch (e) {
             rollbackErrs.push(`DB回滚失败: ${e?.message || String(e)}`);
           }
