@@ -79,9 +79,21 @@ pub fn is_size_unsupported_error(err: &FtpError) -> bool {
     }
 }
 
-pub fn is_ftp_not_found(err: &FtpError) -> bool {
+pub fn is_ftp_550_not_found_hint(err: &FtpError) -> bool {
     match err {
-        FtpError::UnexpectedResponse(resp) => resp.status.code() == 550,
+        FtpError::UnexpectedResponse(resp) if resp.status.code() == 550 => {
+            let body = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+            // RFC 959 §4.2.2 overloads 550 for both missing files AND permission/read-only/lock errors.
+            !body.contains("permission")
+                && !body.contains("denied")
+                && !body.contains("access")
+                && !body.contains("read-only")
+                && !body.contains("readonly")
+                && !body.contains("forbidden")
+                && !body.contains("not permitted")
+                && !body.contains("locked")
+                && !body.contains("busy")
+        }
         _ => false,
     }
 }
@@ -850,10 +862,23 @@ pub async fn xshipping_push_ftp(
     // 3. Guard I2(3): Split RNFR (`before_rename`) vs RNTO (`during_or_after_rename`)
     if opts.atomic_rename {
         if opts.allow_posix_overwrite {
-            // FTP RNTO on many servers refuses existing destination; best-effort remove
-            // target only when overwrite is explicitly allowed, marking uncertain first.
+            // FTP RNTO on many servers refuses existing destination; remove target only when
+            // overwrite is explicitly allowed, marking uncertain first. NEVER swallow a DELE
+            // timeout and reuse the control channel (RFC 959 lockstep framing would desync).
             entered_uncertain_phase.store(true, Ordering::Release);
-            rm_ftp_bounded(&mut ftp, &opts.filename).await;
+            match timeout(XSHIPPING_FTP_CLEANUP_RM_TIMEOUT, ftp.rm(&opts.filename)).await {
+                Ok(Ok(())) | Ok(Err(_)) => {}
+                Err(_) => {
+                    return OutboundPushReply::err(
+                        "during_or_after_rename",
+                        false,
+                        Some("rename_uncertain"),
+                        "FTP_OVERWRITE_DELETE_TIMEOUT",
+                        format!("FTP pre-rename DELE '{}' timed out", opts.filename),
+                        t0,
+                    );
+                }
+            }
         }
         if let Err((phase, retryable, outcome, code, msg)) = ftp_split_rename(
             &mut ftp,
@@ -863,6 +888,19 @@ pub async fn xshipping_push_ftp(
         )
         .await
         {
+            // Once `allow_posix_overwrite` entered the uncertain phase (target may have been deleted),
+            // never downgrade back to `before_rename + retryable=true` or delete the uploaded temp file.
+            if opts.allow_posix_overwrite {
+                quit_ftp_bounded(&mut ftp).await;
+                return OutboundPushReply::err(
+                    "during_or_after_rename",
+                    false,
+                    Some("rename_uncertain"),
+                    code,
+                    msg,
+                    t0,
+                );
+            }
             if phase == "before_rename" {
                 rm_ftp_bounded(&mut ftp, &upload_name).await;
             }
@@ -1076,6 +1114,15 @@ pub async fn xshipping_pull_ack_ftp(
             );
             break;
         }
+        if !exceeded_download_cap && raw_bytes.len() as u64 != size {
+            tracing::warn!(
+                remote_path = %remote_path,
+                expected = size,
+                actual = raw_bytes.len(),
+                "FTP pull-ack size mismatch (concurrent write or truncated stream); skipping for next poll"
+            );
+            continue;
+        }
         let item = if exceeded_download_cap {
             PulledAckFile {
                 remote_path,
@@ -1255,12 +1302,20 @@ pub async fn xshipping_ack_remote_ftp(
                 error_code: None,
                 error_message: None,
             },
-            Err(e) if is_ftp_not_found(&e) => OutboundAckRemoteReply {
-                ok: true,
-                action: Some("already_deleted".to_string()),
-                error_code: None,
-                error_message: None,
-            },
+            Err(e) if is_ftp_550_not_found_hint(&e) => {
+                // RFC 959 §4.2.2 reuses 550 for permission/lock errors; verify absence via SIZE
+                // before declaring idempotent `already_deleted`.
+                match timeout(Duration::from_secs(3), ftp.size(&full_path)).await {
+                    Ok(Ok(_)) => OutboundAckRemoteReply::err("FTP_DELETE_FAILED", e.to_string()),
+                    Ok(Err(se)) if is_ftp_550_not_found_hint(&se) => OutboundAckRemoteReply {
+                        ok: true,
+                        action: Some("already_deleted".to_string()),
+                        error_code: None,
+                        error_message: None,
+                    },
+                    _ => OutboundAckRemoteReply::err("FTP_DELETE_FAILED", e.to_string()),
+                }
+            }
             Err(e) => OutboundAckRemoteReply::err("FTP_DELETE_FAILED", e.to_string()),
         },
         "move_archive" => {
@@ -1438,5 +1493,32 @@ mod tests {
         assert_eq!(err2.3, "FTP_RNTO_FAILED");
         assert!(uncertain2.load(Ordering::Acquire));
         server_rnto_fail.await.unwrap();
+    }
+
+    #[test]
+    fn test_is_ftp_550_not_found_hint_distinguishes_permission_denied() {
+        let mk = |code: Status, body: &[u8]| {
+            FtpError::UnexpectedResponse(suppaftp::types::Response::new(code, body.to_vec()))
+        };
+        assert!(is_ftp_550_not_found_hint(&mk(
+            Status::FileUnavailable,
+            b"550 No such file or directory\r\n"
+        )));
+        assert!(!is_ftp_550_not_found_hint(&mk(
+            Status::FileUnavailable,
+            b"550 Permission denied.\r\n"
+        )));
+        assert!(!is_ftp_550_not_found_hint(&mk(
+            Status::FileUnavailable,
+            b"550 Access is denied.\r\n"
+        )));
+        assert!(!is_ftp_550_not_found_hint(&mk(
+            Status::FileUnavailable,
+            b"550 Read-only file system\r\n"
+        )));
+        assert!(!is_ftp_550_not_found_hint(&mk(
+            Status::CommandNotImplemented,
+            b"502 Command not implemented\r\n"
+        )));
     }
 }

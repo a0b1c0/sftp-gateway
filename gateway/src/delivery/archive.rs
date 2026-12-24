@@ -135,6 +135,7 @@ pub fn maybe_decompress_by_filename_bounded(
 /// so slow or malicious archives never starve async worker threads.
 /// Accepts `impl Into<Bytes>` so uncompressed payloads pass through with zero copy,
 /// and enforces `max_bytes` directly inside the bounded decompressor.
+#[cfg(test)]
 pub async fn maybe_decompress_by_filename_async(
     filename: String,
     raw: impl Into<Bytes>,

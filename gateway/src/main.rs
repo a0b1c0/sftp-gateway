@@ -181,7 +181,7 @@ async fn main() -> Result<()> {
         tracing::info!(fingerprint = %fp, "registered self SSH host key fingerprint for anti-self-loop guard");
         self_host_key_fps.insert(fp);
     }
-    let self_ips = collect_self_ips(&cfg);
+    let self_ips = collect_self_ips(&cfg).await;
     if !self_ips.is_empty() {
         tracing::info!(count = self_ips.len(), "registered self IPs for anti-self-loop guard");
     }
@@ -577,7 +577,7 @@ fn format_critical_exit(
     }
 }
 
-fn collect_self_ips(cfg: &AppConfig) -> std::collections::BTreeSet<std::net::IpAddr> {
+async fn collect_self_ips(cfg: &AppConfig) -> std::collections::BTreeSet<std::net::IpAddr> {
     use crate::delivery::net_guard::canonical_ip;
     let mut ips = std::collections::BTreeSet::new();
     let mut push_ip = |ip: std::net::IpAddr| {
@@ -595,18 +595,37 @@ fn collect_self_ips(cfg: &AppConfig) -> std::collections::BTreeSet<std::net::IpA
             push_ip(sa.ip());
         }
     }
-    if let Ok(ip) = cfg.ftp.passive_host.trim().parse::<std::net::IpAddr>() {
-        push_ip(ip);
+    let passive_host = cfg.ftp.passive_host.trim();
+    if !passive_host.is_empty() {
+        if let Ok(ip) = passive_host.parse::<std::net::IpAddr>() {
+            push_ip(ip);
+        } else if let Ok(Ok(addrs)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::net::lookup_host((passive_host, 0u16)),
+        )
+        .await
+        {
+            for sa in addrs {
+                push_ip(sa.ip());
+            }
+        }
     }
     for raw in &cfg.xshipping.self_ips {
         if let Ok(ip) = raw.trim().parse::<std::net::IpAddr>() {
             push_ip(ip);
         }
     }
-    // Zero-config discovery of primary outbound interface IP (no packets sent over UDP connect)
+    // Zero-config discovery of primary outbound interface IPv4 & IPv6 (no packets sent over UDP connect)
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("1.1.1.1:80").is_ok() {
             if let Ok(local) = sock.local_addr() {
+                push_ip(local.ip());
+            }
+        }
+    }
+    if let Ok(sock6) = std::net::UdpSocket::bind("[::]:0") {
+        if sock6.connect("[2606:4700:4700::1111]:80").is_ok() {
+            if let Ok(local) = sock6.local_addr() {
                 push_ip(local.ip());
             }
         }

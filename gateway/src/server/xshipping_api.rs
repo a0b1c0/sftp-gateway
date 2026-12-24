@@ -2266,7 +2266,7 @@ async fn handle_outbound_push(
         }
     };
 
-    let reply = match tokio::time::timeout(transfer_budget, fut).await {
+    let mut reply = match tokio::time::timeout(transfer_budget, fut).await {
         Ok(res) => res,
         Err(_) => build_outbound_timeout_reply(&entered_uncertain_phase, hard_timeout, t0),
     };
@@ -2284,6 +2284,12 @@ async fn handle_outbound_push(
         "xshipping outbound push finished"
     );
 
+    if !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN") {
+        if reply.outcome.is_none() {
+            reply.outcome = Some("self_loop_rejected".to_string());
+        }
+        return (StatusCode::FORBIDDEN, Json(reply)).into_response();
+    }
     (StatusCode::OK, Json(reply)).into_response()
 }
 
@@ -2610,6 +2616,9 @@ async fn handle_outbound_pull_ack(
         )
             .into_response();
     }
+    if !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN") {
+        return (StatusCode::FORBIDDEN, Json(reply)).into_response();
+    }
     attach_body_guard((StatusCode::OK, Json(reply)).into_response(), mem_guards)
 }
 
@@ -2856,6 +2865,9 @@ async fn handle_outbound_ack_remote(
             format!("ack-remote exceeded {}ms timeout", hard_timeout.as_millis()),
         ),
     };
+    if !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN") {
+        return (StatusCode::FORBIDDEN, Json(reply)).into_response();
+    }
     (StatusCode::OK, Json(reply)).into_response()
 }
 
@@ -3174,7 +3186,7 @@ async fn handle_inbound_get_file(
     // Reserve working-set RAM (raw object + bounded decompression output if applicable) BEFORE `op.read()`
     let working_set_bytes =
         raw_len.saturating_add(if needs_cpu_decompress { max_plain_bytes } else { 0 });
-    let Some(_mem_guard) = state.try_reserve_memory(working_set_bytes) else {
+    let Some(mem_guard) = state.try_reserve_memory(working_set_bytes) else {
         return build_retryable_handler_503(
             false,
             "GATEWAY_OVERLOADED",
@@ -3323,7 +3335,7 @@ async fn handle_inbound_get_file(
         resp.headers_mut()
             .insert(axum::http::HeaderName::from_static("x-sg-filename"), v);
     }
-    resp
+    attach_body_guard(resp, mem_guard)
 }
 
 async fn move_inbound_with_etag_cas(
