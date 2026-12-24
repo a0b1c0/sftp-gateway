@@ -28,6 +28,6 @@ These rules apply to all engineering, maintenance, and deployment tasks in this 
 - **Protocol & Shutdown Hygiene**: Never emit `Connection: close` on HTTP/2 (`RFC 9113`); attach `Retry-After: 5` on all Xshipping data-plane & policy overload `429`/`503` exits (including `SANDBOX_POLICY_UNVERIFIED`; note `AUTH_RELOAD_FAILED` and `/internal/reload` `503` currently omit `Retry-After`); keep `TimeoutStopSec (65s) > hard budget (62s) == protocol wait cap (57s = drain_timeout <= 55s + 2s grace) + xqueued tail (<= 5s)`.
 
 ## 5. Verified Production Baseline (2026-12-24)
-- Rust gateway (`217dda3`, `MainPID=23688`, `117/117` tests; hardened per §4 and [docs/ENGINEERING-PLAYBOOK.md](docs/ENGINEERING-PLAYBOOK.md)), XSQLD schema (`0002` + `0003_audit_logs_admin_ip_idx.sql`), and Cloudflare `admin-worker` (`sftp-gateway-admin`, Version `6373230b-3c4f-4a55-8d20-f1ff7632b444`, `27/27` tests) are deployed and smoke-verified.
+- Rust gateway (`c5cb07c`, `MainPID=24851`, `119/119` tests; zero-I/O `GET /internal/status`, bounded MFT audit hooks, hardened per §4 and [docs/ENGINEERING-PLAYBOOK.md](docs/ENGINEERING-PLAYBOOK.md)), XSQLD schema (`0002` + `0003_audit_logs_admin_ip_idx.sql`), and Cloudflare `admin-worker` (`sftp-gateway-admin`, Version `b0fff14d-b9a6-4bdd-9414-05f4415264e3`, `30/30` tests) are deployed and live-E2E verified (`0` console/CSP errors).
 
 See [docs/DEPLOY.md](docs/DEPLOY.md) for the deployment runbook and [docs/ENGINEERING-PLAYBOOK.md](docs/ENGINEERING-PLAYBOOK.md) for detailed protocol/memory pitfalls and pre-release checklist.
