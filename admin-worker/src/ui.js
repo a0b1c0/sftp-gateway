@@ -231,6 +231,8 @@ ${getAppStyles()}
             </div>
           </div>
 
+          <div id="opsCockpit" class="ops-cockpit" role="region" data-i18n-aria="ops.cockpitAria" aria-label="网关实时运行与队列状态"></div>
+
           <div id="kpiGrid" class="kpi-grid">
             <button type="button" class="kpi-btn" data-jump="partners" data-i18n-title="kpi.partnersSub" title="点击查看合作方账号">
               <span class="kpi-top">
@@ -297,11 +299,12 @@ ${getAppStyles()}
               <table>
                 <thead>
                   <tr>
-                    <th data-i18n="partners.colAccount">合作方 / 账号</th>
-                    <th data-i18n="partners.colStatus">状态</th>
+                    <th><button type="button" class="th-sort-btn" data-action="sort-users" data-field="username"><span data-i18n="partners.colAccount">合作方 / 账号</span><span id="sort-users-username" aria-hidden="true"></span></button></th>
+                    <th><button type="button" class="th-sort-btn" data-action="sort-users" data-field="enabled"><span data-i18n="partners.colStatus">状态</span><span id="sort-users-enabled" aria-hidden="true"></span></button></th>
                     <th data-i18n="partners.colProtocols">允许方式</th>
-                    <th data-i18n="partners.colFolders">授权文件夹</th>
+                    <th data-i18n="partners.colFolders">授权文件夹与存储目录</th>
                     <th data-i18n="partners.colAuth">认证与限制</th>
+                    <th><button type="button" class="th-sort-btn" data-action="sort-users" data-field="last_activity_at"><span data-i18n="partners.colLastActive">最近活跃</span><span id="sort-users-last_activity_at" aria-hidden="true"></span></button></th>
                     <th data-i18n="partners.colActions">操作</th>
                   </tr>
                 </thead>
@@ -350,7 +353,11 @@ ${getAppStyles()}
           </div>
 
           <div class="subtabs" role="tablist">
-            <button type="button" role="tab" aria-selected="true" class="subtab-btn active" data-subtab="transfers-targets">
+            <button type="button" role="tab" aria-selected="true" class="subtab-btn active" data-subtab="transfers-mft">
+              <span data-i18n="sub.transfers-mft">Xshipping 通道流水</span>
+              <span id="cnt-mft" class="subtab-badge">0</span>
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="subtab-btn" data-subtab="transfers-targets">
               <span data-i18n="sub.transfers-targets">外部服务器</span>
               <span id="cnt-targets" class="subtab-badge">0</span>
             </button>
@@ -369,7 +376,37 @@ ${getAppStyles()}
             </button>
           </div>
 
-          <section id="sec-transfers-targets" class="card">
+          <section id="sec-transfers-mft" class="card">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h2 data-i18n="mft.title">Xshipping 托管通道流水</h2>
+                <span class="sub-hint" data-i18n="mft.subHint">实时追踪 Xshipping 物流商外发预报、主动拉回执、远端确认、入站归档与防自环拦截</span>
+              </div>
+              <div class="card-head-actions">
+                <input id="mftSearch" type="search" class="search-input search-input-inline" placeholder="搜索承运商主机、文件名、绑定 ID 或错误码..." data-i18n-placeholder="mft.searchPh" data-i18n-aria="mft.searchAria" aria-label="搜索 Xshipping 通道流水" />
+                ${renderRefreshBtn("transfers-mft")}
+                <button type="button" class="btn btn-ghost btn-sm" data-action="open-mft-in-logs" data-i18n="mft.viewAllLogs">在完整日志中筛选</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th data-i18n="logs.colTime">时间</th>
+                    <th data-i18n="mft.colActor">环境 / 绑定</th>
+                    <th data-i18n="logs.colAction">操作</th>
+                    <th data-i18n="mft.colTarget">目标 / 文件路径</th>
+                    <th data-i18n="logs.colSize">大小</th>
+                    <th data-i18n="logs.colResult">结果</th>
+                    <th data-i18n="logs.colActions">详情</th>
+                  </tr>
+                </thead>
+                <tbody id="tb-mft"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="sec-transfers-targets" class="card hidden">
             <div class="card-head">
               <div class="card-head-left">
                 <h2 data-i18n="targets.title">外部合作方服务器</h2>
@@ -516,17 +553,39 @@ ${getAppStyles()}
                 <span id="logsTotalHint" class="sub-hint num"></span>
               </div>
               <div class="card-head-actions">
+                <button id="exportLogsBtn" type="button" class="btn btn-ghost btn-sm" data-action="export-logs-csv" data-i18n="logs.exportBtn">导出 CSV</button>
                 ${renderRefreshBtn("security-logs")}
               </div>
             </div>
+            <div id="logsSummaryStrip" class="logs-summary-strip hidden" role="status"></div>
             <div class="card-toolbar">
               <div class="chip-bar" data-filter-group="logs">
-                <button type="button" class="chip active" data-filter="all" data-i18n="logs.chipAll">全部记录</button>
+                <button type="button" class="chip active" data-filter="clean" data-i18n="logs.chipClean">全部（已去扫库噪音）</button>
+                <button type="button" class="chip" data-filter="transfers" data-i18n="logs.chipTransfers">仅文件传输</button>
+                <button type="button" class="chip" data-filter="xshipping" data-i18n="logs.chipXshipping">Xshipping MFT</button>
                 <button type="button" class="chip" data-filter="fail" data-i18n="logs.chipFail">仅看失败</button>
-                <button type="button" class="chip" data-filter="partner" data-i18n="logs.chipPartner">合作方传输</button>
+                <button type="button" class="chip" data-filter="auth" data-i18n="logs.chipAuth">登录与扫库</button>
                 <button type="button" class="chip" data-filter="admin" data-i18n="logs.chipAdmin">后台管理</button>
+                <button type="button" class="chip" data-filter="all" data-i18n="logs.chipAllRaw">全部原始</button>
               </div>
               <div class="filter-bar">
+                <select id="logProtoFilter" class="filter-select" data-i18n-aria="logs.protoAria" aria-label="按协议筛选">
+                  <option value="" data-i18n="logs.protoAll">全部协议</option>
+                  <option value="sftp">SFTP</option>
+                  <option value="ftps">FTPS</option>
+                  <option value="ftp">FTP</option>
+                  <option value="xshipping">XSHIPPING</option>
+                  <option value="delivery">DELIVERY</option>
+                  <option value="pull">PULL</option>
+                  <option value="admin">ADMIN</option>
+                </select>
+                <select id="logRangeFilter" class="filter-select" data-i18n-aria="logs.rangeAria" aria-label="按时间范围筛选">
+                  <option value="" data-i18n="logs.rangeAll">全部时间</option>
+                  <option value="1h" data-i18n="logs.range1h">近 1 小时</option>
+                  <option value="24h" data-i18n="logs.range24h">近 24 小时</option>
+                  <option value="7d" data-i18n="logs.range7d">近 7 天</option>
+                  <option value="30d" data-i18n="logs.range30d">近 30 天</option>
+                </select>
                 <input id="logFilter" type="search" class="search-input" placeholder="搜索账号、来源 IP、路径或关键词..." data-i18n-placeholder="logs.searchPh" data-i18n-aria="logs.searchAria" aria-label="搜索操作与传输记录" />
               </div>
             </div>
@@ -539,6 +598,7 @@ ${getAppStyles()}
                     <th data-i18n="logs.colActor">账号 / 方式</th>
                     <th data-i18n="logs.colAction">操作</th>
                     <th data-i18n="logs.colPath">路径 / 摘要</th>
+                    <th data-i18n="logs.colSize">大小</th>
                     <th data-i18n="logs.colResult">结果</th>
                     <th data-i18n="logs.colActions">详情</th>
                   </tr>
@@ -716,6 +776,7 @@ ${getAppStyles()}
                   </div>
                 </div>
                 <div id="gatewayLiveStrip" class="live-strip" role="status" aria-live="polite"></div>
+                <div id="gatewayOpsDetailPanel"></div>
               </div>
 
               <div id="portsEditPanel" class="hidden">

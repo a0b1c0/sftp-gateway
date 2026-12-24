@@ -210,6 +210,8 @@ async fn main() -> Result<()> {
         );
     }
     let mut self_tls_cert_sha256 = std::collections::BTreeSet::new();
+    let mut ftps_cert_subject: Option<String> = None;
+    let mut ftps_cert_not_after_ms: Option<i64> = None;
     if cfg.ftp.enabled && !cfg.ftp.ftps_cert_path.trim().is_empty() {
         match std::fs::read_to_string(&cfg.ftp.ftps_cert_path)
             .ok()
@@ -223,6 +225,9 @@ async fn main() -> Result<()> {
             Some(leaf_der) => {
                 use sha2::Digest as _;
                 let fp = hex::encode(sha2::Sha256::digest(&leaf_der));
+                let (subj, not_after) = server::reload::parse_leaf_cert_meta(&leaf_der);
+                ftps_cert_subject = subj;
+                ftps_cert_not_after_ms = not_after;
                 tracing::info!(fingerprint = %fp, "registered self FTPS TLS cert SHA-256 for anti-self-loop guard");
                 self_tls_cert_sha256.insert(fp);
             }
@@ -408,6 +413,28 @@ async fn main() -> Result<()> {
                     pasv_end: cfg.ftp.passive_port_end,
                     reload_port: LOCKED_RELOAD_PORT,
                 };
+                if ftps_cert_not_after_ms.is_none() && !cert_path.is_empty() {
+                    if let Some(leaf_der) = std::fs::read_to_string(&cert_path)
+                        .ok()
+                        .and_then(|pem| server::reload::parse_pem_blocks(&pem).ok())
+                        .and_then(|blocks| {
+                            blocks
+                                .into_iter()
+                                .find(|(label, _)| label == "CERTIFICATE")
+                                .map(|(_, der)| der)
+                        })
+                    {
+                        let (subj, not_after) = server::reload::parse_leaf_cert_meta(&leaf_der);
+                        ftps_cert_subject = subj;
+                        ftps_cert_not_after_ms = not_after;
+                    }
+                }
+                let runtime_meta = server::reload::GatewayRuntimeMeta {
+                    started_at_ms: chrono::Utc::now().timestamp_millis(),
+                    passive_host: cfg.ftp.passive_host.clone(),
+                    ftps_cert_subject: ftps_cert_subject.clone(),
+                    ftps_cert_not_after_ms,
+                };
                 reload_handle = Some(tokio::spawn(async move {
                     let res = server::reload::run_reload_server(
                         listen_addr,
@@ -422,6 +449,7 @@ async fn main() -> Result<()> {
                         r_xs,
                         drain_timeout,
                         r_proto_active,
+                        runtime_meta,
                     )
                     .await;
                     if !*r_shutdown_check.borrow() {

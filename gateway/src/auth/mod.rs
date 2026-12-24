@@ -84,6 +84,13 @@ impl AuthService {
         self.ban_guard.is_banned(ip)
     }
 
+    /// Zero-I/O snapshot of in-memory cached user count and active IP ban count.
+    pub fn cache_counts(&self) -> (usize, usize) {
+        let users = self.users.read().map(|g| g.len()).unwrap_or(0);
+        let bans = self.ban_guard.active_ban_count();
+        (users, bans)
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_test_user(&self, user: UserAccount) {
         if let Ok(mut guard) = self.users.write() {

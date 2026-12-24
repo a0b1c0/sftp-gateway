@@ -7,7 +7,7 @@ flowchart LR
     Client["承运商 / 外部客户端"] -- "SFTP :2222 / FTPS :21 + PASV" --> GW["Rust 网关 (sftp-gateway)"]
     XS["Xshipping / 业务系统"] -- "HTTPS :8443 (/internal/v1/xshipping/*)" --> GW
     AdminUI["管理员浏览器 / 运维脚本"] -- "HTTPS (/api/*)" --> Worker["Cloudflare Admin Worker"]
-    Worker -- "HTTPS :8443 (/internal/reload, /internal/restart)" --> GW
+    Worker -- "HTTPS :8443 (/internal/status, /internal/reload, /internal/restart)" --> GW
     GW -- "POST /v1/queues/{queue}/messages" --> XQ["xqueued 入站队列"]
     GW <--> S3["S3 兼容对象存储"]
     GW <--> DB["XSQLD / libSQL"]
@@ -21,7 +21,7 @@ flowchart LR
 | 文档 | 适用对象 | 覆盖内容 |
 | --- | --- | --- |
 | **[本页 `docs/API.md`](API.md)** | 全部角色 / 外部对接方 | 架构总览、鉴权矩阵、**SFTP / FTP / FTPS 传输接入规范** |
-| **[`docs/api-gateway.md`](api-gateway.md)** | Xshipping / 内部服务开发 | 网关 `:8443` 全部 11 个 HTTPS 接口（控制面 + 外发 `framed-v1` + 入站 CAS + `/ready` 探活）、`xqueued` 异步事件载荷与完整错误码表 |
+| **[`docs/api-gateway.md`](api-gateway.md)** | Xshipping / 内部服务开发 | 网关 `:8443` 全部 12 个 HTTPS 接口（控制面含零 I/O `/internal/status` + 外发 `framed-v1` + 入站 CAS + `/ready` 探活）、`xqueued` 异步事件载荷与完整错误码表 |
 | **[`docs/api-admin.md`](api-admin.md)** | 管理后台开发 / 运维脚本 | Cloudflare `admin-worker` 全部 `/api/*` REST 接口（Passkey/登录、用户/ACL、外发目标/路由/任务、拉取计划、IP 封禁、端口与 UpCloud 防火墙、审计日志） |
 | **[`docs/DEPLOY.md`](DEPLOY.md)** | 运维 / 发布负责人 | 生产部署红线、`./scripts/deploy.sh` 一键发布与回滚手册 |
 | **[`docs/ENGINEERING-PLAYBOOK.md`](ENGINEERING-PLAYBOOK.md)** | Rust 网关开发 / 审计 | 协议与防自环深坑、小内存背压与账本、白名单 Fail-Closed 与上线前 8 项自检 |
@@ -32,7 +32,7 @@ flowchart LR
 
 | 接口面 | 默认地址 | 鉴权方式 | 防暴破 / 限流机制 |
 | --- | --- | --- | --- |
-| **网关控制面** | `https://<gateway-host>:8443/internal/{reload,restart}` | `Authorization: Bearer <reload_token>`（由 `APP_MASTER_KEY` 派生） | 前置鉴权零读体（失败返 `404`），**永不写 `ip_bans`**；全局 128 连接上限 + HTTP/1 10s 请求头超时 |
+| **网关控制面** | `https://<gateway-host>:8443/internal/{status,reload,restart}` | `Authorization: Bearer <reload_token>`（由 `APP_MASTER_KEY` 派生） | 前置鉴权零读体（失败返 `404`），**永不写 `ip_bans`**；全局 128 连接上限 + HTTP/1 10s 请求头超时 |
 | **Xshipping MFT API** | `https://<gateway-host>:8443/internal/v1/xshipping/*` | `Authorization: Bearer <staging 或 prod token>`（由 KeyRing 唯一推导运行环境） | 前置鉴权零读体（失败返 `401`），**永不写 `ip_bans`**；按环境并发池 + 单账号并发池 + CPU 阻塞池（cap=2） |
 | **管理后台 REST API** | `https://<admin-host>/api/*` | `__Host-` 签名 `HttpOnly` Cookie（带同源 CSRF 校验，Web 页面采用每请求独立 `nonce` CSP）或未设自定义密码时的 Bearer `ADMIN_TOKEN` | 连续失败 5 次自动封禁 IP（写入 `ip_bans` 并同步网关）；已持有有效 Cookie 的被封 IP 也会在 `GET /` 与 `/api/*` 被实时拦截返 `429` 并清 Cookie |
 | **SFTP / FTP / FTPS** | `<gateway-host>:2222` / `:21` | 密码（PBKDF2-SHA256 / Argon2）或 SSH 公钥 + 可选 IP 白名单 | 连续失败 5 次触发阶梯封禁；SFTP 全局 256 / 单 IP 32 连接上限；FTP 全局 `FTP_MAX_CONNECTIONS`（默认 128，小内存推荐 32） |

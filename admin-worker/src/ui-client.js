@@ -274,7 +274,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   let CURRENT_TAB = "partners";
   const ACTIVE_SUBTAB = {
     partners: "partners-accounts",
-    transfers: "transfers-targets",
+    transfers: "transfers-mft",
     security: "security-logs",
     settings: "settings-admin",
   };
@@ -282,6 +282,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   const ALL_SUBTABS = [
     "partners-accounts",
     "partners-rules",
+    "transfers-mft",
     "transfers-targets",
     "transfers-routes",
     "transfers-pulls",
@@ -298,7 +299,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     DIAG_MODE = localStorage.getItem(DIAG_STORAGE_KEY) === "1";
   } catch {}
   let LAST_DRAWER_JSON = "";
-  let GATEWAY_LIVE = null; // { live_status, live_verified, live_users, live_bans, checked_at }
+  let GATEWAY_LIVE = null; // live /api/gateway-status & /reload snapshot (ports, xqueued, security, xshipping, connections)
 
   let STATE = {
     users: [],
@@ -308,6 +309,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     pulls: [],
     jobs: [],
     logs: [],
+    mftLogs: [],
+    mftTotal: 0,
+    logsSummary24h: null,
     bans: [],
     bansTotal: 0,
     bansTruncated: false,
@@ -321,25 +325,36 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     usersSearch: "",
     usersType: "all",
     rulesSearch: "",
+    mftSearch: "",
     targetsSearch: "",
     routesSearch: "",
     pullsSearch: "",
     jobsSearch: "",
     jobsStatus: "all",
-    logsChip: "all",
+    logsChip: "clean",
     bansSearch: "",
+  };
+
+  const USERS_SORT = {
+    field: "created_at",
+    dir: "desc",
   };
 
   const LOG_PAGER = {
     page: 1,
     page_size: 50,
     total: 0,
+    grand_total: 0,
     total_pages: 1,
     q: "",
     username: "",
     remote_ip: "",
     status: "",
     protocol: "",
+    category: "",
+    exclude_scanner: true,
+    range: "",
+    loading: false,
   };
 
   let connMode = "connecting"; // connecting | ok | warn | error
@@ -694,13 +709,142 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
   function mergeGatewayLive(payload) {
     if (!payload || payload.live_status === undefined) return;
+    const prev = GATEWAY_LIVE || {};
     GATEWAY_LIVE = {
+      reachable: payload.reachable !== undefined ? Boolean(payload.reachable) : payload.live_status !== "unreachable",
+      ready: payload.ready !== undefined ? Boolean(payload.ready) : payload.live_status === "ready",
+      draining: payload.draining !== undefined ? Boolean(payload.draining) : payload.live_status === "gateway_draining",
       live_status: String(payload.live_status || "unreachable"),
       live_verified: Boolean(payload.live_verified),
-      live_users: typeof payload.live_users === "number" ? payload.live_users : null,
-      live_bans: typeof payload.live_bans === "number" ? payload.live_bans : null,
+      live_users: typeof payload.live_users === "number" ? payload.live_users : (prev.live_users ?? null),
+      live_bans: typeof payload.live_bans === "number" ? payload.live_bans : (prev.live_bans ?? null),
+      passive_host: payload.passive_host !== undefined ? String(payload.passive_host || "") : (prev.passive_host || ""),
+      started_at_ms: typeof payload.started_at_ms === "number" ? payload.started_at_ms : (prev.started_at_ms ?? null),
+      uptime_secs: typeof payload.uptime_secs === "number" ? payload.uptime_secs : (prev.uptime_secs ?? null),
+      drain_timeout_secs: typeof payload.drain_timeout_secs === "number" ? payload.drain_timeout_secs : (prev.drain_timeout_secs ?? null),
+      connections: payload.connections || prev.connections || null,
+      security: payload.security || prev.security || null,
+      xshipping: payload.xshipping || prev.xshipping || null,
+      xqueued: payload.xqueued !== undefined ? payload.xqueued : (prev.xqueued || null),
       checked_at: Number(payload.checked_at || Date.now()),
     };
+  }
+
+  function fmtUptime(secs) {
+    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    if (s < 60) return s + "s";
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + "d " + h + "h";
+    if (h > 0) return h + "h " + m + "m";
+    return m + "m";
+  }
+
+  function evaluateGatewayHealthMode() {
+    if (!GATEWAY_LIVE) return null;
+    if (!GATEWAY_LIVE.reachable || GATEWAY_LIVE.live_status === "unreachable") return "error";
+    if (GATEWAY_LIVE.draining || !GATEWAY_LIVE.ready || !GATEWAY_LIVE.live_verified) return "warn";
+    const xq = GATEWAY_LIVE.xqueued;
+    if (xq) {
+      if ((xq.staging?.configured && !xq.staging?.enabled) || (xq.prod?.configured && !xq.prod?.enabled)) {
+        return "warn";
+      }
+    }
+    const notAfter = GATEWAY_LIVE.security?.ftps_cert_not_after_ms;
+    if (typeof notAfter === "number" && notAfter > 0) {
+      const daysLeft = Math.floor((notAfter - Date.now()) / 86_400_000);
+      if (daysLeft <= 7) return "error";
+      if (daysLeft <= 30) return "warn";
+    }
+    return "ok";
+  }
+
+  function syncUrlState() {
+    try {
+      const params = new URLSearchParams();
+      if (CURRENT_TAB && CURRENT_TAB !== "partners") params.set("tab", CURRENT_TAB);
+      const sub = ACTIVE_SUBTAB[CURRENT_TAB];
+      if (sub) params.set("sub", sub);
+      if (CURRENT_TAB === "security" && sub === "security-logs") {
+        if (FILTERS.logsChip && FILTERS.logsChip !== "clean") params.set("lchip", FILTERS.logsChip);
+        if (LOG_PAGER.protocol) params.set("lproto", LOG_PAGER.protocol);
+        if (LOG_PAGER.range) params.set("lrange", LOG_PAGER.range);
+        if (LOG_PAGER.q) params.set("lq", LOG_PAGER.q);
+        if (LOG_PAGER.username) params.set("luser", LOG_PAGER.username);
+        if (LOG_PAGER.remote_ip) params.set("lip", LOG_PAGER.remote_ip);
+        if (LOG_PAGER.page > 1) params.set("lpage", String(LOG_PAGER.page));
+      }
+      const qs = params.toString();
+      const nextUrl = location.pathname + (qs ? "?" + qs : "");
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        history.replaceState(null, "", nextUrl);
+      }
+    } catch {}
+  }
+
+  function applyLogsChipState(chipVal) {
+    const val = chipVal || "clean";
+    FILTERS.logsChip = val;
+    LOG_PAGER.status = "";
+    LOG_PAGER.category = "";
+    LOG_PAGER.exclude_scanner = false;
+    if (val === "clean") {
+      LOG_PAGER.exclude_scanner = true;
+    } else if (val === "transfers") {
+      LOG_PAGER.category = "transfers";
+    } else if (val === "xshipping") {
+      LOG_PAGER.category = "xshipping";
+    } else if (val === "fail") {
+      LOG_PAGER.status = "fail";
+    } else if (val === "auth") {
+      LOG_PAGER.category = "auth";
+    } else if (val === "admin") {
+      LOG_PAGER.category = "admin";
+    }
+  }
+
+  function restoreUrlState() {
+    try {
+      const params = new URLSearchParams(location.search || "");
+      const tab = params.get("tab");
+      const sub = params.get("sub");
+      if (tab && ["partners", "transfers", "security", "settings"].includes(tab)) {
+        CURRENT_TAB = tab;
+      }
+      if (sub && ALL_SUBTABS.includes(sub)) {
+        const ws = workspaceForSubtab(sub);
+        CURRENT_TAB = ws;
+        ACTIVE_SUBTAB[ws] = sub;
+      }
+      const lchip = params.get("lchip");
+      if (lchip && ["clean", "transfers", "xshipping", "fail", "auth", "admin", "all"].includes(lchip)) {
+        applyLogsChipState(lchip);
+      } else {
+        applyLogsChipState("clean");
+      }
+      const lproto = params.get("lproto") || "";
+      if (["", "sftp", "ftps", "ftp", "xshipping", "delivery", "pull", "admin"].includes(lproto)) {
+        LOG_PAGER.protocol = lproto;
+      }
+      const lrange = params.get("lrange") || "";
+      if (["", "1h", "24h", "7d", "30d"].includes(lrange)) {
+        LOG_PAGER.range = lrange;
+      }
+      LOG_PAGER.q = (params.get("lq") || "").trim().slice(0, 120);
+      LOG_PAGER.username = (params.get("luser") || "").trim().slice(0, 120);
+      LOG_PAGER.remote_ip = (params.get("lip") || "").trim().slice(0, 64);
+      const lpage = parseInt(params.get("lpage") || "1", 10);
+      if (Number.isFinite(lpage) && lpage > 1) LOG_PAGER.page = lpage;
+
+      setActiveChip("logs", FILTERS.logsChip);
+      const qEl = document.getElementById("logFilter");
+      if (qEl) qEl.value = LOG_PAGER.q;
+      const pEl = document.getElementById("logProtoFilter");
+      if (pEl) pEl.value = LOG_PAGER.protocol;
+      const rEl = document.getElementById("logRangeFilter");
+      if (rEl) rEl.value = LOG_PAGER.range;
+    } catch {}
   }
 
   function b64uToBuf(s) {
@@ -1197,12 +1341,18 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       if (exists) openPartnerDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
       else closeDrawer();
     } else if (DRAWER_CONTEXT.kind === "log") {
-      const exists = STATE.logs.find((x) => x.id === DRAWER_CONTEXT.id);
+      const exists =
+        STATE.logs.find((x) => x.id === DRAWER_CONTEXT.id) ||
+        STATE.mftLogs.find((x) => x.id === DRAWER_CONTEXT.id);
       if (exists) openLogDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
       else closeDrawer();
     } else if (DRAWER_CONTEXT.kind === "job") {
       const exists = STATE.jobs.find((x) => x.id === DRAWER_CONTEXT.id);
       if (exists) openJobDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
+      else closeDrawer();
+    } else if (DRAWER_CONTEXT.kind === "pull-history") {
+      const exists = STATE.pulls.find((x) => x.id === DRAWER_CONTEXT.id);
+      if (exists) openPullHistoryDrawer(exists.id, drawerTriggerEl, { preserveFocus: true, preserveScroll: true });
       else closeDrawer();
     }
   }
@@ -1309,6 +1459,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     CURRENT_TAB = nextTab;
     ACTIVE_SUBTAB[nextTab] = nextSub;
     syncWorkspaceDom();
+    syncUrlState();
     if (enteringPorts && DIAG_MODE) {
       const fwDetails = document.getElementById("fwRulesDetails");
       if (fwDetails) fwDetails.open = true;
@@ -1382,11 +1533,29 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
   }
 
+  async function refreshGatewayStatus(showToast = false) {
+    try {
+      const gs = await api("/api/gateway-status");
+      if (gs?.ports) GATEWAY_PORTS = gs.ports;
+      mergeGatewayLive(gs);
+      renderOpsCockpit();
+      renderPortsPanel();
+      renderEndpoints();
+      const gwMode = evaluateGatewayHealthMode();
+      if (gwMode) setConnStatus(gwMode);
+      if (showToast) toast(t("common.dataRefreshed"), "ok");
+    } catch (e) {
+      if (!e.isAuthExpired && showToast) {
+        toast(t("common.loadFailed", { reason: e.message }), "err");
+      }
+    }
+  }
+
   async function refreshAll(showToast = false) {
     setConnStatus("connecting");
     try {
-      const logQs = buildLogQueryString();
-      // Probe auth first so an expired session never fires 10 concurrent invalid-cookie requests
+      const logQs = buildLogQueryString({ includeSummary: true });
+      // Probe auth first so an expired session never fires 12 concurrent invalid-cookie requests
       const aa = await api("/api/admin-auth");
       STATE.adminAuth = aa || null;
       const results = await Promise.allSettled([
@@ -1400,11 +1569,13 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         api("/api/ip-bans"),
         api("/api/gateway-ports"),
         api("/api/passkeys"),
+        api("/api/gateway-status"),
+        api("/api/audit-logs?category=xshipping&page=1&page_size=50"),
       ]);
       const authExpired = results.some((res) => res.status === "rejected" && res.reason?.isAuthExpired);
       if (authExpired) return;
 
-      const [rU, rR, rTg, rRt, rP, rJ, rL, rB, rGp, rPk] = results;
+      const [rU, rR, rTg, rRt, rP, rJ, rL, rB, rGp, rPk, rGs, rMft] = results;
       if (rU.status === "fulfilled") STATE.users = rU.value.users || [];
       if (rR.status === "fulfilled") STATE.rules = rR.value.path_rules || [];
       if (rTg.status === "fulfilled") STATE.targets = rTg.value.targets || [];
@@ -1415,8 +1586,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         const l = rL.value;
         STATE.logs = l.logs || [];
         LOG_PAGER.total = Number(l.total ?? STATE.logs.length);
+        if (typeof l.grand_total === "number") LOG_PAGER.grand_total = l.grand_total;
+        else if (!LOG_PAGER.grand_total) LOG_PAGER.grand_total = LOG_PAGER.total;
         LOG_PAGER.page = Number(l.page || 1);
         LOG_PAGER.total_pages = Number(l.total_pages || 1);
+        if (l.summary_24h) STATE.logsSummary24h = l.summary_24h;
       }
       if (rB.status === "fulfilled") {
         const b = rB.value;
@@ -1431,14 +1605,26 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         STATE.portsInfo = gp || null;
       }
       if (rPk.status === "fulfilled") STATE.passkeys = rPk.value.passkeys || [];
+      if (rGs.status === "fulfilled") {
+        if (rGs.value?.ports) GATEWAY_PORTS = rGs.value.ports;
+        mergeGatewayLive(rGs.value);
+      }
+      if (rMft.status === "fulfilled") {
+        STATE.mftLogs = rMft.value.logs || [];
+        STATE.mftTotal = Number(rMft.value.total ?? STATE.mftLogs.length);
+      }
 
       const failedCount = results.filter((res) => res.status === "rejected").length;
       renderAll();
       syncQuickGuideDefault(rU.status === "fulfilled");
       refreshOpenDrawer();
+      const gwHealth = evaluateGatewayHealthMode();
       if (failedCount > 0) {
         setConnStatus("warn");
         toast(t("common.partialLoadWarn", { failed: failedCount, total: results.length }), "warn", 5500);
+      } else if (gwHealth && gwHealth !== "ok") {
+        setConnStatus(gwHealth);
+        if (showToast) toast(t("common.dataRefreshed"), "ok");
       } else {
         setConnStatus("ok");
         if (showToast) toast(t("common.dataRefreshed"), "ok");
@@ -1464,6 +1650,10 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         const [u, r] = await Promise.all([api("/api/users"), api("/api/path-rules")]);
         STATE.users = u.users || [];
         STATE.rules = r.path_rules || [];
+      } else if (target === "transfers-mft") {
+        const mft = await api("/api/audit-logs?category=xshipping&page=1&page_size=50");
+        STATE.mftLogs = mft.logs || [];
+        STATE.mftTotal = Number(mft.total ?? STATE.mftLogs.length);
       } else if (target === "transfers-targets") {
         const tg = await api("/api/targets");
         STATE.targets = tg.targets || [];
@@ -1481,7 +1671,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         STATE.jobs = j.jobs || [];
         STATE.targets = tg.targets || [];
       } else if (target === "security-logs") {
-        const ok = await fetchLogsPage();
+        const ok = await fetchLogsPage({ includeSummary: true });
         if (ok && showToast) toast(t("common.dataRefreshed"), "ok");
         return;
       } else if (target === "security-bans") {
@@ -1520,7 +1710,16 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
   }
 
-  function buildLogQueryString() {
+  function computeRangeSinceMs(rangeVal) {
+    const now = Date.now();
+    if (rangeVal === "1h") return now - 3_600_000;
+    if (rangeVal === "24h") return now - 86_400_000;
+    if (rangeVal === "7d") return now - 7 * 86_400_000;
+    if (rangeVal === "30d") return now - 30 * 86_400_000;
+    return 0;
+  }
+
+  function buildLogQueryString(opts = {}) {
     const params = new URLSearchParams({
       page: String(LOG_PAGER.page),
       page_size: String(LOG_PAGER.page_size),
@@ -1530,10 +1729,16 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (LOG_PAGER.remote_ip) params.set("remote_ip", LOG_PAGER.remote_ip);
     if (LOG_PAGER.status) params.set("status", LOG_PAGER.status);
     if (LOG_PAGER.protocol) params.set("protocol", LOG_PAGER.protocol);
+    if (LOG_PAGER.category) params.set("category", LOG_PAGER.category);
+    if (LOG_PAGER.exclude_scanner) params.set("exclude_scanner", "1");
+    const sinceMs = computeRangeSinceMs(LOG_PAGER.range);
+    if (sinceMs > 0) params.set("since_ms", String(sinceMs));
+    if (opts.includeSummary) params.set("include_summary", "1");
+    if (opts.format) params.set("format", opts.format);
     return params.toString();
   }
 
-  async function fetchLogsPage() {
+  async function fetchLogsPage(opts = {}) {
     const seq = ++logReqSeq;
     if (logAbortCtrl) {
       try {
@@ -1542,20 +1747,30 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     }
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
     logAbortCtrl = ctrl;
+    LOG_PAGER.loading = true;
+    syncUrlState();
+    renderLogs();
     try {
-      const l = await api("/api/audit-logs?" + buildLogQueryString(), ctrl ? { signal: ctrl.signal } : {});
+      const wantSummary = Boolean(opts.includeSummary) || !STATE.logsSummary24h;
+      const l = await api("/api/audit-logs?" + buildLogQueryString({ includeSummary: wantSummary }), ctrl ? { signal: ctrl.signal } : {});
       if (seq !== logReqSeq) return false; // Discard stale out-of-order response
+      LOG_PAGER.loading = false;
       STATE.logs = l.logs || [];
       LOG_PAGER.total = Number(l.total || 0);
+      if (typeof l.grand_total === "number") LOG_PAGER.grand_total = l.grand_total;
       LOG_PAGER.page = Number(l.page || 1);
       LOG_PAGER.total_pages = Number(l.total_pages || 1);
+      if (l.summary_24h) STATE.logsSummary24h = l.summary_24h;
       renderCounts();
       renderLogs();
+      renderOpsCockpit();
       if (DRAWER_CONTEXT?.kind === "log") refreshOpenDrawer();
       return true;
     } catch (e) {
       if (e && e.name === "AbortError") return false;
       if (seq !== logReqSeq) return false;
+      LOG_PAGER.loading = false;
+      renderLogs();
       if (!e.isAuthExpired) {
         toast(t("common.loadFailed", { reason: e.message }), "err");
       }
@@ -1658,11 +1873,12 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
 
     setText("cnt-users", STATE.users.length);
     setText("cnt-rules", STATE.rules.length);
+    setText("cnt-mft", STATE.mftTotal || STATE.mftLogs.length);
     setText("cnt-targets", STATE.targets.length);
     setText("cnt-routes", STATE.routes.length);
     setText("cnt-pulls", STATE.pulls.length);
     setText("cnt-jobs", STATE.jobs.length);
-    setText("cnt-logs", LOG_PAGER.total);
+    setText("cnt-logs", LOG_PAGER.grand_total || LOG_PAGER.total);
     setText("cnt-bans", activeBans);
     setText("cnt-passkeys", STATE.passkeys.length);
     setText("cnt-ports", STATE.portsInfo?.managed_rules ? STATE.portsInfo.managed_rules.length : "·");
@@ -1684,6 +1900,126 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (kpiBansEl) kpiBansEl.classList.remove("is-danger");
   }
 
+  function renderXqueuedEnvSummaryBadge(envLabel, snap) {
+    if (!snap) {
+      return '<span class="badge badge-gray">' + esc(envLabel + ": " + t("ops.xqUnprobed")) + "</span>";
+    }
+    if (!snap.configured) {
+      return '<span class="badge badge-gray">' + esc(envLabel + ": " + t("ops.xqUnconfigured")) + "</span>";
+    }
+    if (snap.enabled) {
+      return '<span class="badge badge-ok">' + esc(envLabel + ": " + t("ops.xqEnabled")) + "</span>";
+    }
+    return '<span class="badge badge-warn">' + esc(envLabel + ": " + t("ops.xqDisabled", { reason: snap.disabled_reason || "disabled" })) + "</span>";
+  }
+
+  function renderOpsCockpit() {
+    const el = document.getElementById("opsCockpit");
+    if (!el) return;
+    const gl = GATEWAY_LIVE;
+
+    // Tile 1: Gateway Runtime
+    let gwBadge = '<span class="badge badge-gray">' + esc(t("ports.liveUnchecked")) + "</span>";
+    let gwSub = "";
+    if (gl) {
+      if (!gl.reachable || gl.live_status === "unreachable") {
+        gwBadge = '<span class="badge badge-err">' + esc(t("ops.gwUnreachable")) + "</span>";
+      } else if (gl.draining) {
+        gwBadge = '<span class="badge badge-warn">' + esc(t("ops.gwDraining")) + "</span>";
+      } else if (!gl.ready) {
+        gwBadge = '<span class="badge badge-warn">' + esc(t("ops.gwNotReady")) + "</span>";
+      } else if (!gl.live_verified) {
+        gwBadge = '<span class="badge badge-warn">' + esc(t("ports.liveMismatch")) + "</span>";
+      } else {
+        gwBadge = '<span class="badge badge-ok">' + esc(t("ops.gwOnline")) + "</span>";
+      }
+      const parts = [];
+      if (typeof gl.uptime_secs === "number") parts.push(esc(t("ops.gwUptime", { time: fmtUptime(gl.uptime_secs) })));
+      if (gl.connections) {
+        parts.push(esc(t("ops.gwConns", { proto: gl.connections.protocol_active ?? 0, https: gl.connections.https_active ?? 0 })));
+      }
+      if (gl.passive_host) parts.push(esc(t("ops.gwPassive", { host: gl.passive_host })));
+      gwSub = parts.join(" · ");
+    }
+
+    // Tile 2: SSH Fingerprint + TLS Cert Expiry + Self-Loop Guard
+    const fp = gl?.security?.sftp_host_key_sha256 || "";
+    const fpShort = fp.length > 30 ? fp.slice(0, 27) + "..." : fp;
+    const fpHtml = fp
+      ? '<button type="button" class="ops-fp-btn" data-action="copy-self-ssh-fp" data-fp="' + esc(fp) + '" title="' + esc(t("ops.sshFpCopyTip") + " · " + fp) + '">' + esc(fpShort) + "</button>"
+      : '<span class="badge badge-gray">' + esc(t("ops.sshFpMissing")) + "</span>";
+    let certBadge = '<span class="badge badge-gray">' + esc(t("ops.certUnknown")) + "</span>";
+    const notAfter = gl?.security?.ftps_cert_not_after_ms;
+    const certCn = gl?.security?.ftps_cert_subject || GATEWAY_HOST;
+    if (typeof notAfter === "number" && notAfter > 0) {
+      const daysLeft = Math.floor((notAfter - Date.now()) / 86_400_000);
+      if (daysLeft <= 0) {
+        certBadge = '<span class="badge badge-err" title="' + esc(fmtTime(notAfter)) + '">' + esc(t("ops.certExpired", { cn: certCn })) + "</span>";
+      } else {
+        const cls = daysLeft <= 7 ? "badge-err" : (daysLeft <= 30 ? "badge-warn" : "badge-ok");
+        certBadge = '<span class="badge ' + cls + '" title="' + esc(fmtTime(notAfter)) + '">' + esc(t("ops.certDays", { days: daysLeft, cn: certCn })) + "</span>";
+      }
+    }
+    const selfGuardText = gl?.security
+      ? t("ops.selfGuard", {
+        ips: gl.security.self_ips_count ?? 0,
+        tls: gl.security.self_tls_cert_guard ? t("ops.selfGuardTls") : "",
+      })
+      : "";
+
+    // Tile 3: xqueued Dual-Env Status
+    const xq = gl?.xqueued || null;
+    const xqStg = xq?.staging || null;
+    const xqPrd = xq?.prod || null;
+    const xqQueueLine = xq?.queue ? esc(t("ops.xqQueueName", { name: xq.queue })) : "";
+    const xqActiveSnap = xqStg?.enabled ? xqStg : (xqPrd?.enabled ? xqPrd : (xqStg || xqPrd));
+    const xqCountsLine = xqActiveSnap
+      ? esc(t("ops.xqCounts", {
+        ok: xqActiveSnap.published_ok ?? 0,
+        fail: xqActiveSnap.published_failed ?? 0,
+        drop: xqActiveSnap.dropped_full ?? 0,
+        inflight: xqActiveSnap.in_flight ?? 0,
+      }))
+      : "";
+
+    // Tile 4: Xshipping Capacity + 24h Pulse
+    const xs = gl?.xshipping || null;
+    const memUsed = Number(xs?.memory_used_bytes || 0);
+    const memLimit = Number(xs?.memory_budget_bytes || 0);
+    const memPct = memLimit > 0 ? Math.min(100, Math.round((memUsed / memLimit) * 100)) : 0;
+    const memCls = memPct >= 85 ? "is-danger" : (memPct >= 65 ? "is-warn" : "");
+    const memLine = memLimit > 0
+      ? esc(t("ops.memUsage", { used: fmtBytes(memUsed), limit: fmtBytes(memLimit) }))
+      : esc(t("ports.liveUnchecked"));
+    const sum24 = STATE.logsSummary24h;
+    const pulseLine = sum24
+      ? esc(t("ops.pulse24h", { ok: sum24.transfers_ok ?? 0, fail: sum24.transfers_fail ?? 0, scan: sum24.scanner_denied ?? 0 }))
+      : "";
+
+    el.innerHTML =
+      '<div class="ops-tile">' +
+      '<div class="ops-tile-head"><span>' + esc(t("ops.gwCardTitle")) + '</span><button type="button" class="btn btn-ghost btn-sm" data-action="probe-gateway-status">' + esc(t("ops.probeNow")) + "</button></div>" +
+      '<div class="ops-tile-main">' + gwBadge + "</div>" +
+      '<div class="ops-tile-sub num">' + (gwSub || esc(t("ports.liveUnchecked"))) + "</div>" +
+      "</div>" +
+      '<div class="ops-tile">' +
+      '<div class="ops-tile-head"><span>' + esc(t("ops.secCardTitle")) + "</span></div>" +
+      '<div class="ops-tile-main">' + fpHtml + "</div>" +
+      '<div class="ops-tile-sub">' + certBadge + (selfGuardText ? "<span>" + esc(selfGuardText) + "</span>" : "") + "</div>" +
+      "</div>" +
+      '<div class="ops-tile">' +
+      '<div class="ops-tile-head"><span>' + esc(t("ops.xqCardTitle")) + '</span><span class="mono">' + xqQueueLine + "</span></div>" +
+      '<div class="ops-tile-main">' + renderXqueuedEnvSummaryBadge("Staging", xqStg) + renderXqueuedEnvSummaryBadge("Prod", xqPrd) + "</div>" +
+      '<div class="ops-tile-sub num">' + (xqCountsLine || esc(t("ops.xqUnprobed"))) + "</div>" +
+      "</div>" +
+      '<div class="ops-tile">' +
+      '<div class="ops-tile-head"><span>' + esc(t("ops.capCardTitle")) + "</span></div>" +
+      '<div class="ops-tile-main num">' + memLine + "</div>" +
+      (memLimit > 0 ? '<progress class="ops-meter ' + memCls + '" value="' + memPct + '" max="100" aria-label="' + esc(t("ops.capCardTitle")) + '"></progress>' : "") +
+      '<div class="ops-tile-sub num">' + (pulseLine || "") + "</div>" +
+      "</div>";
+  }
+
   function renderUsers() {
     const tbody = document.getElementById("tb-users");
     if (!tbody) return;
@@ -1702,14 +2038,34 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       if (type === "xshipping" && !isManaged) return false;
       if (!q) return true;
       const folderText = (rulesByUser[x.id] || []).map((r) => String(r.virtual_path || "") + " " + String(r.s3_prefix || "")).join(" ");
-      const hay = (String(x.username || "") + " " + String(x.note || "") + " " + String(x.allowed_protocols || "") + " " + folderText).toLowerCase();
+      const hay = (String(x.username || "") + " " + String(x.note || "") + " " + String(x.allowed_protocols || "") + " " + String(x.external_binding_id || "") + " " + folderText).toLowerCase();
       return hay.includes(q);
+    });
+
+    // Apply column sorting
+    const dirMul = USERS_SORT.dir === "asc" ? 1 : -1;
+    list.sort((a, b) => {
+      const f = USERS_SORT.field;
+      if (f === "username") {
+        return String(a.username || "").localeCompare(String(b.username || "")) * dirMul;
+      }
+      if (f === "enabled") {
+        return (Number(Boolean(a.enabled)) - Number(Boolean(b.enabled))) * dirMul;
+      }
+      if (f === "last_activity_at") {
+        return (Number(a.last_activity_at || 0) - Number(b.last_activity_at || 0)) * dirMul;
+      }
+      return (Number(a.created_at || 0) - Number(b.created_at || 0)) * dirMul;
+    });
+    ["username", "enabled", "last_activity_at"].forEach((col) => {
+      const ind = document.getElementById("sort-users-" + col);
+      if (ind) ind.textContent = USERS_SORT.field === col ? (USERS_SORT.dir === "asc" ? "↑" : "↓") : "";
     });
 
     if (!list.length) {
       const isFiltered = STATE.users.length > 0;
       tbody.innerHTML = renderEmptyRow(
-        6,
+        7,
         isFiltered ? "partners.emptyFiltered" : "partners.empty",
         isFiltered ? "" : "partners.emptyDesc",
         "open-new-partner",
@@ -1734,6 +2090,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           .filter(Boolean);
         const hasPass = Boolean(x.has_password);
         const hasKey = Boolean(String(x.ssh_public_keys || "").trim());
+        const missingCredWarn = Boolean(x.enabled) && !hasPass && !hasKey;
         const authLabel = hasPass && hasKey
           ? t("partners.authBoth")
           : hasPass
@@ -1741,6 +2098,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
             : hasKey
               ? t("partners.authKey")
               : t("partners.authNone");
+        const authHtml = missingCredWarn
+          ? '<span class="badge badge-warn" title="' + esc(t("partners.credWarnTip")) + '">' + esc(t("partners.credWarnBadge")) + "</span>"
+          : '<div class="cell-main">' + esc(authLabel) + "</div>";
         const ipsHtml = ips.length
           ? '<div class="meta-chip-row">' +
             ips
@@ -1760,18 +2120,13 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
               .split(",")
               .map((p) => p.trim())
               .filter(Boolean);
-            const pText = rawPerms.map((p) => humanPerm(p)).join("/");
+            const pBadges = rawPerms.map((p) => '<span class="badge badge-gray">' + esc(humanPerm(p)) + "</span>").join("");
             const s3Clean = String(r.s3_prefix || "").replace(/^\/+/, "");
-            const diagExtra = DIAG_MODE
-              ? '<div class="s3-diag-line" title="' + esc(s3Clean + (rawPerms.length ? " (" + rawPerms.join(",") + ")" : "")) + '">→ <code>' + esc(s3Clean || "-") + "</code>" + (rawPerms.length ? ' <span class="diag-code-tag">' + esc(rawPerms.join(",")) + "</span>" : "") + "</div>"
-              : "";
             return (
-              '<div><span class="folder-pill"><code>' +
-              esc(r.virtual_path || "/") +
-              "</code>" +
-              (pText ? " · " + esc(pText) : "") +
-              "</span>" +
-              diagExtra +
+              '<div>' +
+              '<span class="folder-pill"><code>' + esc(r.virtual_path || "/") + "</code></span>" +
+              (pBadges ? '<div class="perm-chip-row">' + pBadges + "</div>" : "") +
+              (s3Clean ? '<span class="s3-inline-path" title="sftp/' + esc(s3Clean) + '">→ sftp/' + esc(s3Clean) + "</span>" : "") +
               "</div>"
             );
           });
@@ -1793,6 +2148,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
               "</div>"
             : "";
         const idPill = renderShortIdPill(x.id);
+        const lastActiveHtml = x.last_activity_at
+          ? '<div class="cell-main num" title="' + esc(fmtTime(x.last_activity_at)) + '">' + esc(fmtTimeCompact(x.last_activity_at)) + "</div>"
+          : '<span class="cell-sub">' + esc(t("partners.neverActive")) + "</span>";
 
         return (
           "<tr>" +
@@ -1800,11 +2158,48 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           '<td class="nowrap"><span class="badge ' + (x.enabled ? "badge-ok" : "badge-err") + '">' + esc(x.enabled ? t("common.enabled") : t("common.disabled")) + "</span></td>" +
           '<td class="nowrap">' + (protos.length ? protos.map((p) => '<span class="badge badge-blue">' + esc(p.toUpperCase()) + "</span>").join(" ") : '<span class="cell-sub">-</span>') + "</td>" +
           "<td>" + foldersHtml + "</td>" +
-          '<td><div class="cell-main">' + esc(authLabel) + "</div>" + ipsHtml + "</td>" +
+          "<td>" + authHtml + ipsHtml + "</td>" +
+          '<td class="nowrap">' + lastActiveHtml + "</td>" +
           '<td class="nowrap"><div class="row-actions">' +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="copy-conn" data-id="' + esc(x.id) + '">' + esc(t("btn.copyConn")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="open-partner-drawer" data-id="' + esc(x.id) + '">' + esc(isManaged ? t("btn.view") : t("btn.manage")) + "</button>" +
           "</div></td>" +
+          "</tr>"
+        );
+      })
+      .join("");
+  }
+
+  function renderMftLogs() {
+    const tbody = document.getElementById("tb-mft");
+    if (!tbody) return;
+    const q = FILTERS.mftSearch.trim().toLowerCase();
+    const list = STATE.mftLogs.filter((x) => {
+      if (!q) return true;
+      const hay = (String(x.username || "") + " " + String(x.action || "") + " " + String(x.path || "") + " " + String(x.detail || "") + " " + String(x.status || "")).toLowerCase();
+      return hay.includes(q);
+    });
+    if (!list.length) {
+      const isFiltered = STATE.mftLogs.length > 0;
+      tbody.innerHTML = renderEmptyRow(7, "mft.empty", isFiltered ? "" : "mft.emptyDesc", null, null, isFiltered, isFiltered ? "mft" : null);
+      return;
+    }
+    tbody.innerHTML = list
+      .map((x) => {
+        const isOk = x.status === "ok";
+        const sizeNum = Number(x.size_bytes || 0);
+        const sizeText = sizeNum > 0 ? fmtBytes(sizeNum) : "-";
+        const actionLabel = humanAction(x.action) + (DIAG_MODE && x.action ? " · " + x.action : "");
+        const statusLabel = humanStatus(x.status) + (DIAG_MODE && x.status ? " · " + x.status : "");
+        return (
+          "<tr>" +
+          '<td class="nowrap num">' + esc(fmtTime(x.created_at)) + "</td>" +
+          '<td class="nowrap"><span class="badge badge-warn">' + esc(x.username || "-") + "</span></td>" +
+          '<td class="nowrap">' + esc(actionLabel) + "</td>" +
+          '<td><div class="cell-main"><code>' + esc(x.path || "-") + "</code></div>" + (x.detail ? renderClampedText(x.detail, !isOk) : "") + "</td>" +
+          '<td class="nowrap num">' + esc(sizeText) + "</td>" +
+          '<td class="nowrap"><span class="badge ' + (isOk ? "badge-ok" : "badge-err") + '">' + esc(statusLabel) + "</span></td>" +
+          '<td class="nowrap"><button type="button" class="btn btn-ghost btn-sm" data-action="open-log-drawer" data-id="' + esc(x.id) + '">' + esc(t("btn.view")) + "</button></td>" +
           "</tr>"
         );
       })
@@ -2049,6 +2444,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           '<td><div class="cell-main"><code>' + esc(x.remote_dir || "/") + "</code> → <code>sftp/" + esc(s3Clean) + '</code></div><div class="cell-sub">' + esc(x.filename_glob || "*") + "</div></td>" +
           '<td class="num"><div class="cell-main">' + esc(humanInterval(x.interval_secs)) + "</div>" + nextHtml + lastInfo + "</td>" +
           '<td class="nowrap"><div class="row-actions">' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-action="open-pull-history" data-id="' + esc(x.id) + '">' + esc(t("pulls.historyBtn")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="run-pull" data-id="' + esc(x.id) + '">' + esc(t("pulls.runNow")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm" data-action="edit-pull" data-id="' + esc(x.id) + '">' + esc(t("btn.edit")) + "</button>" +
           '<button type="button" class="btn btn-ghost btn-sm"' + (x.enabled ? ' aria-haspopup="dialog"' : "") + ' data-action="toggle-pull" data-id="' + esc(x.id) + '" data-next="' + (x.enabled ? "0" : "1") + '">' + esc(x.enabled ? t("btn.disable") : t("btn.enable")) + "</button>" +
@@ -2147,20 +2543,76 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
         "</span>"
       );
     }
-    if (!pills.length) {
+    if (LOG_PAGER.protocol) {
+      pills.push(
+        '<span class="exact-filter-pill">' +
+        esc("protocol=" + LOG_PAGER.protocol.toUpperCase()) +
+        '<button type="button" class="exact-filter-clear" data-action="clear-log-exact" data-field="protocol" aria-label="' + esc(t("logs.clearExact")) + '">×</button>' +
+        "</span>"
+      );
+    }
+    if (LOG_PAGER.range) {
+      pills.push(
+        '<span class="exact-filter-pill">' +
+        esc(t("logs.range" + LOG_PAGER.range)) +
+        '<button type="button" class="exact-filter-clear" data-action="clear-log-exact" data-field="range" aria-label="' + esc(t("logs.clearExact")) + '">×</button>' +
+        "</span>"
+      );
+    }
+    const hasAnyFilter = Boolean(
+      pills.length || LOG_PAGER.q || FILTERS.logsChip !== "all"
+    );
+    if (!pills.length && !LOG_PAGER.q) {
       bar.classList.add("hidden");
       bar.innerHTML = "";
       return;
     }
     bar.classList.remove("hidden");
-    bar.innerHTML = "<span>" + esc(t("logs.exactFilterPrefix")) + "</span>" + pills.join("");
+    bar.innerHTML =
+      "<span>" + esc(t("logs.exactFilterPrefix")) + "</span>" +
+      pills.join("") +
+      (hasAnyFilter ? ' <button type="button" class="btn btn-ghost btn-sm" data-action="reset-filter" data-group="logs">' + esc(t("logs.clearAllFilters")) + "</button>" : "");
+  }
+
+  function renderLogsSummaryStrip() {
+    const strip = document.getElementById("logsSummaryStrip");
+    if (!strip) return;
+    const s = STATE.logsSummary24h;
+    if (!s) {
+      strip.classList.add("hidden");
+      strip.innerHTML = "";
+      return;
+    }
+    strip.classList.remove("hidden");
+    strip.innerHTML =
+      '<span class="logs-summary-item"><span class="badge ' + ((s.transfers_fail || 0) > 0 ? "badge-warn" : "badge-ok") + '">24h</span> ' +
+      esc(t("logs.sumTransfers24h", { ok: s.transfers_ok ?? 0, fail: s.transfers_fail ?? 0 })) +
+      "</span>" +
+      '<span class="logs-summary-item">' +
+      esc(t("logs.sumXshipping24h", { ok: s.xshipping_ok ?? 0, fail: s.xshipping_fail ?? 0 })) +
+      "</span>" +
+      '<span class="logs-summary-item">' +
+      esc(t("logs.sumScanner24h", { n: s.scanner_denied ?? 0 })) +
+      "</span>";
   }
 
   function renderLogs() {
     const tbody = document.getElementById("tb-logs");
     if (!tbody) return;
     renderLogActiveFilters();
-    setText("logsTotalHint", t("logs.totalHint", { total: LOG_PAGER.total }));
+    renderLogsSummaryStrip();
+    const grand = LOG_PAGER.grand_total || LOG_PAGER.total;
+    if (grand > LOG_PAGER.total) {
+      setText("logsTotalHint", t("logs.filteredHint", { shown: LOG_PAGER.total, grand }));
+    } else {
+      setText("logsTotalHint", t("logs.totalHint", { total: LOG_PAGER.total }));
+    }
+    const expBtn = document.getElementById("exportLogsBtn");
+    if (expBtn) {
+      const capped = Math.min(1000, LOG_PAGER.total || 0);
+      expBtn.textContent = t("logs.exportScoped", { n: capped });
+      expBtn.disabled = LOG_PAGER.loading || LOG_PAGER.total === 0;
+    }
     setText(
       "logPageInfo",
       t("pager.info", { page: LOG_PAGER.page, totalPages: LOG_PAGER.total_pages, total: LOG_PAGER.total })
@@ -2169,26 +2621,31 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       const el = document.getElementById(id);
       if (el) el.disabled = Boolean(dis);
     };
-    setDis("logFirstBtn", LOG_PAGER.page <= 1);
-    setDis("logPrevBtn", LOG_PAGER.page <= 1);
-    setDis("logNextBtn", LOG_PAGER.page >= LOG_PAGER.total_pages);
-    setDis("logLastBtn", LOG_PAGER.page >= LOG_PAGER.total_pages);
+    setDis("logFirstBtn", LOG_PAGER.loading || LOG_PAGER.page <= 1);
+    setDis("logPrevBtn", LOG_PAGER.loading || LOG_PAGER.page <= 1);
+    setDis("logNextBtn", LOG_PAGER.loading || LOG_PAGER.page >= LOG_PAGER.total_pages);
+    setDis("logLastBtn", LOG_PAGER.loading || LOG_PAGER.page >= LOG_PAGER.total_pages);
+
+    if (LOG_PAGER.loading) {
+      tbody.innerHTML = '<tr class="table-loading-row"><td colspan="7">' + esc(t("logs.loading")) + "</td></tr>";
+      return;
+    }
 
     if (!STATE.logs.length) {
-      const hasFilter = Boolean(LOG_PAGER.q || LOG_PAGER.username || LOG_PAGER.remote_ip || FILTERS.logsChip !== "all");
-      tbody.innerHTML = renderEmptyRow(6, "logs.empty", "logs.emptyDesc", null, null, hasFilter, hasFilter ? "logs" : null);
+      const hasFilter = Boolean(LOG_PAGER.q || LOG_PAGER.username || LOG_PAGER.remote_ip || LOG_PAGER.protocol || LOG_PAGER.range || FILTERS.logsChip !== "all");
+      tbody.innerHTML = renderEmptyRow(7, "logs.empty", "logs.emptyDesc", null, null, hasFilter, hasFilter ? "logs" : null);
       return;
     }
 
     tbody.innerHTML = STATE.logs
       .map((x) => {
         const isOk = x.status === "ok";
-        const protoBadge = x.protocol === "admin" ? "badge-warn" : "badge-blue";
+        const protoBadge = x.protocol === "admin" ? "badge-warn" : (x.protocol === "xshipping" ? "badge-warn" : "badge-blue");
         const summaryPath = String(x.path || "").trim();
         const detailSub = String(x.detail || "").trim();
-        const sizeBadge = Number(x.size_bytes || 0) > 0
-          ? ' <span class="badge badge-gray num">' + esc(fmtBytes(x.size_bytes)) + "</span>"
-          : "";
+        const sizeNum = Number(x.size_bytes || 0);
+        const isFileAction = ["upload", "download", "deliver", "pull", "outbound_push", "outbound_pull_ack", "inbound_download"].includes(String(x.action || "").toLowerCase());
+        const sizeText = sizeNum > 0 ? fmtBytes(sizeNum) : (isFileAction ? "0 B" : "-");
         const userBtn = x.username
           ? '<button type="button" class="inline-filter-link" data-action="filter-log-exact" data-field="username" data-val="' + esc(x.username) + '" title="' + esc(t("logs.filterByUserTip")) + '">' + esc(x.username) + "</button>"
           : "-";
@@ -2203,7 +2660,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
           '<td class="nowrap num"><div>' + esc(fmtTime(x.created_at)) + "</div>" + (idPill ? '<div class="meta-chip-row">' + idPill + "</div>" : "") + "</td>" +
           '<td><div class="cell-main">' + userBtn + '</div><div class="cell-sub"><span class="badge ' + protoBadge + '">' + esc(String(x.protocol || "-").toUpperCase()) + "</span>" + ipBtn + "</div></td>" +
           '<td class="nowrap">' + esc(actionLabel) + "</td>" +
-          '<td><div class="cell-main">' + (summaryPath ? "<code>" + esc(summaryPath) + "</code>" : "-") + sizeBadge + "</div>" + (detailSub ? renderClampedText(detailSub, !isOk) : "") + "</td>" +
+          '<td><div class="cell-main">' + (summaryPath ? "<code>" + esc(summaryPath) + "</code>" : "-") + "</div>" + (detailSub ? renderClampedText(detailSub, !isOk) : "") + "</td>" +
+          '<td class="nowrap num">' + esc(sizeText) + "</td>" +
           '<td class="nowrap"><span class="badge ' + (isOk ? "badge-ok" : "badge-err") + '">' + esc(statusLabel) + "</span></td>" +
           '<td class="nowrap"><button type="button" class="btn btn-ghost btn-sm" data-action="open-log-drawer" data-id="' + esc(x.id) + '">' + esc(t("btn.view")) + "</button></td>" +
           "</tr>"
@@ -2510,6 +2968,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       }
     }
 
+    renderGatewayOpsDetailPanel();
     renderPortsStatusBanner();
 
     const tbody = document.getElementById("tb-ports");
@@ -2531,11 +2990,81 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       .join("");
   }
 
+  function renderXqueuedCardHtml(label, snap) {
+    if (!snap) {
+      return (
+        '<div class="xqueued-card">' +
+        '<div class="xqueued-card-head"><span class="xqueued-card-title">xqueued · ' + esc(label) + '</span><span class="badge badge-gray">' + esc(t("ops.xqUnprobed")) + "</span></div>" +
+        "</div>"
+      );
+    }
+    const badge = !snap.configured
+      ? '<span class="badge badge-gray">' + esc(t("ops.xqUnconfigured")) + "</span>"
+      : (snap.enabled
+        ? '<span class="badge badge-ok">' + esc(t("ops.xqEnabled")) + "</span>"
+        : '<span class="badge badge-warn">' + esc(t("ops.xqDisabled", { reason: snap.disabled_reason || "disabled" })) + "</span>");
+    const lastOk = snap.last_ok_at_ms ? fmtTime(snap.last_ok_at_ms) : "-";
+    const lastErr = snap.last_error_at_ms
+      ? t("ops.xqLastErr", {
+        status: snap.last_error_status ?? "-",
+        code: snap.last_error_code || "-",
+        reason: snap.last_error_reason || "",
+      }).trim() + " (" + fmtTimeCompact(snap.last_error_at_ms) + ")"
+      : "-";
+    return (
+      '<div class="xqueued-card">' +
+      '<div class="xqueued-card-head"><span class="xqueued-card-title">xqueued · ' + esc(label) + " (" + esc(snap.queue || "-") + ")</span>" + badge + "</div>" +
+      '<div class="ops-kv-grid num">' +
+      '<div class="ops-kv-item"><div class="ops-kv-label">published_ok</div><div class="ops-kv-val">' + esc(snap.published_ok ?? 0) + "</div></div>" +
+      '<div class="ops-kv-item"><div class="ops-kv-label">published_failed</div><div class="ops-kv-val">' + esc(snap.published_failed ?? 0) + "</div></div>" +
+      '<div class="ops-kv-item"><div class="ops-kv-label">dropped_full</div><div class="ops-kv-val">' + esc(snap.dropped_full ?? 0) + "</div></div>" +
+      '<div class="ops-kv-item"><div class="ops-kv-label">in_flight</div><div class="ops-kv-val">' + esc(snap.in_flight ?? 0) + "</div></div>" +
+      "</div>" +
+      '<div class="ops-tile-sub num"><span>' + esc(t("ops.xqLastOk", { time: lastOk })) + "</span></div>" +
+      (snap.last_error_at_ms ? '<div class="ops-tile-sub text-err num">' + esc(lastErr) + "</div>" : "") +
+      "</div>"
+    );
+  }
+
+  function renderGatewayOpsDetailPanel() {
+    const panel = document.getElementById("gatewayOpsDetailPanel");
+    if (!panel) return;
+    const gl = GATEWAY_LIVE;
+    if (!gl || (!gl.xqueued && !gl.xshipping && !gl.security)) {
+      panel.innerHTML = "";
+      return;
+    }
+    const xq = gl.xqueued || null;
+    const xs = gl.xshipping || null;
+    const pools = xs?.pools || null;
+    let capHtml = "";
+    if (xs && pools) {
+      capHtml =
+        '<div class="xqueued-card">' +
+        '<div class="xqueued-card-head"><span class="xqueued-card-title">' + esc(t("ops.capCardTitle")) + "</span>" +
+        '<span class="num">' + esc(t("ops.memUsage", { used: fmtBytes(xs.memory_used_bytes || 0), limit: fmtBytes(xs.memory_budget_bytes || 0) })) + "</span></div>" +
+        '<div class="ops-kv-grid num">' +
+        '<div class="ops-kv-item"><div class="ops-kv-label">' + esc(t("ops.poolProd")) + '</div><div class="ops-kv-val">' + esc((pools.prod?.in_use ?? 0) + " / " + (pools.prod?.capacity ?? 0)) + "</div></div>" +
+        '<div class="ops-kv-item"><div class="ops-kv-label">' + esc(t("ops.poolStg")) + '</div><div class="ops-kv-val">' + esc((pools.staging?.in_use ?? 0) + " / " + (pools.staging?.capacity ?? 0)) + "</div></div>" +
+        '<div class="ops-kv-item"><div class="ops-kv-label">' + esc(t("ops.poolCtrl")) + '</div><div class="ops-kv-val">' + esc("P " + (pools.prod_ctrl?.in_use ?? 0) + "/" + (pools.prod_ctrl?.capacity ?? 0) + " · S " + (pools.staging_ctrl?.in_use ?? 0) + "/" + (pools.staging_ctrl?.capacity ?? 0)) + "</div></div>" +
+        '<div class="ops-kv-item"><div class="ops-kv-label">' + esc(t("ops.poolCpu")) + '</div><div class="ops-kv-val">' + esc((pools.cpu?.in_use ?? 0) + " / " + (pools.cpu?.capacity ?? 0)) + "</div></div>" +
+        "</div></div>";
+    }
+    panel.innerHTML =
+      '<div class="xqueued-grid">' +
+      renderXqueuedCardHtml("Staging", xq?.staging || null) +
+      renderXqueuedCardHtml("Prod", xq?.prod || null) +
+      capHtml +
+      "</div>";
+  }
+
   function renderAll() {
     renderEndpoints();
+    renderOpsCockpit();
     renderCounts();
     renderUsers();
     renderRules();
+    renderMftLogs();
     renderTargets();
     renderRoutes();
     renderPulls();
@@ -2718,7 +3247,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   }
 
   function openLogDrawer(logId, triggerEl, opts = {}) {
-    const x = STATE.logs.find((item) => item.id === logId);
+    const x = STATE.logs.find((item) => item.id === logId) || STATE.mftLogs.find((item) => item.id === logId);
     if (!x) return;
     const isOk = x.status === "ok";
     const normRemoteIp = normalizeIpClient(x.remote_ip);
@@ -4053,6 +4582,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     const totalSecs = Math.max(10, Number(drainSecs || 55));
     const startedAt = Date.now();
     PORTS_BANNER = { kind: "drain", total: totalSecs, remain: totalSecs };
+    renderGatewayOpsDetailPanel();
     renderPortsStatusBanner();
 
     const tickId = setInterval(() => {
@@ -4064,7 +4594,8 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       if (descEl) {
         descEl.textContent = t("ports.drainDesc", { total: PORTS_DRAIN.totalSecs, remain });
       } else {
-        renderPortsStatusBanner();
+        renderGatewayOpsDetailPanel();
+    renderPortsStatusBanner();
       }
       if (remain <= 0) {
         stopPortsDrain();
@@ -4219,6 +4750,51 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     });
   }
 
+  async function openPullHistoryDrawer(pullId, triggerEl, opts = {}) {
+    const p = STATE.pulls.find((item) => item.id === pullId);
+    if (!p) return;
+    openDrawer({
+      title: t("pulls.historyTitle", { name: p.name || p.id }),
+      sub: (p.remote_dir || "/") + " → sftp/" + String(p.s3_prefix || "").replace(/^\/+/, ""),
+      bodyHtml: '<div class="empty-desc">' + esc(t("logs.loading")) + "</div>",
+      footHtml: '<button type="button" class="btn btn-ghost btn-sm" data-action="close-drawer">' + esc(t("btn.close")) + "</button>",
+      triggerEl,
+      context: { kind: "pull-history", id: pullId },
+      preserveFocus: Boolean(opts.preserveFocus),
+      preserveScroll: Boolean(opts.preserveScroll),
+    });
+    try {
+      const res = await api("/api/pulls/" + encodeURIComponent(pullId) + "/history?limit=100");
+      if (DRAWER_CONTEXT?.kind !== "pull-history" || DRAWER_CONTEXT?.id !== pullId) return;
+      const rows = res?.history || [];
+      const total = Number(res?.total || rows.length);
+      const bodyEl = document.getElementById("drawerBody");
+      if (!bodyEl) return;
+      if (!rows.length) {
+        bodyEl.innerHTML = '<div class="empty-title">' + esc(t("pulls.historyEmpty")) + "</div>";
+        return;
+      }
+      bodyEl.innerHTML =
+        '<p class="field-hint num">' + esc(t("pulls.historyTotal", { total, shown: rows.length })) + "</p>" +
+        '<div class="pull-hist-list">' +
+        rows
+          .map((h) => (
+            '<div class="pull-hist-item">' +
+            '<div class="cell-main"><code>' + esc(h.remote_path || "-") + '</code> <span class="badge badge-gray num">' + esc(fmtBytes(h.size_bytes)) + "</span></div>" +
+            '<div class="cell-sub"><code>' + esc(h.s3_key || "-") + "</code></div>" +
+            '<div class="cell-sub num">' + esc(fmtTime(h.pulled_at)) + "</div>" +
+            "</div>"
+          ))
+          .join("") +
+        "</div>";
+    } catch (e) {
+      if (!e.isAuthExpired) {
+        const bodyEl = document.getElementById("drawerBody");
+        if (bodyEl) bodyEl.innerHTML = '<div class="callout callout-err">' + esc(e.message) + "</div>";
+      }
+    }
+  }
+
   function resetFilterGroup(group) {
     if (group === "users") {
       FILTERS.usersSearch = "";
@@ -4232,6 +4808,11 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       const el = document.getElementById("ruleSearch");
       if (el) el.value = "";
       renderRules();
+    } else if (group === "mft") {
+      FILTERS.mftSearch = "";
+      const el = document.getElementById("mftSearch");
+      if (el) el.value = "";
+      renderMftLogs();
     } else if (group === "targets") {
       FILTERS.targetsSearch = "";
       const el = document.getElementById("targetSearch");
@@ -4256,15 +4837,19 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       renderJobs();
     } else if (group === "logs") {
       clearTimeout(logFilterTimer);
-      FILTERS.logsChip = "all";
+      applyLogsChipState("all");
       LOG_PAGER.q = "";
       LOG_PAGER.username = "";
       LOG_PAGER.remote_ip = "";
-      LOG_PAGER.status = "";
       LOG_PAGER.protocol = "";
+      LOG_PAGER.range = "";
       LOG_PAGER.page = 1;
       const el = document.getElementById("logFilter");
       if (el) el.value = "";
+      const pEl = document.getElementById("logProtoFilter");
+      if (pEl) pEl.value = "";
+      const rEl = document.getElementById("logRangeFilter");
+      if (rEl) rEl.value = "";
       setActiveChip("logs", "all");
       fetchLogsPage();
     } else if (group === "bans") {
@@ -4328,9 +4913,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       } else if (group === "logs") {
         clearTimeout(logFilterTimer);
         LOG_PAGER.q = String(document.getElementById("logFilter")?.value || "").trim();
-        FILTERS.logsChip = val;
-        LOG_PAGER.status = val === "fail" ? "fail" : "";
-        LOG_PAGER.protocol = val === "partner" ? "partner" : (val === "admin" ? "admin" : "");
+        applyLogsChipState(val);
         LOG_PAGER.page = 1;
         fetchLogsPage();
       }
@@ -4394,6 +4977,15 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       LOG_PAGER.q = String(document.getElementById("logFilter")?.value || "").trim();
       if (field === "username") LOG_PAGER.username = "";
       else if (field === "remote_ip") LOG_PAGER.remote_ip = "";
+      else if (field === "protocol") {
+        LOG_PAGER.protocol = "";
+        const pEl = document.getElementById("logProtoFilter");
+        if (pEl) pEl.value = "";
+      } else if (field === "range") {
+        LOG_PAGER.range = "";
+        const rEl = document.getElementById("logRangeFilter");
+        if (rEl) rEl.value = "";
+      }
       LOG_PAGER.page = 1;
       fetchLogsPage();
     } else if (action === "ban-from-log" && ip) {
@@ -4453,16 +5045,20 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       clearTimeout(logFilterTimer);
       const uname = String(username || "");
       closeDrawer();
-      FILTERS.logsChip = "all";
+      applyLogsChipState("all");
       setActiveChip("logs", "all");
       LOG_PAGER.q = "";
       LOG_PAGER.username = uname;
       LOG_PAGER.remote_ip = "";
-      LOG_PAGER.status = "";
       LOG_PAGER.protocol = "";
+      LOG_PAGER.range = "";
       LOG_PAGER.page = 1;
       const logInput = document.getElementById("logFilter");
       if (logInput) logInput.value = "";
+      const protoSel = document.getElementById("logProtoFilter");
+      if (protoSel) protoSel.value = "";
+      const rangeSel = document.getElementById("logRangeFilter");
+      if (rangeSel) rangeSel.value = "";
       switchWorkspace("security", "security-logs");
       fetchLogsPage();
     } else if (action === "jump-bans") {
@@ -4671,6 +5267,71 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
       }
     } else if (action === "reset-filter") {
       resetFilterGroup(group);
+    } else if (action === "probe-gateway-status") {
+      withButtonBusy(btn, () => refreshGatewayStatus(true));
+    } else if (action === "copy-self-ssh-fp" && fp) {
+      copyText(fp, t("ops.sshFpCopied"));
+    } else if (action === "sort-users" && field) {
+      if (USERS_SORT.field === field) {
+        USERS_SORT.dir = USERS_SORT.dir === "asc" ? "desc" : "asc";
+      } else {
+        USERS_SORT.field = field;
+        USERS_SORT.dir = field === "username" ? "asc" : "desc";
+      }
+      renderUsers();
+    } else if (action === "open-pull-history" && id) {
+      openPullHistoryDrawer(id, btn);
+    } else if (action === "open-mft-in-logs") {
+      clearTimeout(logFilterTimer);
+      applyLogsChipState("xshipping");
+      setActiveChip("logs", "xshipping");
+      LOG_PAGER.q = "";
+      LOG_PAGER.username = "";
+      LOG_PAGER.remote_ip = "";
+      LOG_PAGER.protocol = "";
+      LOG_PAGER.range = "";
+      LOG_PAGER.page = 1;
+      const logInput = document.getElementById("logFilter");
+      if (logInput) logInput.value = "";
+      const protoSel = document.getElementById("logProtoFilter");
+      if (protoSel) protoSel.value = "";
+      const rangeSel = document.getElementById("logRangeFilter");
+      if (rangeSel) rangeSel.value = "";
+      switchWorkspace("security", "security-logs");
+      fetchLogsPage();
+    } else if (action === "export-logs-csv") {
+      (async () => {
+        try {
+          const qs = buildLogQueryString({ format: "csv" });
+          const res = await fetch("/api/audit-logs?" + qs + "&limit=1000", {
+            credentials: "same-origin",
+          });
+          if (res.status === 401) {
+            toast(t("common.sessionExpired"), "err");
+            setTimeout(() => {
+              location.href = "/";
+            }, 600);
+            return;
+          }
+          if (!res.ok) {
+            const errBody = await res.json().catch(() => null);
+            toast(translateError(res.status, errBody?.error || "HTTP " + res.status), "err");
+            return;
+          }
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = objUrl;
+          a.download = "sftp-audit-logs.csv";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+          toast(t("logs.exportStarted"), "ok");
+        } catch (e) {
+          toast(t("common.loadFailed", { reason: e?.message || "network" }), "err");
+        }
+      })();
     }
   });
 
@@ -4684,6 +5345,9 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     } else if (id === "ruleSearch") {
       FILTERS.rulesSearch = ev.target.value;
       renderRules();
+    } else if (id === "mftSearch") {
+      FILTERS.mftSearch = ev.target.value;
+      renderMftLogs();
     } else if (id === "targetSearch") {
       FILTERS.targetsSearch = ev.target.value;
       renderTargets();
@@ -4732,6 +5396,14 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
     if (!el) return;
     if (el.id === "logPageSize") {
       LOG_PAGER.page_size = Number(el.value) || 50;
+      LOG_PAGER.page = 1;
+      fetchLogsPage();
+    } else if (el.id === "logProtoFilter") {
+      LOG_PAGER.protocol = String(el.value || "").trim().toLowerCase();
+      LOG_PAGER.page = 1;
+      fetchLogsPage();
+    } else if (el.id === "logRangeFilter") {
+      LOG_PAGER.range = String(el.value || "").trim();
       LOG_PAGER.page = 1;
       fetchLogsPage();
     } else if (el.id === "f_tproto") {
@@ -4803,6 +5475,7 @@ function appClientRuntime(GATEWAY_HOST, INITIAL_PORTS) {
   });
 
   // Boot
+  restoreUrlState();
   syncDiagModeUi();
   syncQuickGuideDefault(false);
   syncAppI18n();

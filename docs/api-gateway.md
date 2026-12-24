@@ -97,7 +97,7 @@
       }
     }
     ```
-    > 注：`/internal/reload` 会向 XSQLD 执行全量刷新，仅用于变更重载与 `deploy.sh smoke` 顺带查看双环境 `xqueued` 状态；高频只读巡检请调用零 I/O 的 `GET /internal/v1/xshipping/ready`。
+    > 注：`/internal/reload` 会向 XSQLD 执行全量刷新，仅用于变更重载与 `deploy.sh smoke`；管理台高频只读巡检请调用零 I/O 的 `GET /internal/status`（Xshipping 业务侧探活请调用 `GET /internal/v1/xshipping/ready`）。
   - `503 Service Unavailable`：
     - `{"error":"service_not_ready"}`：新进程启动加载尚未完成；
     - `{"error":"gateway_draining"}`：旧进程正在优雅排空退出（与新进程启动中明确区分，避免误抑制管理后台的异常回滚）。
@@ -128,11 +128,53 @@ curl -sS -X POST "https://<gateway-host>:8443/internal/reload" \
   ```
   - `draining`：`https_active_conns > 1 || protocol_active_conns > 0` 时为 `true`（同时计入活跃的 SFTP 与 FTP/FTPS 会话），供管理后台区分「正在排空活跃传输」与「启动失败」。
 
+### 2.3 零 I/O 运行态、证书与队列遥测快照
+
+- **Endpoint**：`GET /internal/status`
+- **鉴权**：`Authorization: Bearer <reload_token>`（与 `/internal/reload` 复用同一前置鉴权中间件，失败返 `404`，绝不写 `ip_bans`）
+- **特征**：**100% 零 XSQLD / S3 I/O**，仅读取进程内存状态与原子计数；即使网关处于 `ready=false`、`draining=true` 或主连接满载（进入 32 槽过载快返窗口）仍返回 `200 OK` 并显式暴露运行态，且不返回任何密钥或凭据。
+- **响应（`200 OK`）**：
+  ```json
+  {
+    "ok": true,
+    "ready": true,
+    "draining": false,
+    "started_at_ms": 1798000000000,
+    "uptime_secs": 7200,
+    "drain_timeout_secs": 55,
+    "ports": { "sftp_enabled": true, "sftp_port": 2222, "ftp_enabled": true, "ftp_port": 21, "pasv_start": 50000, "pasv_end": 50009, "reload_port": 8443 },
+    "passive_host": "203.0.113.10",
+    "cache": { "users": 4, "bans": 2 },
+    "connections": { "https_active": 1, "protocol_active": 3 },
+    "security": {
+      "sftp_host_key_sha256": "SHA256:...",
+      "ftps_cert_subject": "sftp.example.com",
+      "ftps_cert_not_after_ms": 1804699143000,
+      "self_ips_count": 2,
+      "self_tls_cert_guard": true
+    },
+    "xshipping": {
+      "staging_enabled": true,
+      "prod_enabled": false,
+      "memory_used_bytes": 0,
+      "memory_budget_bytes": 100663296,
+      "pools": {
+        "prod": { "in_use": 0, "capacity": 6 },
+        "staging": { "in_use": 0, "capacity": 2 },
+        "prod_ctrl": { "in_use": 0, "capacity": 16 },
+        "staging_ctrl": { "in_use": 0, "capacity": 8 },
+        "cpu": { "in_use": 0, "capacity": 2 }
+      }
+    },
+    "xqueued": { "queue": "sftp-inbound", "staging": {}, "prod": {} }
+  }
+  ```
+
 ---
 
 ## 三、Xshipping 外发 API（Outbound）
 
-> 以下 3 个接口均为**无状态透传执行**：网关不落盘请求中的凭据，凭据结构体实现 `ZeroizeOnDrop`，传输前即释放多余内存副本。
+> 以下 3 个接口均为**无状态透传执行**：网关不落盘请求中的凭据，凭据结构体实现 `ZeroizeOnDrop`，传输前即释放多余内存副本。所有外发/入站关键操作与 `403` 策略拦截（沙盒、明文 FTP、代理白名单、防自环）均通过有界异步审计队列（并发上限 `16`、单次写库 `3s` 超时、脱敏且不记录 `egress_proxy_url`）写入 `audit_logs`（`protocol = "xshipping"`）。
 
 ### 3.1 外发推送文件（`framed-v1` 二进制协议）
 

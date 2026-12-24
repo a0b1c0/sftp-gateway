@@ -658,22 +658,44 @@ async function loadUpcloudFirewallCredStrict(env) {
   return parsed;
 }
 
-async function callGatewayWebhook(env, port, path = "/internal/reload") {
+async function callGatewayWebhook(env, port, path = "/internal/reload", method = "POST") {
   const host = env.GATEWAY_HOST;
   if (!host || host === "your-gateway-host" || !env.APP_MASTER_KEY) {
     return { ok: false, status: 0, data: null };
   }
-  const url = env.GATEWAY_RELOAD_URL && path === "/internal/reload" && port === DEFAULT_PORTS.reload_port
-    ? env.GATEWAY_RELOAD_URL
-    : `https://${host}:${port}${path}`;
+  let url = `https://${host}:${port}${path}`;
+  if (env.GATEWAY_RELOAD_URL && port === DEFAULT_PORTS.reload_port) {
+    if (path === "/internal/reload") {
+      url = env.GATEWAY_RELOAD_URL;
+    } else {
+      try {
+        const base = new URL(env.GATEWAY_RELOAD_URL);
+        url = `${base.origin}${path}`;
+      } catch {
+        // fall back to host:port
+      }
+    }
+  }
   const token = await deriveReloadToken(env.APP_MASTER_KEY);
   const res = await fetch(url, {
-    method: "POST",
+    method,
     headers: { authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(5000),
   });
   const data = await res.json().catch(() => null);
   return { ok: res.ok, status: res.status, data };
+}
+
+function csvCell(val) {
+  let s = String(val ?? "").replace(/\r\n|\r|\n/g, " ");
+  // Neutralize spreadsheet formula injection (=, +, -, @, tab), including after leading whitespace
+  if (/^\s*[=+\-@]|^\t/.test(s)) {
+    s = "'" + s;
+  }
+  if (/[",]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
 }
 
 function portsMatch(actual, expected) {
@@ -1155,7 +1177,30 @@ export default {
                   created_at, updated_at
            FROM users ORDER BY created_at DESC`
         );
-        return json({ users: rows });
+        const activityMap = new Map();
+        try {
+          const since90d = Date.now() - 90 * 86_400_000;
+          const actRes = await xsqldQuery(
+            env,
+            `SELECT username, MAX(created_at) AS last_activity_at
+             FROM audit_logs
+             WHERE created_at >= ? AND status = 'ok' AND protocol IN ('sftp', 'ftp', 'ftps')
+             GROUP BY username`,
+            [since90d]
+          );
+          for (const a of actRes.rows || []) {
+            if (a.username) {
+              activityMap.set(String(a.username), Number(a.last_activity_at || 0) || null);
+            }
+          }
+        } catch {
+          // Best-effort activity enrichment; never block users listing
+        }
+        const enriched = (rows || []).map((u) => ({
+          ...u,
+          last_activity_at: activityMap.get(String(u.username || "")) ?? null,
+        }));
+        return json({ users: enriched });
       }
 
       if (pathname === "/api/users" && method === "POST") {
@@ -1643,6 +1688,35 @@ export default {
         return json({ id }, 201);
       }
 
+      const pullHistMatch = pathname.match(/^\/api\/pulls\/([^/]+)\/history$/);
+      if (pullHistMatch && method === "GET") {
+        const rawLimit = parseInt(url.searchParams.get("limit") || "100", 10);
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 100;
+        let sid;
+        try {
+          sid = uuidBlob(pullHistMatch[1]);
+        } catch {
+          return json({ error: "无效的拉取计划 ID" }, 400);
+        }
+        const [cntRes, listRes] = await Promise.all([
+          xsqldQuery(env, "SELECT COUNT(*) AS total FROM pull_history WHERE schedule_id = ?", [sid]),
+          xsqldQuery(
+            env,
+            `SELECT id, schedule_id, remote_path, size_bytes, s3_key, pulled_at
+             FROM pull_history
+             WHERE schedule_id = ?
+             ORDER BY pulled_at DESC
+             LIMIT ?`,
+            [sid, limit]
+          ),
+        ]);
+        return json({
+          history: listRes.rows || [],
+          total: Number(cntRes.rows?.[0]?.total || 0),
+          limit,
+        });
+      }
+
       const pullRunMatch = pathname.match(/^\/api\/pulls\/([^/]+)\/run$/);
       if (pullRunMatch && method === "POST") {
         const { affected } = await xsqldQuery(
@@ -2096,6 +2170,105 @@ export default {
         return json({ ok: true });
       }
 
+      // ---------------- Gateway Live Status (Zero-XSQLD-I/O on Rust Gateway) ----------------
+      if (pathname === "/api/gateway-status" && method === "GET") {
+        const ports = await loadGatewayPorts(env);
+        let reachable = false;
+        let live_status = "unreachable";
+        let ready = false;
+        let draining = false;
+        let live_ports = null;
+        let live_verified = false;
+        let live_users = null;
+        let live_bans = null;
+        let xqueued = null;
+        let security = null;
+        let xshipping = null;
+        let connections = null;
+        let passive_host = "";
+        let started_at_ms = null;
+        let uptime_secs = null;
+        let drain_timeout_secs = null;
+
+        try {
+          let r = await callGatewayWebhook(env, ports.reload_port, "/internal/status", "GET");
+          // Rolling-upgrade fallback: if gateway binary predates /internal/status, fall back to /internal/reload
+          if (r.status === 404 || r.status === 405) {
+            r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload", "POST");
+            if (r.ok && r.data) {
+              reachable = true;
+              ready = true;
+              draining = false;
+              live_ports = r.data.ports || null;
+              live_verified = Boolean(portsMatch(live_ports, ports));
+              live_status = live_verified ? "ready" : "mismatch";
+              if (typeof r.data.users === "number") live_users = r.data.users;
+              if (typeof r.data.bans === "number") live_bans = r.data.bans;
+              xqueued = r.data.xqueued || null;
+            } else if (r.status === 404) {
+              reachable = false;
+              live_status = "auth_mismatch";
+            } else if (r.data?.error) {
+              reachable = true;
+              live_status = String(r.data.error);
+              draining = live_status === "gateway_draining";
+            }
+          } else if (r.ok && r.data) {
+            reachable = true;
+            ready = Boolean(r.data.ready);
+            draining = Boolean(r.data.draining);
+            live_ports = r.data.ports || null;
+            live_verified = Boolean(portsMatch(live_ports, ports));
+            if (draining) {
+              live_status = "gateway_draining";
+            } else if (!ready) {
+              live_status = "service_not_ready";
+            } else {
+              live_status = live_verified ? "ready" : "mismatch";
+            }
+            if (typeof r.data.cache?.users === "number") live_users = r.data.cache.users;
+            if (typeof r.data.cache?.bans === "number") live_bans = r.data.cache.bans;
+            xqueued = r.data.xqueued || null;
+            security = r.data.security || null;
+            xshipping = r.data.xshipping || null;
+            connections = r.data.connections || null;
+            passive_host = String(r.data.passive_host || "");
+            started_at_ms = typeof r.data.started_at_ms === "number" ? r.data.started_at_ms : null;
+            uptime_secs = typeof r.data.uptime_secs === "number" ? r.data.uptime_secs : null;
+            drain_timeout_secs =
+              typeof r.data.drain_timeout_secs === "number" ? r.data.drain_timeout_secs : null;
+          } else if (r.data?.error) {
+            reachable = true;
+            live_status = String(r.data.error);
+          }
+        } catch {
+          reachable = false;
+          live_status = "unreachable";
+        }
+
+        return json({
+          ok: true,
+          reachable,
+          ready,
+          draining,
+          ports,
+          live_ports,
+          live_verified,
+          live_status,
+          live_users,
+          live_bans,
+          passive_host,
+          started_at_ms,
+          uptime_secs,
+          drain_timeout_secs,
+          connections,
+          security,
+          xshipping,
+          xqueued,
+          checked_at: now,
+        });
+      }
+
       // ---------------- Gateway Ports & UpCloud Firewall ----------------
       if (pathname === "/api/gateway-ports" && method === "GET") {
         const includeFirewall = url.searchParams.get("include_firewall") === "1";
@@ -2124,6 +2297,7 @@ export default {
           let live_status = "unreachable";
           let live_users = null;
           let live_bans = null;
+          let xqueued = null;
           try {
             const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
             if (r.ok) {
@@ -2132,6 +2306,7 @@ export default {
               live_status = live_verified ? "ready" : "mismatch";
               if (typeof r.data?.users === "number") live_users = r.data.users;
               if (typeof r.data?.bans === "number") live_bans = r.data.bans;
+              xqueued = r.data?.xqueued || null;
             } else if (r.data?.error) {
               live_status = String(r.data.error);
             }
@@ -2143,6 +2318,7 @@ export default {
           payload.live_status = live_status;
           payload.live_users = live_users;
           payload.live_bans = live_bans;
+          payload.xqueued = xqueued;
           payload.checked_at = now;
         }
         return json(payload);
@@ -2155,6 +2331,7 @@ export default {
         let live_status = "unreachable";
         let live_users = null;
         let live_bans = null;
+        let xqueued = null;
         try {
           const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
           if (r.ok) {
@@ -2163,6 +2340,7 @@ export default {
             live_status = live_verified ? "ready" : "mismatch";
             if (typeof r.data?.users === "number") live_users = r.data.users;
             if (typeof r.data?.bans === "number") live_bans = r.data.bans;
+            xqueued = r.data?.xqueued || null;
           } else if (r.data?.error) {
             live_status = String(r.data.error);
           }
@@ -2177,6 +2355,7 @@ export default {
           live_status,
           live_users,
           live_bans,
+          xqueued,
           checked_at: now,
         });
       }
@@ -2189,6 +2368,7 @@ export default {
         let live_status = "unreachable";
         let live_users = null;
         let live_bans = null;
+        let xqueued = null;
         try {
           const r = await callGatewayWebhook(env, ports.reload_port, "/internal/reload");
           if (r.ok) {
@@ -2197,6 +2377,7 @@ export default {
             live_status = live_verified ? "ready" : "mismatch";
             if (typeof r.data?.users === "number") live_users = r.data.users;
             if (typeof r.data?.bans === "number") live_bans = r.data.bans;
+            xqueued = r.data?.xqueued || null;
           } else if (r.data?.error) {
             live_status = String(r.data.error);
           }
@@ -2239,6 +2420,7 @@ export default {
           live_status,
           live_users,
           live_bans,
+          xqueued,
           checked_at: now,
           firewall_linked: Boolean(cred),
           firewall_pruned,
@@ -2527,7 +2709,7 @@ export default {
         });
       }
 
-      // ---------------- Audit Logs (Server-Side Pagination & Search) ----------------
+      // ---------------- Audit Logs (Server-Side Pagination, Ops Filters, Scanner Suppression & CSV Export) ----------------
       if (pathname === "/api/audit-logs" && method === "GET") {
         const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
         const rawSize = parseInt(url.searchParams.get("page_size") || "50", 10) || 50;
@@ -2537,6 +2719,17 @@ export default {
         const exactRemoteIp = (url.searchParams.get("remote_ip") || "").trim().slice(0, 64);
         const statusFilter = (url.searchParams.get("status") || "").trim().toLowerCase();
         const protocolFilter = (url.searchParams.get("protocol") || "").trim().toLowerCase();
+        const categoryFilter = (url.searchParams.get("category") || "").trim().toLowerCase();
+        const actionFilter = (url.searchParams.get("action") || "").trim().toLowerCase().slice(0, 64);
+        const excludeScanner =
+          url.searchParams.get("exclude_scanner") === "1" ||
+          url.searchParams.get("exclude_scanner") === "true";
+        const sinceMsRaw = Number(url.searchParams.get("since_ms") || "0");
+        const untilMsRaw = Number(url.searchParams.get("until_ms") || "0");
+        const format = (url.searchParams.get("format") || "").trim().toLowerCase();
+
+        const TRANSFER_ACTIONS_SQL =
+          "('upload','download','rename','delete','deliver','pull','outbound_push','outbound_pull_ack','outbound_ack_remote','inbound_download','inbound_ack','inbound_quarantine')";
 
         const clauses = [];
         const whereArgs = [];
@@ -2575,8 +2768,75 @@ export default {
         } else if (protocolFilter === "partner") {
           clauses.push("protocol != ?");
           whereArgs.push("admin");
+        } else if (["sftp", "ftps", "ftp", "xshipping", "delivery", "pull"].includes(protocolFilter)) {
+          clauses.push("protocol = ?");
+          whereArgs.push(protocolFilter);
+        }
+        if (categoryFilter === "transfers") {
+          clauses.push(`action IN ${TRANSFER_ACTIONS_SQL}`);
+        } else if (categoryFilter === "xshipping") {
+          clauses.push("protocol = ?");
+          whereArgs.push("xshipping");
+        } else if (categoryFilter === "auth") {
+          clauses.push("action IN ('login','ip_ban','ip_unban')");
+        } else if (categoryFilter === "admin") {
+          clauses.push("protocol = ?");
+          whereArgs.push("admin");
+        }
+        if (actionFilter && /^[a-z0-9_]+$/.test(actionFilter)) {
+          clauses.push("action = ?");
+          whereArgs.push(actionFilter);
+        }
+        if (excludeScanner) {
+          clauses.push("NOT (action = 'login' AND status != 'ok' AND detail LIKE '%user not found%')");
+        }
+        if (Number.isFinite(sinceMsRaw) && sinceMsRaw > 0) {
+          clauses.push("created_at >= ?");
+          whereArgs.push(Math.floor(sinceMsRaw));
+        }
+        if (Number.isFinite(untilMsRaw) && untilMsRaw > 0) {
+          clauses.push("created_at <= ?");
+          whereArgs.push(Math.floor(untilMsRaw));
         }
         const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+        if (format === "csv") {
+          const exportLimit = Math.min(1000, Math.max(1, parseInt(url.searchParams.get("limit") || "1000", 10) || 1000));
+          const listRes = await xsqldQuery(
+            env,
+            `SELECT id, protocol, username, action, path, size_bytes, status, detail, remote_ip, created_at
+             FROM audit_logs ${whereSql}
+             ORDER BY created_at DESC LIMIT ?`,
+            [...whereArgs, exportLimit]
+          );
+          const header = ["timestamp_utc", "protocol", "username", "action", "status", "size_bytes", "remote_ip", "path", "detail", "id"].join(",");
+          const lines = (listRes.rows || []).map((r) =>
+            [
+              r.created_at ? new Date(Number(r.created_at)).toISOString() : "",
+              r.protocol,
+              r.username,
+              r.action,
+              r.status,
+              r.size_bytes ?? 0,
+              r.remote_ip,
+              r.path,
+              r.detail,
+              r.id,
+            ]
+              .map(csvCell)
+              .join(",")
+          );
+          const csvBody = "\uFEFF" + [header, ...lines].join("\r\n") + "\r\n";
+          return new Response(csvBody, {
+            status: 200,
+            headers: {
+              "content-type": "text/csv; charset=utf-8",
+              "content-disposition": `attachment; filename="sftp-audit-logs-${new Date(now).toISOString().slice(0, 10)}.csv"`,
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
 
         const cntRes = await xsqldQuery(
           env,
@@ -2594,12 +2854,51 @@ export default {
            ORDER BY created_at DESC LIMIT ? OFFSET ?`,
           [...whereArgs, page_size, offset]
         );
+        let grand_total = clauses.length === 0 ? total : null;
+        let summary_24h = null;
+        if (url.searchParams.get("include_summary") === "1") {
+          try {
+            const since24h = now - 86_400_000;
+            const [grandRes, sumRes] = await Promise.all([
+              clauses.length === 0
+                ? Promise.resolve(null)
+                : xsqldQuery(env, `SELECT COUNT(*) AS grand_total FROM audit_logs`),
+              xsqldQuery(
+                env,
+                `SELECT
+                   SUM(CASE WHEN action IN ${TRANSFER_ACTIONS_SQL} AND status = 'ok' THEN 1 ELSE 0 END) AS transfers_ok,
+                   SUM(CASE WHEN action IN ${TRANSFER_ACTIONS_SQL} AND status != 'ok' THEN 1 ELSE 0 END) AS transfers_fail,
+                   SUM(CASE WHEN protocol = 'xshipping' AND status = 'ok' THEN 1 ELSE 0 END) AS xshipping_ok,
+                   SUM(CASE WHEN protocol = 'xshipping' AND status != 'ok' THEN 1 ELSE 0 END) AS xshipping_fail,
+                   SUM(CASE WHEN action = 'login' AND status != 'ok' AND detail LIKE '%user not found%' THEN 1 ELSE 0 END) AS scanner_denied
+                 FROM audit_logs
+                 WHERE created_at >= ?`,
+                [since24h]
+              ),
+            ]);
+            if (grandRes) {
+              grand_total = Number(grandRes.rows?.[0]?.grand_total ?? total);
+            }
+            const row = sumRes.rows?.[0] || {};
+            summary_24h = {
+              transfers_ok: Number(row.transfers_ok || 0),
+              transfers_fail: Number(row.transfers_fail || 0),
+              xshipping_ok: Number(row.xshipping_ok || 0),
+              xshipping_fail: Number(row.xshipping_fail || 0),
+              scanner_denied: Number(row.scanner_denied || 0),
+            };
+          } catch {
+            summary_24h = null;
+          }
+        }
         return json({
           logs: listRes.rows,
           total,
+          grand_total,
           page: effectivePage,
           page_size,
           total_pages,
+          summary_24h,
         });
       }
 

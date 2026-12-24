@@ -65,6 +65,18 @@ impl IpBanGuard {
         self.is_banned_at(ip, Utc::now().timestamp_millis())
     }
 
+    pub fn active_ban_count(&self) -> usize {
+        let now_ms = Utc::now().timestamp_millis();
+        let Ok(state) = self.state.read() else {
+            return 0;
+        };
+        state
+            .entries
+            .values()
+            .filter(|e| e.is_active_at(now_ms))
+            .count()
+    }
+
     fn is_banned_at(&self, ip: IpAddr, now_ms: i64) -> bool {
         let Ok(state) = self.state.read() else {
             return false;

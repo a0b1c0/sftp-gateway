@@ -7,9 +7,10 @@ use axum::http::header::{AUTHORIZATION, CONNECTION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chrono::{NaiveDate, TimeZone, Utc};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
@@ -146,6 +147,144 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GatewayRuntimeMeta {
+    pub started_at_ms: i64,
+    pub passive_host: String,
+    pub ftps_cert_subject: Option<String>,
+    pub ftps_cert_not_after_ms: Option<i64>,
+}
+
+/// Minimal, bounds-checked ASN.1 DER TLV reader (no unsafe, no external crates).
+fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = data.first()?;
+    let &len_byte = data.get(1)?;
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let num_octets = (len_byte & 0x7f) as usize;
+        if num_octets == 0 || num_octets > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..num_octets {
+            let b = *data.get(2 + i)?;
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + num_octets)
+    };
+    let end = header_len.checked_add(len)?;
+    let value = data.get(header_len..end)?;
+    let rest = data.get(end..)?;
+    Some((tag, value, rest))
+}
+
+fn parse_asn1_time_ms(tag: u8, bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || *bytes.last()? != b'Z' {
+        return None;
+    }
+    if !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    let (year, rest) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 00-49 -> 2000-2049, 50-99 -> 1950-1999)
+        0x17 => {
+            if s.len() != 13 {
+                return None;
+            }
+            let yy: i32 = s.get(0..2)?.parse().ok()?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, s.get(2..12)?)
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 => {
+            if s.len() != 15 {
+                return None;
+            }
+            let year: i32 = s.get(0..4)?.parse().ok()?;
+            (year, s.get(4..14)?)
+        }
+        _ => return None,
+    };
+    let month: u32 = rest.get(0..2)?.parse().ok()?;
+    let day: u32 = rest.get(2..4)?.parse().ok()?;
+    let hour: u32 = rest.get(4..6)?.parse().ok()?;
+    let min: u32 = rest.get(6..8)?.parse().ok()?;
+    let sec: u32 = rest.get(8..10)?.parse().ok()?;
+    let naive = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, min, sec)?;
+    Some(Utc.from_utc_datetime(&naive).timestamp_millis())
+}
+
+fn extract_cn_from_name(mut name_der: &[u8]) -> Option<String> {
+    // OID 2.5.4.3 (commonName) = 55 04 03
+    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+    while !name_der.is_empty() {
+        let (rdn_tag, mut rdn_val, rest) = read_der_tlv(name_der)?;
+        name_der = rest;
+        if rdn_tag != 0x31 {
+            continue;
+        }
+        while !rdn_val.is_empty() {
+            let (atv_tag, atv_val, rdn_rest) = read_der_tlv(rdn_val)?;
+            rdn_val = rdn_rest;
+            if atv_tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid_val, after_oid) = read_der_tlv(atv_val)?;
+            if oid_tag == 0x06 && oid_val == OID_CN {
+                let (str_tag, str_val, _) = read_der_tlv(after_oid)?;
+                // UTF8String (0x0C), PrintableString (0x13), IA5String (0x16), TeletexString (0x14)
+                if matches!(str_tag, 0x0C | 0x13 | 0x14 | 0x16) {
+                    if let Ok(cn) = std::str::from_utf8(str_val) {
+                        let trimmed = cn.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.chars().take(128).collect());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract `(subject_cn, not_after_ms)` from an X.509 certificate DER payload.
+/// Returns `(None, None)` cleanly on malformed DER without panicking.
+pub fn parse_leaf_cert_meta(der: &[u8]) -> (Option<String>, Option<i64>) {
+    let Some((0x30, cert_seq, _)) = read_der_tlv(der) else {
+        return (None, None);
+    };
+    let Some((0x30, mut tbs, _)) = read_der_tlv(cert_seq) else {
+        return (None, None);
+    };
+    // Optional [0] EXPLICIT version (tag 0xA0)
+    if let Some((0xA0, _, rest)) = read_der_tlv(tbs) {
+        tbs = rest;
+    }
+    // Skip serialNumber, signature AlgorithmIdentifier, issuer Name
+    for _ in 0..3 {
+        let Some((_, _, rest)) = read_der_tlv(tbs) else {
+            return (None, None);
+        };
+        tbs = rest;
+    }
+    // Validity SEQUENCE { notBefore, notAfter }
+    let Some((0x30, validity_seq, after_validity)) = read_der_tlv(tbs) else {
+        return (None, None);
+    };
+    let not_after_ms = read_der_tlv(validity_seq)
+        .and_then(|(_, _, after_nb)| read_der_tlv(after_nb))
+        .and_then(|(tag, val, _)| parse_asn1_time_ms(tag, val));
+
+    // Subject Name SEQUENCE
+    let subject_cn = read_der_tlv(after_validity)
+        .filter(|(tag, _, _)| *tag == 0x30)
+        .and_then(|(_, subj_val, _)| extract_cn_from_name(subj_val));
+
+    (subject_cn, not_after_ms)
+}
+
 #[derive(Clone)]
 struct ReloadState {
     expected_token: Arc<String>,
@@ -158,6 +297,8 @@ struct ReloadState {
     protocol_active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
     xqueued_health: XqueuedHealthHandle,
+    xshipping_state: Arc<XshippingApiState>,
+    runtime_meta: Arc<GatewayRuntimeMeta>,
 }
 
 impl ReloadState {
@@ -188,6 +329,78 @@ async fn require_reload_bearer_pre_body(
             .into_response();
     }
     next.run(req).await
+}
+
+/// Zero-I/O, zero-secret operational status snapshot for the Admin Console (`GET /internal/status`).
+/// Does NOT hit XSQLD or S3; safe for periodic UI polling. Always returns HTTP 200 when authenticated
+/// (surfacing `ready` and `draining` booleans explicitly).
+async fn handle_status(State(state): State<ReloadState>, headers: HeaderMap) -> Response {
+    if !state.verify_bearer(&headers) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response();
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let started_at_ms = state.runtime_meta.started_at_ms;
+    let uptime_secs = if started_at_ms > 0 && now_ms >= started_at_ms {
+        ((now_ms - started_at_ms) / 1000) as u64
+    } else {
+        0
+    };
+    let (cached_users, cached_bans) = state.auth.cache_counts();
+    let https_active = state.active_conns.load(Ordering::Acquire);
+    let protocol_active = state.protocol_active_conns.load(Ordering::Acquire);
+    let xs = state.xshipping_state.runtime_snapshot();
+    let primary_ssh_fp = xs.self_host_key_fingerprints.first().cloned();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "ready": state.ready.load(Ordering::Acquire),
+            "draining": state.draining.load(Ordering::Acquire),
+            "started_at_ms": started_at_ms,
+            "uptime_secs": uptime_secs,
+            "drain_timeout_secs": state.drain_timeout_secs,
+            "ports": *state.ports,
+            "passive_host": state.runtime_meta.passive_host,
+            "cache": {
+                "users": cached_users,
+                "bans": cached_bans,
+            },
+            "connections": {
+                "https_active": https_active,
+                "protocol_active": protocol_active,
+            },
+            "security": {
+                "sftp_host_key_sha256": primary_ssh_fp,
+                "ftps_cert_subject": state.runtime_meta.ftps_cert_subject,
+                "ftps_cert_not_after_ms": state.runtime_meta.ftps_cert_not_after_ms,
+                "self_ips_count": xs.self_ips_count,
+                "self_tls_cert_guard": xs.self_tls_cert_guard,
+                "sandbox_hosts_count": xs.sandbox_hosts_count,
+                "plaintext_ftp_allowlist_count": xs.plaintext_ftp_allowlist_count,
+                "egress_proxy_allowlist_count": xs.egress_proxy_allowlist_count,
+            },
+            "xshipping": {
+                "staging_enabled": xs.staging_enabled,
+                "prod_enabled": xs.prod_enabled,
+                "memory_used_bytes": xs.memory_used_bytes,
+                "memory_budget_bytes": xs.memory_budget_bytes,
+                "pools": {
+                    "prod": { "in_use": xs.prod_in_use, "capacity": xs.prod_capacity },
+                    "staging": { "in_use": xs.staging_in_use, "capacity": xs.staging_capacity },
+                    "prod_ctrl": { "in_use": xs.prod_ctrl_in_use, "capacity": xs.prod_ctrl_capacity },
+                    "staging_ctrl": { "in_use": xs.staging_ctrl_in_use, "capacity": xs.staging_ctrl_capacity },
+                    "cpu": { "in_use": xs.cpu_in_use, "capacity": xs.cpu_capacity },
+                },
+            },
+            "xqueued": state.xqueued_health.snapshot_all(),
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_reload(State(state): State<ReloadState>, headers: HeaderMap) -> Response {
@@ -304,6 +517,7 @@ pub fn build_internal_https_router(
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
         DEFAULT_GRACEFUL_DRAIN_SECS,
+        GatewayRuntimeMeta::default(),
     )
 }
 
@@ -319,6 +533,7 @@ fn build_internal_https_router_with_metrics(
     active_conns: Arc<AtomicUsize>,
     protocol_active_conns: Arc<AtomicUsize>,
     drain_timeout_secs: u64,
+    runtime_meta: GatewayRuntimeMeta,
 ) -> Router {
     let reload_state = ReloadState {
         expected_token: Arc::new(expected_token),
@@ -331,9 +546,12 @@ fn build_internal_https_router_with_metrics(
         protocol_active_conns,
         drain_timeout_secs,
         xqueued_health: xshipping_state.xqueued_health(),
+        xshipping_state: xshipping_state.clone(),
+        runtime_meta: Arc::new(runtime_meta),
     };
 
     let reload_router = Router::new()
+        .route("/internal/status", get(handle_status))
         .route("/internal/reload", post(handle_reload))
         .route("/internal/restart", post(handle_restart))
         .layer(DefaultBodyLimit::max(MAX_RELOAD_BODY_BYTES))
@@ -688,6 +906,7 @@ pub async fn run_reload_server(
     xshipping_state: Arc<XshippingApiState>,
     drain_timeout: Duration,
     protocol_active_conns: Arc<AtomicUsize>,
+    runtime_meta: GatewayRuntimeMeta,
 ) -> Result<()> {
     let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
     let listener = TcpListener::bind(&listen_addr)
@@ -707,6 +926,7 @@ pub async fn run_reload_server(
         active_conns.clone(),
         protocol_active_conns,
         drain_timeout.as_secs(),
+        runtime_meta,
     );
 
     tracing::info!(
@@ -1139,6 +1359,7 @@ mod tests {
             https_active,
             proto_active,
             55,
+            GatewayRuntimeMeta::default(),
         );
 
         let resp = app
@@ -1232,6 +1453,7 @@ mod tests {
             Arc::new(AtomicUsize::new(1)),
             Arc::new(AtomicUsize::new(0)),
             55,
+            GatewayRuntimeMeta::default(),
         );
 
         // 1. Staging /ready returns 200 + ready:true + ONLY staging xqueued telemetry
@@ -1315,5 +1537,185 @@ mod tests {
 
         notifier.drain(Duration::from_secs(1)).await;
         db_srv.abort();
+    }
+
+    #[test]
+    fn test_parse_leaf_cert_meta_extracts_cn_and_expiry_and_handles_corrupt_der() {
+        fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if content.len() < 128 {
+                out.push(content.len() as u8);
+            } else {
+                out.push(0x82);
+                out.push((content.len() >> 8) as u8);
+                out.push((content.len() & 0xff) as u8);
+            }
+            out.extend_from_slice(content);
+            out
+        }
+
+        // Build minimal synthetic X.509 v3 DER certificate with UTCTime notAfter and CN=sftp.xsqld.dev
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+        let serial = der_tlv(0x02, &[1]);
+        let sig_alg = der_tlv(0x30, &[]);
+        let issuer = der_tlv(0x30, &[]);
+        let nb = der_tlv(0x17, b"261210173903Z");
+        let na = der_tlv(0x17, b"270310173903Z");
+        let validity = der_tlv(0x30, &[nb, na].concat());
+        let cn_oid = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        let cn_val = der_tlv(0x0C, b"sftp.xsqld.dev");
+        let atv = der_tlv(0x30, &[cn_oid, cn_val].concat());
+        let rdn = der_tlv(0x31, &atv);
+        let subject = der_tlv(0x30, &rdn);
+        let tbs = der_tlv(
+            0x30,
+            &[version, serial, sig_alg, issuer, validity, subject.clone()].concat(),
+        );
+        let cert = der_tlv(0x30, &tbs);
+
+        let (cn, not_after_ms) = parse_leaf_cert_meta(&cert);
+        assert_eq!(cn.as_deref(), Some("sftp.xsqld.dev"));
+        assert_eq!(
+            not_after_ms,
+            Some(
+                Utc.with_ymd_and_hms(2027, 3, 10, 17, 39, 3)
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+
+        // GeneralizedTime (2036)
+        let na_gen = der_tlv(0x18, b"20361207173937Z");
+        let val_gen = der_tlv(0x30, &[der_tlv(0x17, b"261210173903Z"), na_gen].concat());
+        let tbs_gen = der_tlv(
+            0x30,
+            &[der_tlv(0x02, &[1]), der_tlv(0x30, &[]), der_tlv(0x30, &[]), val_gen, subject].concat(),
+        );
+        let cert_gen = der_tlv(0x30, &tbs_gen);
+        let (cn2, na2) = parse_leaf_cert_meta(&cert_gen);
+        assert_eq!(cn2.as_deref(), Some("sftp.xsqld.dev"));
+        assert_eq!(
+            na2,
+            Some(
+                Utc.with_ymd_and_hms(2036, 12, 7, 17, 39, 37)
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+
+        // Malformed DER never panics
+        assert_eq!(parse_leaf_cert_meta(b""), (None, None));
+        assert_eq!(parse_leaf_cert_meta(b"\x30\x85\x01\x02"), (None, None));
+    }
+
+    #[tokio::test]
+    async fn test_internal_status_endpoint_is_zero_io_and_auth_protected() {
+        // Point DB to an unreachable port to prove GET /internal/status performs ZERO XSQLD I/O
+        let db = XsqldClient::new("http://127.0.0.1:1", "unused", None).unwrap();
+        let auth = AuthService::new(db.clone());
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let xs_cfg = XshippingConfig {
+            staging_token: Some("stg_bearer_token_12345678".into()),
+            prod_token: Some("prd_bearer_token_87654321".into()),
+            xqueued_staging_url: Some(
+                "https://01a26047b84479899e3d02fd6f5b849f.queues.xsqld.dev".into(),
+            ),
+            xqueued_staging_token: Some("xq_stg_tok_valid".into()),
+            ..Default::default()
+        };
+        let notifier =
+            crate::storage::vfs::XqueuedInboundNotifier::spawn(&xs_cfg, op.clone()).unwrap();
+        let mut fps = std::collections::BTreeSet::new();
+        fps.insert("SHA256:testGatewayHostKeyFp1234567890".to_string());
+        let mut self_ips = std::collections::BTreeSet::new();
+        self_ips.insert("152.44.45.211".parse::<IpAddr>().unwrap());
+        let xs_state = Arc::new(
+            XshippingApiState::from_config(&xs_cfg, db, auth.clone(), op)
+                .unwrap()
+                .with_xqueued_health(notifier.health_handle())
+                .with_self_guard(fps, self_ips),
+        );
+        let (tx, _rx) = watch::channel(false);
+        let meta = GatewayRuntimeMeta {
+            started_at_ms: Utc::now().timestamp_millis() - 12_000,
+            passive_host: "152.44.45.211".to_string(),
+            ftps_cert_subject: Some("sftp.xsqld.dev".to_string()),
+            ftps_cert_not_after_ms: Some(1_804_699_143_000),
+        };
+        let app = build_internal_https_router_with_metrics(
+            "secret-reload-tok".into(),
+            auth,
+            tx,
+            RuntimePorts {
+                sftp_enabled: true,
+                sftp_port: 2222,
+                ftp_enabled: true,
+                ftp_port: 21,
+                pasv_start: 50000,
+                pasv_end: 50009,
+                reload_port: 8443,
+            },
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            xs_state,
+            Arc::new(AtomicUsize::new(2)),
+            Arc::new(AtomicUsize::new(1)),
+            55,
+            meta,
+        );
+
+        // 1. Unauthenticated returns 404
+        let resp_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::NOT_FOUND);
+
+        // 2. Authenticated returns 200 with zero DB I/O and full telemetry
+        let resp_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/status")
+                    .header("authorization", "Bearer secret-reload-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_ok.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["ready"], true);
+        assert_eq!(j["draining"], false);
+        assert_eq!(j["passive_host"], "152.44.45.211");
+        assert_eq!(j["connections"]["https_active"], 2);
+        assert_eq!(j["connections"]["protocol_active"], 1);
+        assert_eq!(
+            j["security"]["sftp_host_key_sha256"],
+            "SHA256:testGatewayHostKeyFp1234567890"
+        );
+        assert_eq!(j["security"]["ftps_cert_subject"], "sftp.xsqld.dev");
+        assert_eq!(j["security"]["ftps_cert_not_after_ms"], 1_804_699_143_000i64);
+        assert_eq!(j["security"]["self_ips_count"], 1);
+        assert_eq!(j["xshipping"]["staging_enabled"], true);
+        assert_eq!(j["xshipping"]["prod_enabled"], true);
+        assert_eq!(j["xshipping"]["pools"]["prod"]["capacity"], 6);
+        assert_eq!(j["xqueued"]["staging"]["enabled"], true);
+        assert_eq!(j["xqueued"]["prod"]["configured"], false);
+
+        notifier.drain(Duration::from_secs(1)).await;
     }
 }

@@ -211,9 +211,12 @@ impl GlobalMemoryBudget {
         }
     }
 
-    #[cfg(test)]
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    pub fn limit_bytes(&self) -> usize {
+        self.limit
     }
 }
 
@@ -253,6 +256,37 @@ fn attach_body_guard<G: Send + Sync + Unpin + 'static>(resp: Response, guard: G)
     )
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct XshippingRuntimeSnapshot {
+    pub staging_enabled: bool,
+    pub prod_enabled: bool,
+    pub memory_used_bytes: usize,
+    pub memory_budget_bytes: usize,
+    pub prod_in_use: usize,
+    pub prod_capacity: usize,
+    pub staging_in_use: usize,
+    pub staging_capacity: usize,
+    pub prod_ctrl_in_use: usize,
+    pub prod_ctrl_capacity: usize,
+    pub staging_ctrl_in_use: usize,
+    pub staging_ctrl_capacity: usize,
+    pub cpu_in_use: usize,
+    pub cpu_capacity: usize,
+    pub self_ips_count: usize,
+    pub self_host_key_fingerprints: Vec<String>,
+    pub self_tls_cert_guard: bool,
+    pub sandbox_hosts_count: usize,
+    pub plaintext_ftp_allowlist_count: usize,
+    pub egress_proxy_allowlist_count: usize,
+}
+
+const XSHIPPING_AUDIT_MAX_INFLIGHT: usize = 16;
+const XSHIPPING_AUDIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn sanitize_audit_segment(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct XshippingAdmissionContext {
     runtime_env: RuntimeEnv,
@@ -270,7 +304,9 @@ pub struct XshippingApiState {
     self_ips: BTreeSet<IpAddr>,
     /// Heavy data-plane pools (`outbound/push`, `outbound/pull-ack`, `inbound/files GET`).
     prod_sem: Arc<Semaphore>,
+    prod_capacity: usize,
     staging_sem: Arc<Semaphore>,
+    staging_capacity: usize,
     /// Lightweight control-plane pools (`inbound/accounts`, `ack`, `quarantine`, `stale-files`, `ack-remote`)
     /// isolated from slow 35s outbound transfers so control & ACK traffic is never starved.
     prod_ctrl_sem: Arc<Semaphore>,
@@ -282,6 +318,7 @@ pub struct XshippingApiState {
     max_concurrency_per_account: usize,
     account_sems: Mutex<HashMap<[u8; 32], Arc<Semaphore>>>,
     sandbox_ip_cache: Mutex<HashMap<(String, u16), (Instant, Vec<IpAddr>)>>,
+    audit_sem: Arc<Semaphore>,
     db: XsqldClient,
     auth: AuthService,
     op: Operator,
@@ -336,7 +373,9 @@ impl XshippingApiState {
                 .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(canonical_ip))
                 .collect(),
             prod_sem: Arc::new(Semaphore::new(prod_cap)),
+            prod_capacity: prod_cap,
             staging_sem: Arc::new(Semaphore::new(staging_cap)),
+            staging_capacity: staging_cap,
             prod_ctrl_sem: Arc::new(Semaphore::new(CONTROL_PLANE_PROD_CONCURRENCY)),
             staging_ctrl_sem: Arc::new(Semaphore::new(CONTROL_PLANE_STAGING_CONCURRENCY)),
             cpu_sem: Arc::new(Semaphore::new(MAX_CPU_HEAVY_CONCURRENCY)),
@@ -346,6 +385,7 @@ impl XshippingApiState {
             max_concurrency_per_account: acct_cap,
             account_sems: Mutex::new(HashMap::new()),
             sandbox_ip_cache: Mutex::new(HashMap::new()),
+            audit_sem: Arc::new(Semaphore::new(XSHIPPING_AUDIT_MAX_INFLIGHT)),
             db,
             auth,
             op,
@@ -377,6 +417,122 @@ impl XshippingApiState {
     pub fn with_self_tls_cert_guard(mut self, self_tls_cert_sha256: BTreeSet<String>) -> Self {
         self.self_tls_cert_sha256.extend(self_tls_cert_sha256);
         self
+    }
+
+    /// Bounded, timeout-capped fire-and-forget audit writer for Xshipping MFT events.
+    /// Drops gracefully with a warning if all `XSHIPPING_AUDIT_MAX_INFLIGHT` slots are saturated
+    /// so slow XSQLD responses can never cause unbounded task/memory pileup on 848 MiB hosts.
+    fn spawn_audit(
+        &self,
+        actor: impl Into<String>,
+        action: &str,
+        path: String,
+        size_bytes: u64,
+        status: &str,
+        detail: String,
+    ) {
+        let Ok(permit) = self.audit_sem.clone().try_acquire_owned() else {
+            tracing::warn!(
+                action = %action,
+                status = %status,
+                "xshipping audit queue saturated; dropping non-critical audit event"
+            );
+            return;
+        };
+        let db = self.db.clone();
+        let username = sanitize_audit_segment(&actor.into(), 128);
+        let action = action.to_string();
+        let path = sanitize_audit_segment(&path, 512);
+        let size_bytes = size_bytes.min(i64::MAX as u64);
+        let status = status.to_string();
+        let detail = sanitize_audit_segment(&detail, 280);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(
+                XSHIPPING_AUDIT_TIMEOUT,
+                db.write_audit(AuditEvent {
+                    protocol: "xshipping".to_string(),
+                    username,
+                    action,
+                    path,
+                    size_bytes,
+                    status,
+                    detail,
+                    remote_ip: String::new(),
+                }),
+            )
+            .await;
+        });
+    }
+
+    /// Unified audit logger for outbound 403 security policy blocks.
+    /// Deliberately excludes `egress_proxy_url` so proxy credentials can never enter `audit_logs`.
+    #[allow(clippy::too_many_arguments)]
+    fn audit_policy_block(
+        &self,
+        runtime_env: RuntimeEnv,
+        op: &str,
+        protocol: &str,
+        host: &str,
+        port: u16,
+        subpath: &str,
+        size_bytes: u64,
+        code: &str,
+        msg: &str,
+    ) {
+        let clean_proto = protocol.trim().to_ascii_lowercase();
+        let proto_label = if clean_proto.is_empty() {
+            "unknown"
+        } else {
+            clean_proto.as_str()
+        };
+        let clean_sub = subpath.trim_start_matches('/');
+        let path = if clean_sub.is_empty() {
+            format!("{proto_label}://{}:{port}", host.trim())
+        } else {
+            format!("{proto_label}://{}:{port}/{clean_sub}", host.trim())
+        };
+        self.spawn_audit(
+            format!("xs:{}", runtime_env.as_str()),
+            "policy_block",
+            path,
+            size_bytes,
+            "denied",
+            format!("op={op}; code={code}; {msg}"),
+        );
+    }
+
+    /// Zero-I/O, zero-secret runtime snapshot for `/internal/status`.
+    pub fn runtime_snapshot(&self) -> XshippingRuntimeSnapshot {
+        XshippingRuntimeSnapshot {
+            staging_enabled: !self.staging_ring.hashes.is_empty(),
+            prod_enabled: !self.prod_ring.hashes.is_empty(),
+            memory_used_bytes: self.memory_budget.used_bytes(),
+            memory_budget_bytes: self.memory_budget.limit_bytes(),
+            prod_in_use: self
+                .prod_capacity
+                .saturating_sub(self.prod_sem.available_permits()),
+            prod_capacity: self.prod_capacity,
+            staging_in_use: self
+                .staging_capacity
+                .saturating_sub(self.staging_sem.available_permits()),
+            staging_capacity: self.staging_capacity,
+            prod_ctrl_in_use: CONTROL_PLANE_PROD_CONCURRENCY
+                .saturating_sub(self.prod_ctrl_sem.available_permits()),
+            prod_ctrl_capacity: CONTROL_PLANE_PROD_CONCURRENCY,
+            staging_ctrl_in_use: CONTROL_PLANE_STAGING_CONCURRENCY
+                .saturating_sub(self.staging_ctrl_sem.available_permits()),
+            staging_ctrl_capacity: CONTROL_PLANE_STAGING_CONCURRENCY,
+            cpu_in_use: MAX_CPU_HEAVY_CONCURRENCY
+                .saturating_sub(self.cpu_sem.available_permits()),
+            cpu_capacity: MAX_CPU_HEAVY_CONCURRENCY,
+            self_ips_count: self.self_ips.len(),
+            self_host_key_fingerprints: self.self_host_key_fingerprints.iter().cloned().collect(),
+            self_tls_cert_guard: !self.self_tls_cert_sha256.is_empty(),
+            sandbox_hosts_count: self.sandbox_hosts.len(),
+            plaintext_ftp_allowlist_count: self.plaintext_ftp_allowlist.len(),
+            egress_proxy_allowlist_count: self.egress_proxy_allowlist.len(),
+        }
     }
 
     /// Server-side zero-config anti-self-loop guard:
@@ -1703,6 +1859,17 @@ async fn handle_outbound_push(
     let deadline = t0 + hard_timeout;
 
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &meta.host, meta.port) {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_push",
+            &meta.protocol,
+            &meta.host,
+            meta.port,
+            &meta.filename,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPushReply::err(
@@ -1720,6 +1887,17 @@ async fn handle_outbound_push(
     let proto = match state.check_outbound_protocol(&meta.protocol, &meta.host, meta.port) {
         Ok(p) => p,
         Err((code, msg)) => {
+            state.audit_policy_block(
+                runtime_env,
+                "outbound_push",
+                &meta.protocol,
+                &meta.host,
+                meta.port,
+                &meta.filename,
+                0,
+                code,
+                &msg,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundPushReply::err(
@@ -1736,6 +1914,17 @@ async fn handle_outbound_push(
     };
 
     if let Err((code, msg)) = state.check_egress_proxy_allowlist(meta.egress_proxy_url.as_deref()) {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_push",
+            proto,
+            &meta.host,
+            meta.port,
+            &meta.filename,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPushReply::err(
@@ -2160,6 +2349,17 @@ async fn handle_outbound_push(
     if let Err((code, msg)) =
         state.check_self_loop_policy(&resolved_target_addrs, meta.host_key_sha256.as_deref())
     {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_push",
+            proto,
+            &meta.host,
+            meta.port,
+            &filename,
+            plain_bytes.len() as u64,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPushReply::err(
@@ -2184,6 +2384,17 @@ async fn handle_outbound_push(
             return build_retryable_handler_503(true, code, "sandbox_policy_unverified", &msg, t0);
         }
         Ok(Err((code, msg))) => {
+            state.audit_policy_block(
+                runtime_env,
+                "outbound_push",
+                proto,
+                &meta.host,
+                meta.port,
+                &filename,
+                plain_bytes.len() as u64,
+                code,
+                &msg,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundPushReply::err(
@@ -2262,6 +2473,9 @@ async fn handle_outbound_push(
     let manifest_id_log = meta.manifest_id.clone();
     let host_log = meta.host.clone();
     let port_log = meta.port;
+    let remote_dir_log = opts.remote_dir.clone();
+    let filename_log = opts.filename.clone();
+    let payload_size_log = plain_bytes.len() as u64;
     // Zeroize & drop metadata copy (with plaintext password/key) before the up-to-35s network transfer.
     drop(meta);
 
@@ -2305,7 +2519,46 @@ async fn handle_outbound_push(
         "xshipping outbound push finished"
     );
 
-    if !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN") {
+    let audit_path = format!(
+        "{proto}://{host_log}:{port_log}/{}/{}",
+        remote_dir_log.trim_matches('/'),
+        filename_log
+    );
+    let is_self_loop = !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN");
+    let audit_status = if reply.ok {
+        "ok"
+    } else if is_self_loop {
+        "denied"
+    } else {
+        "error"
+    };
+    let audit_detail = if reply.ok {
+        format!(
+            "manifest={manifest_id_log}; latency_ms={}",
+            reply.latency_ms
+        )
+    } else {
+        format!(
+            "manifest={manifest_id_log}; phase={}; code={}; latency_ms={}",
+            reply.phase,
+            reply.error_code.as_deref().unwrap_or("UNKNOWN"),
+            reply.latency_ms
+        )
+    };
+    state.spawn_audit(
+        format!("xs:{}", runtime_env.as_str()),
+        if is_self_loop {
+            "policy_block"
+        } else {
+            "outbound_push"
+        },
+        audit_path,
+        payload_size_log,
+        audit_status,
+        audit_detail,
+    );
+
+    if is_self_loop {
         if reply.outcome.is_none() {
             reply.outcome = Some("self_loop_rejected".to_string());
         }
@@ -2378,6 +2631,17 @@ async fn handle_outbound_pull_ack(
     let deadline = t0 + hard_timeout;
 
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &req.host, req.port) {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_pull_ack",
+            &req.protocol,
+            &req.host,
+            req.port,
+            &req.remote_dir,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPullAckReply::err(code, msg)),
@@ -2387,6 +2651,17 @@ async fn handle_outbound_pull_ack(
     let proto = match state.check_outbound_protocol(&req.protocol, &req.host, req.port) {
         Ok(p) => p,
         Err((code, msg)) => {
+            state.audit_policy_block(
+                runtime_env,
+                "outbound_pull_ack",
+                &req.protocol,
+                &req.host,
+                req.port,
+                &req.remote_dir,
+                0,
+                code,
+                &msg,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundPullAckReply::err(code, msg)),
@@ -2395,6 +2670,17 @@ async fn handle_outbound_pull_ack(
         }
     };
     if let Err((code, msg)) = state.check_egress_proxy_allowlist(req.egress_proxy_url.as_deref()) {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_pull_ack",
+            proto,
+            &req.host,
+            req.port,
+            &req.remote_dir,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPullAckReply::err(code, msg)),
@@ -2490,6 +2776,17 @@ async fn handle_outbound_pull_ack(
     if let Err((code, msg)) =
         state.check_self_loop_policy(&resolved_target_addrs, req.host_key_sha256.as_deref())
     {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_pull_ack",
+            proto,
+            &req.host,
+            req.port,
+            &req.remote_dir,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPullAckReply::err(code, msg)),
@@ -2512,6 +2809,17 @@ async fn handle_outbound_pull_ack(
                 .into_response();
         }
         Ok(Err((code, msg))) => {
+            state.audit_policy_block(
+                runtime_env,
+                "outbound_pull_ack",
+                proto,
+                &req.host,
+                req.port,
+                &req.remote_dir,
+                0,
+                code,
+                &msg,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundPullAckReply::err(code, msg)),
@@ -2635,6 +2943,47 @@ async fn handle_outbound_pull_ack(
             Vec::new(),
         ),
     };
+    let pulled_bytes: u64 = reply
+        .files
+        .iter()
+        .filter(|f| !f.too_large)
+        .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
+    let corrupt_cnt = reply.files.iter().filter(|f| f.corrupt_archive).count();
+    let too_large_cnt = reply.files.iter().filter(|f| f.too_large).count();
+    let is_self_loop = !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN");
+    state.spawn_audit(
+        format!("xs:{}", runtime_env.as_str()),
+        if is_self_loop {
+            "policy_block"
+        } else {
+            "outbound_pull_ack"
+        },
+        format!(
+            "{proto}://{}:{}/{}",
+            creds.host,
+            creds.port,
+            req.remote_dir.trim_start_matches('/')
+        ),
+        pulled_bytes,
+        if reply.ok {
+            "ok"
+        } else if is_self_loop {
+            "denied"
+        } else {
+            "error"
+        },
+        if reply.ok {
+            format!(
+                "files={}; corrupt={corrupt_cnt}; too_large={too_large_cnt}; skipped_seen={}; skipped_fresh={}",
+                reply.files.len(),
+                reply.skipped_seen,
+                reply.skipped_fresh
+            )
+        } else {
+            format!("code={}", reply.error_code.as_deref().unwrap_or("UNKNOWN"))
+        },
+    );
+
     if !reply.ok && reply.error_code.as_deref() == Some("GATEWAY_OVERLOADED") {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2643,7 +2992,7 @@ async fn handle_outbound_pull_ack(
         )
             .into_response();
     }
-    if !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN") {
+    if is_self_loop {
         return (StatusCode::FORBIDDEN, Json(reply)).into_response();
     }
     attach_body_guard((StatusCode::OK, Json(reply)).into_response(), mem_guards)
@@ -2661,6 +3010,17 @@ async fn handle_outbound_ack_remote(
     let deadline = t0 + hard_timeout;
 
     if let Err((code, msg)) = state.check_sandbox_policy(runtime_env, &req.host, req.port) {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_ack_remote",
+            &req.protocol,
+            &req.host,
+            req.port,
+            &req.remote_path,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundAckRemoteReply::err(code, msg)),
@@ -2670,6 +3030,17 @@ async fn handle_outbound_ack_remote(
     let proto = match state.check_outbound_protocol(&req.protocol, &req.host, req.port) {
         Ok(p) => p,
         Err((code, msg)) => {
+            state.audit_policy_block(
+                runtime_env,
+                "outbound_ack_remote",
+                &req.protocol,
+                &req.host,
+                req.port,
+                &req.remote_path,
+                0,
+                code,
+                &msg,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundAckRemoteReply::err(code, msg)),
@@ -2678,6 +3049,17 @@ async fn handle_outbound_ack_remote(
         }
     };
     if let Err((code, msg)) = state.check_egress_proxy_allowlist(req.egress_proxy_url.as_deref()) {
+        state.audit_policy_block(
+            runtime_env,
+            "outbound_ack_remote",
+            proto,
+            &req.host,
+            req.port,
+            &req.remote_path,
+            0,
+            code,
+            &msg,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundAckRemoteReply::err(code, msg)),
@@ -2776,6 +3158,17 @@ async fn handle_outbound_ack_remote(
         if let Err((code, msg)) =
             state.check_self_loop_policy(&addrs, req.host_key_sha256.as_deref())
         {
+            state.audit_policy_block(
+                runtime_env,
+                "outbound_ack_remote",
+                proto,
+                &req.host,
+                req.port,
+                &req.remote_path,
+                0,
+                code,
+                &msg,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundAckRemoteReply::err(code, msg)),
@@ -2798,6 +3191,17 @@ async fn handle_outbound_ack_remote(
                     .into_response();
             }
             Ok(Err((code, msg))) => {
+                state.audit_policy_block(
+                    runtime_env,
+                    "outbound_ack_remote",
+                    proto,
+                    &req.host,
+                    req.port,
+                    &req.remote_path,
+                    0,
+                    code,
+                    &msg,
+                );
                 return (
                     StatusCode::FORBIDDEN,
                     Json(OutboundAckRemoteReply::err(code, msg)),
@@ -2892,7 +3296,39 @@ async fn handle_outbound_ack_remote(
             format!("ack-remote exceeded {}ms timeout", hard_timeout.as_millis()),
         ),
     };
-    if !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN") {
+    let is_self_loop = !reply.ok && reply.error_code.as_deref() == Some("SELF_LOOP_FORBIDDEN");
+    state.spawn_audit(
+        format!("xs:{}", runtime_env.as_str()),
+        if is_self_loop {
+            "policy_block"
+        } else {
+            "outbound_ack_remote"
+        },
+        format!(
+            "{proto}://{}:{}/{}",
+            creds.host,
+            creds.port,
+            req.remote_path.trim_start_matches('/')
+        ),
+        0,
+        if reply.ok {
+            "ok"
+        } else if is_self_loop {
+            "denied"
+        } else {
+            "error"
+        },
+        if reply.ok {
+            format!(
+                "policy={}; result={}",
+                req.policy.trim(),
+                reply.action.as_deref().unwrap_or("ok")
+            )
+        } else {
+            format!("code={}", reply.error_code.as_deref().unwrap_or("UNKNOWN"))
+        },
+    );
+    if is_self_loop {
         return (StatusCode::FORBIDDEN, Json(reply)).into_response();
     }
     (StatusCode::OK, Json(reply)).into_response()
@@ -3086,6 +3522,14 @@ async fn handle_upsert_inbound_account(
                     format!("account saved but memory reload failed: {e}"),
                 );
             }
+            state.spawn_audit(
+                username.clone(),
+                "inbound_account_sync",
+                format!("{}/{}/{}", runtime_env.as_str(), api_env, binding_id),
+                0,
+                "ok",
+                format!("enabled={}; rev={fencing_revision}", req.enabled),
+            );
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -3374,6 +3818,7 @@ async fn handle_inbound_get_file(
         return resp;
     }
 
+    let plain_len = plain.len() as u64;
     let mut resp = (StatusCode::OK, plain).into_response();
     if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
         resp.headers_mut().insert(ETAG, v);
@@ -3385,6 +3830,14 @@ async fn handle_inbound_get_file(
         resp.headers_mut()
             .insert(axum::http::HeaderName::from_static("x-sg-filename"), v);
     }
+    state.spawn_audit(
+        binding_id.to_string(),
+        "inbound_download",
+        s3_key,
+        plain_len,
+        "ok",
+        format!("env={}/{}; file={effective_filename}", runtime_env.as_str(), api_env),
+    );
     attach_body_guard(resp, mem_guard)
 }
 
@@ -3602,14 +4055,24 @@ async fn handle_inbound_ack(
     )
     .await
     {
-        Ok(archive_key) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "archive_key": archive_key,
-            })),
-        )
-            .into_response(),
+        Ok(archive_key) => {
+            state.spawn_audit(
+                binding_id.to_string(),
+                "inbound_ack",
+                archive_key.clone(),
+                0,
+                "ok",
+                format!("env={}/{}", runtime_env.as_str(), api_env),
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "archive_key": archive_key,
+                })),
+            )
+                .into_response()
+        }
         Err(resp) => resp,
     }
 }

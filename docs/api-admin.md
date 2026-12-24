@@ -81,7 +81,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 ### 4.1 用户管理
 
 - `POST /api/users/generate-username`：生成带 HMAC 校验位的推荐 SFTP 用户名，返回 `{"username": "..."}`。
-- `GET /api/users`：返回全部用户列表（不返回 `password_hash` 明文，仅返 `has_password: 0|1` 与 `managed_by` / `managed_env` / `external_binding_id` / `fencing_revision`）。
+- `GET /api/users`：返回全部用户列表（不返回 `password_hash` 明文，仅返 `has_password: 0|1`、`managed_by` / `managed_env` / `external_binding_id` / `fencing_revision`，以及近 90 天 SFTP/FTP/FTPS 成功活跃时间戳 `last_activity_at`）。
 - `POST /api/users`：创建手工 SFTP/FTP 账号（返回 `201 {"id","username"}`）。
 - `PUT /api/users/:id`：修改手工账号（`password` 留空则保留原密码；若为 Xshipping 托管账号返 `403`）。
 - `DELETE /api/users/:id`：级联删除手工账号及其 `path_rules`（托管账号返 `403`；若仍被 `delivery_routes` 自动转发规则引用则返 **`409 Conflict`** 阻止产生孤儿路由）。
@@ -156,6 +156,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 - `GET /api/pulls`：列出全部定时拉取计划及 `last_run_at` / `next_run_at` / `last_error`。
 - `POST /api/pulls`（`201 {"id"}`）、`PUT /api/pulls/:id`、`DELETE /api/pulls/:id`（级联清理 `pull_history`）。
 - `POST /api/pulls/:id/run`：将启用中的计划 `next_run_at` 设为当前时间立即触发拉取（不存在或已停用返 **`409`**）。
+- `GET /api/pulls/:id/history?limit=100`：按拉取时间倒序返回该计划的 `pull_history` 归档记录（`limit` 默认 `100`、上限 `200`，非法 UUID 返 **`400`**），返回 `{"history":[...],"total":N,"limit":100}`。
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -187,7 +188,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 
 - **Endpoint**：`GET /api/gateway-ports?include_firewall=<0|1>&probe_live=<0|1>`
   - `include_firewall=1`：附带拉取 UpCloud 受管防火墙规则列表 `managed_rules`。
-  - `probe_live=1`：同步探测网关 `:8443/internal/reload`，额外返回 `live_ports`、`live_verified`（布尔）、`live_status`（`ready` \| `mismatch` \| `service_not_ready` \| `gateway_draining` \| `unreachable`）、`live_users`（内存已加载账号数，含停用）、`live_bans`（内存拦截数）与 `checked_at`（毫秒时间戳）。
+  - `probe_live=1`：同步探测网关 `:8443/internal/reload`，额外返回 `live_ports`、`live_verified`（布尔）、`live_status`（`ready` \| `mismatch` \| `service_not_ready` \| `gateway_draining` \| `unreachable`）、`live_users`（内存已加载账号数，含停用）、`live_bans`（内存拦截数）、`xqueued`（双环境队列快照）与 `checked_at`（毫秒时间戳）。
 - **响应（`200 OK`）**：
   ```json
   {
@@ -247,13 +248,18 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 - **Endpoint**：`POST /api/gateway-ports/verify`
 - **行为**：探测网关 `:8443/internal/reload`，**仅在确认 `live_verified === true`（新进程实际监听端口与 DB 配置完全一致）时**才执行 `pruneObsoleteManagedRules` 清理旧的 UpCloud 托管防火墙规则并写入 `ports_verify` 审计日志；若网关仍在排空或未就绪，绝不提前删旧规则。
 - **响应（`200 OK`）**：
-  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "live_users": 7, "live_bans": 3, "checked_at": 1796983425818, "firewall_linked": true, "firewall_pruned": true, "managed_rules": [...], "firewall_error": ""}`
+  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "live_users": 7, "live_bans": 3, "xqueued": {...}, "checked_at": 1796983425818, "firewall_linked": true, "firewall_pruned": true, "managed_rules": [...], "firewall_error": ""}`
+
+### 8.5 零 I/O 网关运行态与队列总览
+
+- **Endpoint**：`GET /api/gateway-status`
+- **行为**：优先调用网关零 I/O 的 `GET :8443/internal/status`，返回就绪/排空状态、运行时长、端口、`passive_host`、内存账号/封禁数、连接数、SSH Host Key 指纹、FTPS 证书 Subject/到期时间、Xshipping 内存预算与并发池及 `xqueued` 双环境遥测；若遇到未升级的旧版网关返回 `404`/`405`，自动平滑回退 `POST :8443/internal/reload` 兼容过渡（若回退仍返 `404` 密钥错配则置 `reachable: false, live_status: "auth_mismatch"`）。
 
 ---
 
-## 九、审计日志（服务端分页、筛选与全文检索）
+## 九、审计日志（服务端分页、筛选、24h 汇总与 CSV 导出）
 
-- **Endpoint**：`GET /api/audit-logs?page=1&page_size=50&q=&username=&remote_ip=&status=&protocol=`
+- **Endpoint**：`GET /api/audit-logs?page=1&page_size=50&q=&username=&remote_ip=&status=&protocol=&category=&action=&exclude_scanner=1&since_ms=&until_ms=&include_summary=1&format=`
 - **Query 参数**：
   - `page`：页码，默认 `1`（最小 `1`，超出总页数自动钳位到末页）
   - `page_size`：每页条数，默认 `50`（钳位 `10..=100`）
@@ -261,7 +267,13 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
   - `username`：可选精确账号筛选（`username = ?`，最长 120 字符）
   - `remote_ip`：可选精确来源 IP 筛选（最长 64 字符，自动以 `IN (...)` 覆盖规范化 IPv4 与 `::ffff:` 双栈写法，避免 `10.0.0.1` 误命中 `10.0.0.10`）
   - `status`：可选状态筛选，`ok`（成功）或 `fail` / `error`（非 `ok` 异常记录）
-  - `protocol`：可选来源筛选，`admin`（后台管理操作）或 `partner`（非 `admin` 的合作方传输记录）
+  - `protocol`：可选来源筛选，`admin`（后台管理操作）、`partner`（非 `admin` 合作方记录）或具体协议（`sftp` / `ftps` / `ftp` / `xshipping`）
+  - `category`：可选运维分类预设，`transfers`（文件收发操作）、`xshipping`（托管 MFT 通道流水）、`auth`（登录与拦截）、`admin`（后台操作）
+  - `action`：可选精确动作筛选（`action = ?`）
+  - `exclude_scanner`：传 `1` 时自动过滤公网扫描器触发的 `action='login' AND status!='ok' AND detail LIKE '%user not found%'` 噪音
+  - `since_ms` / `until_ms`：可选 UTC 毫秒时间戳范围过滤（走 `idx_audit_logs_created` 索引）
+  - `include_summary`：传 `1` 时附带返回 `grand_total`（总条数）及仅扫近 24h 的 `summary_24h`（`transfers_ok` / `transfers_fail` / `xshipping_ok` / `xshipping_fail` / `scanner_denied`）
+  - `format`：传 `csv` 时按当前筛选导出最多 `limit`（默认/上限 `1000`）条 RFC 4180 CSV（`Content-Disposition: attachment`，已中和含前导空白/换行在内的 `=+-@\t` 表格公式注入）
 - **响应示例（`200 OK`）**：
   ```json
   {
@@ -280,9 +292,17 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
       }
     ],
     "total": 245,
+    "grand_total": 5682,
     "page": 1,
     "page_size": 50,
-    "total_pages": 5
+    "total_pages": 5,
+    "summary_24h": {
+      "transfers_ok": 18,
+      "transfers_fail": 0,
+      "xshipping_ok": 18,
+      "xshipping_fail": 0,
+      "scanner_denied": 320
+    }
   }
   ```
 

@@ -11,7 +11,7 @@ import {
 import worker, { validateS3Prefix, isReservedXshippingS3Path, normalizeIp } from "../src/index.js";
 import { encryptAes256Gcm, generateChecksummedUsername, signSessionCookie } from "../src/crypto.js";
 import { renderAppHtml, renderLoginHtml } from "../src/ui.js";
-import { getI18nClientSource } from "../src/ui-i18n.js";
+import { getI18nClientSource, I18N_DICT } from "../src/ui-i18n.js";
 import { getAppClientScript, getLoginClientScript } from "../src/ui-client.js";
 import { getAppStyles } from "../src/ui-styles.js";
 
@@ -1564,7 +1564,7 @@ test("App UI enforces strict system-vs-business separation, grouped sidebar, com
   ]) {
     assert.ok(html.includes(`data-action="${act}"`), `missing card-head action ${act}`);
   }
-  assert.equal((html.match(/<button[^>]+data-action="refresh"/g) || []).length, 8);
+  assert.equal((html.match(/<button[^>]+data-action="refresh"/g) || []).length, 9);
 
   // Sidebar groups & inline linear SVG icons
   assert.ok(html.includes('data-i18n="nav.groupBusiness"'));
@@ -2506,4 +2506,362 @@ test("ui-i18n translateError accurately handles 409 concurrent/active-jobs and 5
 
   const en400Ws = translateError(400, "管理员新密码不能包含首尾空格");
   assert.match(en400Ws, /start or end with spaces/i);
+});
+
+test("GET /api/gateway-status returns full zero-IO telemetry and falls back to /internal/reload on 404", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    GATEWAY_HOST: "sftp.example.test",
+  };
+  const ports = {
+    sftp_enabled: true,
+    sftp_port: 2222,
+    ftp_enabled: true,
+    ftp_port: 21,
+    pasv_start: 50000,
+    pasv_end: 50009,
+    reload_port: 8443,
+  };
+  const origFetch = globalThis.fetch;
+  try {
+    // Case 1: New gateway supporting GET /internal/status
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/internal/status")) {
+        assert.equal(init.method, "GET");
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            ready: true,
+            draining: false,
+            started_at_ms: 1798000000000,
+            uptime_secs: 7200,
+            drain_timeout_secs: 55,
+            ports,
+            passive_host: "152.44.45.211",
+            cache: { users: 4, bans: 2 },
+            connections: { https_active: 1, protocol_active: 3 },
+            security: {
+              sftp_host_key_sha256: "SHA256:abc123",
+              ftps_cert_subject: "sftp.xsqld.dev",
+              ftps_cert_not_after_ms: 1804699143000,
+              self_ips_count: 2,
+              self_tls_cert_guard: true,
+            },
+            xshipping: { memory_used_bytes: 1024, memory_budget_bytes: 100663296, pools: { prod: { in_use: 1, capacity: 6 } } },
+            xqueued: { queue: "sftp-inbound", staging: { configured: true, enabled: true, published_ok: 9 }, prod: { configured: false, enabled: false } },
+          }),
+          { status: 200 }
+        );
+      }
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      const sql = body.requests?.[0]?.stmt?.sql || "";
+      if (sql.includes("gateway_settings")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [{ name: "value" }], rows: [[{ type: "text", value: JSON.stringify(ports) }]] } } }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    };
+    const r1 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-status", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.reachable, true);
+    assert.equal(j1.live_verified, true);
+    assert.equal(j1.live_users, 4);
+    assert.equal(j1.passive_host, "152.44.45.211");
+    assert.equal(j1.security.sftp_host_key_sha256, "SHA256:abc123");
+    assert.equal(j1.xqueued.staging.published_ok, 9);
+
+    // Case 2: Older gateway returns 404 on /internal/status -> falls back to POST /internal/reload
+    let sawFallbackReload = false;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/internal/status")) {
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      }
+      if (u.includes("/internal/reload")) {
+        sawFallbackReload = init.method === "POST";
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            users: 2,
+            bans: 1,
+            ports,
+            xqueued: { queue: "sftp-inbound", staging: { configured: true, enabled: true }, prod: { configured: false, enabled: false } },
+          }),
+          { status: 200 }
+        );
+      }
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      const sql = body.requests?.[0]?.stmt?.sql || "";
+      if (sql.includes("gateway_settings")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [{ name: "value" }], rows: [[{ type: "text", value: JSON.stringify(ports) }]] } } }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    };
+    const r2 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-status", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(sawFallbackReload, true);
+    const j2 = await r2.json();
+    assert.equal(j2.reachable, true);
+    assert.equal(j2.live_users, 2);
+    assert.equal(j2.xqueued.staging.enabled, true);
+
+    // Case 3: Auth key mismatch (both /internal/status and /internal/reload return 404) -> reachable: false
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/internal/status") || u.includes("/internal/reload")) {
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      }
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      const sql = body.requests?.[0]?.stmt?.sql || "";
+      if (sql.includes("gateway_settings")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [{ name: "value" }], rows: [[{ type: "text", value: JSON.stringify(ports) }]] } } }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }),
+        { status: 200 }
+      );
+    };
+    const r3 = await worker.fetch(
+      new Request("https://admin.example.com/api/gateway-status", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(r3.status, 200);
+    const j3 = await r3.json();
+    assert.equal(j3.reachable, false);
+    assert.equal(j3.live_status, "auth_mismatch");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /api/pulls/:id/history returns pull_history rows and GET /api/audit-logs supports ops filters, summary_24h, and safe CSV export", async () => {
+  const env = {
+    ADMIN_TOKEN: "test-admin-token-1234567890",
+    XSQLD_DB_URL: "https://mock.xsqld.local",
+    XSQLD_KEY: "mock-key",
+    APP_MASTER_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  };
+  const seenSqls = [];
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const sql = body.requests[0].stmt.sql;
+      seenSqls.push(sql);
+      if (sql.includes("FROM pull_history") && sql.includes("COUNT(*)")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [{ name: "total" }], rows: [[{ type: "integer", value: "1" }]] } } }] }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM pull_history")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                type: "ok",
+                response: {
+                  result: {
+                    cols: [{ name: "id" }, { name: "schedule_id" }, { name: "remote_path" }, { name: "size_bytes" }, { name: "s3_key" }, { name: "pulled_at" }],
+                    rows: [[
+                      { type: "text", value: "hist-1" },
+                      { type: "text", value: "01a25a67-ee30-7277-9840-b8c321dda385" },
+                      { type: "text", value: "/out/ack_01.xml" },
+                      { type: "integer", value: "2048" },
+                      { type: "text", value: "sftp/pulls/ack_01.xml" },
+                      { type: "integer", value: "1798000001000" },
+                    ]],
+                  },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("AS grand_total")) {
+        return new Response(
+          JSON.stringify({
+            results: [{
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "grand_total" }],
+                  rows: [[{ type: "integer", value: "5682" }]],
+                },
+              },
+            }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("AS transfers_ok")) {
+        return new Response(
+          JSON.stringify({
+            results: [{
+              type: "ok",
+              response: {
+                result: {
+                  cols: [{ name: "transfers_ok" }, { name: "transfers_fail" }, { name: "xshipping_ok" }, { name: "xshipping_fail" }, { name: "scanner_denied" }],
+                  rows: [[
+                    { type: "integer", value: "18" },
+                    { type: "integer", value: "1" },
+                    { type: "integer", value: "18" },
+                    { type: "integer", value: "0" },
+                    { type: "integer", value: "320" },
+                  ]],
+                },
+              },
+            }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("COUNT(*) AS total FROM audit_logs")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [{ name: "total" }], rows: [[{ type: "integer", value: "1" }]] } } }] }),
+          { status: 200 }
+        );
+      }
+      if (sql.includes("FROM audit_logs")) {
+        return new Response(
+          JSON.stringify({
+            results: [{
+              type: "ok",
+              response: {
+                result: {
+                  cols: [
+                    { name: "id" }, { name: "protocol" }, { name: "username" }, { name: "action" },
+                    { name: "path" }, { name: "size_bytes" }, { name: "status" }, { name: "detail" },
+                    { name: "remote_ip" }, { name: "created_at" },
+                  ],
+                  rows: [[
+                    { type: "text", value: "log-1" },
+                    { type: "text", value: "xshipping" },
+                    { type: "text", value: "xs:staging" },
+                    { type: "text", value: "outbound_push" },
+                    { type: "text", value: "\n=HYPERLINK(\"http://evil\")" },
+                    { type: "integer", value: "579" },
+                    { type: "text", value: "ok" },
+                    { type: "text", value: " =CMD|' /C calc'!A0" },
+                    { type: "text", value: "" },
+                    { type: "integer", value: "1798000000000" },
+                  ]],
+                },
+              },
+            }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ results: [{ type: "ok", response: { result: { cols: [], rows: [] } } }] }), { status: 200 });
+    };
+
+    // 1. Pull history
+    const hRes = await worker.fetch(
+      new Request("https://admin.example.com/api/pulls/01a25a67-ee30-7277-9840-b8c321dda385/history", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(hRes.status, 200);
+    const hJson = await hRes.json();
+    assert.equal(hJson.total, 1);
+    assert.equal(hJson.history[0].remote_path, "/out/ack_01.xml");
+
+    // 1b. Invalid pull schedule UUID returns 400
+    const badHRes = await worker.fetch(
+      new Request("https://admin.example.com/api/pulls/not-a-valid-uuid/history", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(badHRes.status, 400);
+
+    // 2. Audit logs with category=transfers + exclude_scanner=1 + include_summary=1
+    const aRes = await worker.fetch(
+      new Request("https://admin.example.com/api/audit-logs?category=transfers&exclude_scanner=1&since_ms=1797900000000&include_summary=1", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(aRes.status, 200);
+    const aJson = await aRes.json();
+    assert.equal(aJson.total, 1);
+    assert.equal(aJson.grand_total, 5682);
+    assert.equal(aJson.summary_24h.transfers_ok, 18);
+    assert.equal(aJson.summary_24h.scanner_denied, 320);
+    assert.ok(seenSqls.some((s) => s.includes("NOT (action = 'login'") && s.includes("outbound_push")));
+    assert.ok(
+      seenSqls.some((s) => s.includes("AS transfers_ok") && s.includes("WHERE created_at >= ?")),
+      "24h summary aggregation must bound audit_logs scan via WHERE created_at >= ?"
+    );
+
+    // 3. CSV export neutralizes spreadsheet formula injection (=, +, -, @) even after leading whitespace/newlines
+    const cRes = await worker.fetch(
+      new Request("https://admin.example.com/api/audit-logs?category=xshipping&format=csv", {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      env,
+      {}
+    );
+    assert.equal(cRes.status, 200);
+    assert.match(cRes.headers.get("content-type") || "", /text\/csv/);
+    const csvText = await cRes.text();
+    assert.ok(csvText.includes(`"' =HYPERLINK(""http://evil"")"`), "CSV export must neutralize newline + '=' formula injection");
+    assert.ok(csvText.includes(`' =CMD|' /C calc'!A0`), "CSV export must neutralize leading space + '=' formula injection");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("ui-client has zero undefined escapeHtml calls and every static t(...) key exists in ui-i18n", () => {
+  const clientSrc = getAppClientScript();
+  assert.equal(/escapeHtml\s*\(/.test(clientSrc), false, "ui-client.js must use esc(), never undefined escapeHtml()");
+
+  const missing = [];
+  for (const m of clientSrc.matchAll(/\bt\(\s*"([a-zA-Z0-9_.-]+)"\s*[,)]/g)) {
+    const key = m[1];
+    if (!(key in I18N_DICT.zh) || !(key in I18N_DICT.en)) {
+      missing.push(key);
+    }
+  }
+  assert.deepEqual(missing, [], `Missing i18n keys referenced in ui-client.js: ${missing.join(", ")}`);
 });
