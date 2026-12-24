@@ -73,13 +73,14 @@ pub fn filter_and_sort_remote_ack_candidates(
 /// Estimate the serialized JSON byte footprint of a `PulledAckFile` entry so `pull-ack`
 /// stays well below Xshipping's 16 MiB response cap (`MAX_PULL_ACK_RESPONSE_BYTES = 10 MiB`).
 pub fn estimate_pulled_ack_entry_json_bytes(file: &PulledAckFile) -> usize {
-    const JSON_FIELD_OVERHEAD: usize = 256;
+    const JSON_FIELD_OVERHEAD: usize = 320;
     JSON_FIELD_OVERHEAD
         .saturating_add(file.remote_path.len())
         .saturating_add(file.filename.len())
         .saturating_add(file.raw_sha256.len())
         .saturating_add(file.content_type.as_deref().map_or(0, str::len))
         .saturating_add(file.content_base64.as_deref().map_or(0, str::len))
+        .saturating_add(file.error_code.as_deref().map_or(0, str::len))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -100,6 +101,7 @@ pub struct OutboundConnCreds {
     pub port: u16,
     pub resolved_target_addrs: Option<Vec<SocketAddr>>,
     pub host_key_sha256: String,
+    pub forbidden_self_fingerprints: Vec<String>,
     pub ftps_implicit: bool,
     pub tls_max_version: Option<String>,
     pub username: String,
@@ -202,6 +204,10 @@ pub struct PulledAckFile {
     pub raw_size_bytes: u64,
     pub raw_sha256: String,
     pub too_large: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub corrupt_archive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +516,8 @@ mod tests {
             raw_size_bytes: MAX_ACK_PLAINTEXT_BYTES as u64,
             raw_sha256: "0".repeat(64),
             too_large: false,
+            corrupt_archive: false,
+            error_code: None,
         };
         let entry_bytes = estimate_pulled_ack_entry_json_bytes(&sample);
         assert!(entry_bytes > 2_700_000 && entry_bytes < 3_000_000);

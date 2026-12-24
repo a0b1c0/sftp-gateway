@@ -169,11 +169,28 @@ async fn main() -> Result<()> {
     let xqueued_notifier = XqueuedInboundNotifier::spawn(&cfg.xshipping, op.clone())?;
     let xqueued_health = xqueued_notifier.health_handle();
 
-    // Fail-Closed startup validation of disjoint StagingKeyRing & ProdKeyRing (F3)
+    // Fail-Closed startup validation of disjoint StagingKeyRing & ProdKeyRing (F3),
+    // plus zero-config self-loop guard (own SSH host key fingerprint + local/passive/configured IPs).
+    let mut self_host_key_fps = std::collections::BTreeSet::new();
+    if cfg.sftp.enabled {
+        let host_key =
+            server::sftp::load_or_generate_host_key(std::path::Path::new(&cfg.sftp.host_key_path))?;
+        let fp = host_key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        tracing::info!(fingerprint = %fp, "registered self SSH host key fingerprint for anti-self-loop guard");
+        self_host_key_fps.insert(fp);
+    }
+    let self_ips = collect_self_ips(&cfg);
+    if !self_ips.is_empty() {
+        tracing::info!(count = self_ips.len(), "registered self IPs for anti-self-loop guard");
+    }
+
     let xshipping_state = Arc::new(
         XshippingApiState::from_config(&cfg.xshipping, db.clone(), auth.clone(), op.clone())?
             .with_ready_flag(startup_ready.clone())
-            .with_xqueued_health(xqueued_health),
+            .with_xqueued_health(xqueued_health)
+            .with_self_guard(self_host_key_fps, self_ips),
     );
     // Wipe plaintext xshipping/xqueued token copies immediately once KeyRing & notifier are built
     cfg.xshipping.zeroize_secrets();
@@ -558,6 +575,43 @@ fn format_critical_exit(
             anyhow::anyhow!("critical server task panicked or was cancelled: {join_err}")
         }
     }
+}
+
+fn collect_self_ips(cfg: &AppConfig) -> std::collections::BTreeSet<std::net::IpAddr> {
+    use crate::delivery::net_guard::canonical_ip;
+    let mut ips = std::collections::BTreeSet::new();
+    let mut push_ip = |ip: std::net::IpAddr| {
+        let c = canonical_ip(ip);
+        if !c.is_unspecified() && !c.is_loopback() {
+            ips.insert(c);
+        }
+    };
+    for addr_str in [
+        &cfg.sftp.listen_addr,
+        &cfg.ftp.listen_addr,
+        &cfg.reload.listen_addr,
+    ] {
+        if let Ok(sa) = addr_str.parse::<std::net::SocketAddr>() {
+            push_ip(sa.ip());
+        }
+    }
+    if let Ok(ip) = cfg.ftp.passive_host.trim().parse::<std::net::IpAddr>() {
+        push_ip(ip);
+    }
+    for raw in &cfg.xshipping.self_ips {
+        if let Ok(ip) = raw.trim().parse::<std::net::IpAddr>() {
+            push_ip(ip);
+        }
+    }
+    // Zero-config discovery of primary outbound interface IP (no packets sent over UDP connect)
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                push_ip(local.ip());
+            }
+        }
+    }
+    ips
 }
 
 fn replace_addr_port(addr: &str, new_port: u16) -> String {

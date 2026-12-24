@@ -234,7 +234,7 @@ pub async fn run_sftp_server(
     Ok(())
 }
 
-fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
+pub fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
     if path.exists() {
         let pem = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read SSH host key: {}", path.display()))?;

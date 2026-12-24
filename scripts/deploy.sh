@@ -89,7 +89,7 @@ resolve_wrangler() {
 validate_unit_name() {
   local label="$1"
   local svc="$2"
-  if [[ ! "$svc" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]*$ ]]; then
+  if [[ -z "$svc" || "$svc" == *".."* || ! "$svc" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]*$ ]]; then
     echo "ERROR: invalid systemd unit name in ${label}: '${svc}'" >&2
     exit 1
   fi

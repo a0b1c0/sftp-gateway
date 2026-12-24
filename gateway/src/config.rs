@@ -231,6 +231,8 @@ pub struct XshippingConfig {
     pub plaintext_ftp_allowlist: Vec<String>,
     #[serde(default)]
     pub egress_proxy_allowlist: Vec<String>,
+    #[serde(default)]
+    pub self_ips: Vec<String>,
     #[serde(default = "default_prod_concurrency")]
     pub prod_concurrency: usize,
     #[serde(default = "default_staging_concurrency")]
@@ -270,6 +272,7 @@ impl std::fmt::Debug for XshippingConfig {
             .field("sandbox_hosts", &self.sandbox_hosts)
             .field("plaintext_ftp_allowlist", &self.plaintext_ftp_allowlist)
             .field("egress_proxy_allowlist", &self.egress_proxy_allowlist)
+            .field("self_ips", &self.self_ips)
             .field("prod_concurrency", &self.prod_concurrency)
             .field("staging_concurrency", &self.staging_concurrency)
             .field("per_account_concurrency", &self.per_account_concurrency)
@@ -320,6 +323,7 @@ impl Default for XshippingConfig {
             sandbox_hosts: Vec::new(),
             plaintext_ftp_allowlist: Vec::new(),
             egress_proxy_allowlist: Vec::new(),
+            self_ips: Vec::new(),
             prod_concurrency: default_prod_concurrency(),
             staging_concurrency: default_staging_concurrency(),
             per_account_concurrency: default_per_account_concurrency(),
@@ -488,6 +492,15 @@ impl AppConfig {
         if let Ok(v) = env::var("XSHIPPING_EGRESS_PROXY_ALLOWLIST") {
             if !v.trim().is_empty() {
                 cfg.xshipping.egress_proxy_allowlist = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = env::var("XSHIPPING_SELF_IPS") {
+            if !v.trim().is_empty() {
+                cfg.xshipping.self_ips = v
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())

@@ -1,6 +1,9 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::{DeliveryTarget, Protocol};
-use crate::delivery::archive::{maybe_decompress_by_filename_async, MAX_DECOMPRESSED_BYTES};
+use crate::delivery::archive::{
+    maybe_decompress_by_filename_with_permit, DecompressError, MAX_DECOMPRESSED_BYTES,
+};
+use crate::server::xshipping_api::{GlobalMemoryBudget, MemoryBudgetGuard};
 use crate::delivery::net_guard::{
     is_safe_remote_filename, resolve_and_validate_strict_ssrf, resolve_and_validate_target,
     select_pinned_addr, validate_remote_path_segment_list, OutboundPolicy,
@@ -74,6 +77,24 @@ pub fn is_size_unsupported_error(err: &FtpError) -> bool {
         ),
         _ => false,
     }
+}
+
+pub fn is_ftp_not_found(err: &FtpError) -> bool {
+    match err {
+        FtpError::UnexpectedResponse(resp) => resp.status.code() == 550,
+        _ => false,
+    }
+}
+
+const XSHIPPING_FTP_QUIT_TIMEOUT: Duration = Duration::from_millis(500);
+const XSHIPPING_FTP_CLEANUP_RM_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn quit_ftp_bounded(ftp: &mut AsyncRustlsFtpStream) {
+    let _ = timeout(XSHIPPING_FTP_QUIT_TIMEOUT, ftp.quit()).await;
+}
+
+async fn rm_ftp_bounded(ftp: &mut AsyncRustlsFtpStream, path: &str) {
+    let _ = timeout(XSHIPPING_FTP_CLEANUP_RM_TIMEOUT, ftp.rm(path)).await;
 }
 
 async fn connect_ftp(
@@ -618,6 +639,9 @@ async fn open_xshipping_ftp_session(
 
 async fn ensure_ftp_dir(ftp: &mut AsyncRustlsFtpStream, dir: &str) -> std::result::Result<(), String> {
     if dir == "/" {
+        ftp.cwd("/")
+            .await
+            .map_err(|e| format!("FTP CWD failed for /: {e}"))?;
         return Ok(());
     }
     let mut cur = String::new();
@@ -690,13 +714,13 @@ pub async fn xshipping_push_ftp(
     };
 
     if let Err(msg) = ensure_ftp_dir(&mut ftp, &opts.remote_dir).await {
-        let _ = ftp.quit().await;
+        quit_ftp_bounded(&mut ftp).await;
         return OutboundPushReply::err("before_rename", true, None, "FTP_CWD_FAILED", msg, t0);
     }
 
     // 1. Pre-upload probe when allow_posix_overwrite=false (never blind delete!)
     if !opts.allow_posix_overwrite && ftp.size(&opts.filename).await.is_ok() {
-        let _ = ftp.quit().await;
+        quit_ftp_bounded(&mut ftp).await;
         return OutboundPushReply::err(
             "before_rename",
             false,
@@ -747,9 +771,9 @@ pub async fn xshipping_push_ftp(
         Ok(n) => n,
         Err(e) => {
             if opts.atomic_rename {
-                let _ = ftp.rm(&upload_name).await;
+                rm_ftp_bounded(&mut ftp, &upload_name).await;
             }
-            let _ = ftp.quit().await;
+            quit_ftp_bounded(&mut ftp).await;
             return OutboundPushReply::err(
                 write_fail_phase,
                 write_fail_retryable,
@@ -763,9 +787,9 @@ pub async fn xshipping_push_ftp(
 
     if written != plain_bytes.len() as u64 {
         if opts.atomic_rename {
-            let _ = ftp.rm(&upload_name).await;
+            rm_ftp_bounded(&mut ftp, &upload_name).await;
         }
-        let _ = ftp.quit().await;
+        quit_ftp_bounded(&mut ftp).await;
         return OutboundPushReply::err(
             write_fail_phase,
             write_fail_retryable,
@@ -784,9 +808,9 @@ pub async fn xshipping_push_ftp(
         Ok(remote_sz) if remote_sz == plain_bytes.len() => {}
         Ok(remote_sz) => {
             if opts.atomic_rename {
-                let _ = ftp.rm(&upload_name).await;
+                rm_ftp_bounded(&mut ftp, &upload_name).await;
             }
-            let _ = ftp.quit().await;
+            quit_ftp_bounded(&mut ftp).await;
             return OutboundPushReply::err(
                 write_fail_phase,
                 write_fail_retryable,
@@ -809,9 +833,9 @@ pub async fn xshipping_push_ftp(
         }
         Err(e) => {
             if opts.atomic_rename {
-                let _ = ftp.rm(&upload_name).await;
+                rm_ftp_bounded(&mut ftp, &upload_name).await;
             }
-            let _ = ftp.quit().await;
+            quit_ftp_bounded(&mut ftp).await;
             return OutboundPushReply::err(
                 write_fail_phase,
                 write_fail_retryable,
@@ -825,6 +849,12 @@ pub async fn xshipping_push_ftp(
 
     // 3. Guard I2(3): Split RNFR (`before_rename`) vs RNTO (`during_or_after_rename`)
     if opts.atomic_rename {
+        if opts.allow_posix_overwrite {
+            // FTP RNTO on many servers refuses existing destination; best-effort remove
+            // target only when overwrite is explicitly allowed, marking uncertain first.
+            entered_uncertain_phase.store(true, Ordering::Release);
+            rm_ftp_bounded(&mut ftp, &opts.filename).await;
+        }
         if let Err((phase, retryable, outcome, code, msg)) = ftp_split_rename(
             &mut ftp,
             &upload_name,
@@ -834,14 +864,16 @@ pub async fn xshipping_push_ftp(
         .await
         {
             if phase == "before_rename" {
-                let _ = ftp.rm(&upload_name).await;
+                rm_ftp_bounded(&mut ftp, &upload_name).await;
             }
-            let _ = ftp.quit().await;
+            quit_ftp_bounded(&mut ftp).await;
             return OutboundPushReply::err(phase, retryable, outcome, code, msg, t0);
         }
     }
 
-    let _ = ftp.quit().await;
+    // Rename/write has already succeeded; bound QUIT to 500ms so slow teardown never
+    // flips a completed transfer into upload_uncertain.
+    quit_ftp_bounded(&mut ftp).await;
     OutboundPushReply::ok(plain_bytes.len() as u64, t0)
 }
 
@@ -855,30 +887,30 @@ pub async fn xshipping_pull_ack_ftp(
     max_age_secs: u64,
     max_files: usize,
     max_file_bytes: usize,
-    cpu_sem: &tokio::sync::Semaphore,
-) -> OutboundPullAckReply {
+    cpu_sem: &Arc<tokio::sync::Semaphore>,
+    memory_budget: &Arc<GlobalMemoryBudget>,
+) -> (OutboundPullAckReply, Vec<MemoryBudgetGuard>) {
+    let mut mem_guards: Vec<MemoryBudgetGuard> = Vec::new();
     let dir = match validate_manifest_remote_dir(remote_dir) {
         Ok(d) => d,
-        Err(msg) => return OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg),
+        Err(msg) => return (OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg), mem_guards),
     };
 
     let mut ftp = match open_xshipping_ftp_session(creds, use_tls).await {
         Ok(s) => s,
-        Err((_, code, msg)) => return OutboundPullAckReply::err(code, msg),
+        Err((_, code, msg)) => return (OutboundPullAckReply::err(code, msg), mem_guards),
     };
 
-    if dir != "/" {
-        if let Err(e) = ftp.cwd(&dir).await {
-            let _ = ftp.quit().await;
-            return OutboundPullAckReply::err("FTP_CWD_FAILED", e.to_string());
-        }
+    if let Err(e) = ftp.cwd(&dir).await {
+        quit_ftp_bounded(&mut ftp).await;
+        return (OutboundPullAckReply::err("FTP_CWD_FAILED", e.to_string()), mem_guards);
     }
 
     let names = match ftp.nlst(None).await {
         Ok(n) => n,
         Err(e) => {
-            let _ = ftp.quit().await;
-            return OutboundPullAckReply::err("FTP_NLST_FAILED", e.to_string());
+            quit_ftp_bounded(&mut ftp).await;
+            return (OutboundPullAckReply::err("FTP_NLST_FAILED", e.to_string()), mem_guards);
         }
     };
 
@@ -972,6 +1004,8 @@ pub async fn xshipping_pull_ack_ftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
+                corrupt_archive: false,
+                error_code: Some("ACK_FILE_TOO_LARGE".to_string()),
             };
             let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
             if !files.is_empty()
@@ -984,6 +1018,21 @@ pub async fn xshipping_pull_ack_ftp(
             files.push(item);
             continue;
         }
+
+        let file_work_reserve = (size as usize).min(download_cap).max(4096);
+        let Some(_dl_mem_guard) = memory_budget.try_reserve(file_work_reserve) else {
+            if files.is_empty() {
+                quit_ftp_bounded(&mut ftp).await;
+                return (
+                    OutboundPullAckReply::err(
+                        "GATEWAY_OVERLOADED",
+                        "sftp-gateway memory budget exhausted during FTP pull-ack; safe to retry",
+                    ),
+                    mem_guards,
+                );
+            }
+            break;
+        };
 
         let mut stream = match ftp.retr_as_stream(&name).await {
             Ok(s) => s,
@@ -1013,13 +1062,19 @@ pub async fn xshipping_pull_ack_ftp(
                 }
             }
         }
-        let finish_err = stream.finish().await.is_err();
+        let finish_err = if exceeded_download_cap {
+            // Do not await full RETR completion on an oversized stream; drop and stop reusing this control channel.
+            drop(stream);
+            false
+        } else {
+            stream.finish().await.is_err()
+        };
         if io_error || (!exceeded_download_cap && finish_err) {
             tracing::warn!(
                 remote_path = %remote_path,
-                "transient FTP stream error during pull-ack; skipping file so next poll retries"
+                "transient FTP stream error during pull-ack; stopping poll on this session so next poll retries cleanly"
             );
-            continue;
+            break;
         }
         let item = if exceeded_download_cap {
             PulledAckFile {
@@ -1032,10 +1087,14 @@ pub async fn xshipping_pull_ack_ftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
+                corrupt_archive: false,
+                error_code: Some("ACK_FILE_TOO_LARGE".to_string()),
             }
         } else {
-            let _cpu_permit = if is_archive {
-                match tokio::time::timeout(Duration::from_secs(5), cpu_sem.acquire()).await {
+            let cpu_permit = if is_archive {
+                match tokio::time::timeout(Duration::from_secs(5), cpu_sem.clone().acquire_owned())
+                    .await
+                {
                     Ok(Ok(p)) => Some(p),
                     _ => {
                         tracing::warn!(
@@ -1048,8 +1107,14 @@ pub async fn xshipping_pull_ack_ftp(
             } else {
                 None
             };
-            match maybe_decompress_by_filename_async(name.clone(), raw_bytes, true, max_file_bytes)
-                .await
+            match maybe_decompress_by_filename_with_permit(
+                name.clone(),
+                raw_bytes,
+                true,
+                max_file_bytes,
+                cpu_permit,
+            )
+            .await
             {
                 Ok((effective_name, plain)) => {
                     let raw_size_bytes = plain.len() as u64;
@@ -1066,6 +1131,8 @@ pub async fn xshipping_pull_ack_ftp(
                             raw_size_bytes,
                             raw_sha256,
                             too_large: true,
+                            corrupt_archive: false,
+                            error_code: Some("ACK_PLAINTEXT_TOO_LARGE".to_string()),
                         }
                     } else {
                         PulledAckFile {
@@ -1078,10 +1145,12 @@ pub async fn xshipping_pull_ack_ftp(
                             raw_size_bytes,
                             raw_sha256,
                             too_large: false,
+                            corrupt_archive: false,
+                            error_code: None,
                         }
                     }
                 }
-                Err(_) => PulledAckFile {
+                Err(DecompressError::BombExceeded) => PulledAckFile {
                     remote_path,
                     filename: name,
                     size_bytes: size,
@@ -1091,6 +1160,21 @@ pub async fn xshipping_pull_ack_ftp(
                     raw_size_bytes: size,
                     raw_sha256: String::new(),
                     too_large: true,
+                    corrupt_archive: false,
+                    error_code: Some("ARCHIVE_BOMB_EXCEEDED".to_string()),
+                },
+                Err(DecompressError::InvalidArchive(_)) => PulledAckFile {
+                    remote_path,
+                    filename: name,
+                    size_bytes: size,
+                    mtime_ms,
+                    content_type: None,
+                    content_base64: None,
+                    raw_size_bytes: size,
+                    raw_sha256: String::new(),
+                    too_large: false,
+                    corrupt_archive: true,
+                    error_code: Some("CORRUPT_ARCHIVE".to_string()),
                 },
             }
         };
@@ -1101,19 +1185,40 @@ pub async fn xshipping_pull_ack_ftp(
         {
             break;
         }
+        let Some(resp_guard) = memory_budget.try_reserve(item_bytes) else {
+            if files.is_empty() {
+                quit_ftp_bounded(&mut ftp).await;
+                return (
+                    OutboundPullAckReply::err(
+                        "GATEWAY_OVERLOADED",
+                        "sftp-gateway memory budget exhausted encoding FTP pull-ack response; safe to retry",
+                    ),
+                    mem_guards,
+                );
+            }
+            break;
+        };
+        mem_guards.push(resp_guard);
         cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
         files.push(item);
+        if exceeded_download_cap {
+            // Aborted RETR stream may leave FTP control channel out of sync; end session cleanly here.
+            break;
+        }
     }
 
-    let _ = ftp.quit().await;
-    OutboundPullAckReply {
-        ok: true,
-        files,
-        skipped_seen,
-        skipped_fresh,
-        error_code: None,
-        error_message: None,
-    }
+    quit_ftp_bounded(&mut ftp).await;
+    (
+        OutboundPullAckReply {
+            ok: true,
+            files,
+            skipped_seen,
+            skipped_fresh,
+            error_code: None,
+            error_message: None,
+        },
+        mem_guards,
+    )
 }
 
 pub async fn xshipping_ack_remote_ftp(
@@ -1150,11 +1255,17 @@ pub async fn xshipping_ack_remote_ftp(
                 error_code: None,
                 error_message: None,
             },
+            Err(e) if is_ftp_not_found(&e) => OutboundAckRemoteReply {
+                ok: true,
+                action: Some("already_deleted".to_string()),
+                error_code: None,
+                error_message: None,
+            },
             Err(e) => OutboundAckRemoteReply::err("FTP_DELETE_FAILED", e.to_string()),
         },
         "move_archive" => {
             let Some(raw_arch) = archive_dir.filter(|s| !s.trim().is_empty()) else {
-                let _ = ftp.quit().await;
+                quit_ftp_bounded(&mut ftp).await;
                 return OutboundAckRemoteReply::err(
                     "ARCHIVE_DIR_REQUIRED",
                     "archive_dir is required when policy=move_archive",
@@ -1163,12 +1274,12 @@ pub async fn xshipping_ack_remote_ftp(
             let arch_dir = match validate_manifest_remote_dir(raw_arch) {
                 Ok(d) => d,
                 Err(msg) => {
-                    let _ = ftp.quit().await;
+                    quit_ftp_bounded(&mut ftp).await;
                     return OutboundAckRemoteReply::err("INVALID_ARCHIVE_DIR", msg);
                 }
             };
             if let Err(msg) = ensure_ftp_dir(&mut ftp, &arch_dir).await {
-                let _ = ftp.quit().await;
+                quit_ftp_bounded(&mut ftp).await;
                 return OutboundAckRemoteReply::err("FTP_CWD_FAILED", msg);
             }
             let dest = join_validated_remote(&arch_dir, &filename);
@@ -1188,7 +1299,7 @@ pub async fn xshipping_ack_remote_ftp(
         ),
     };
 
-    let _ = ftp.quit().await;
+    quit_ftp_bounded(&mut ftp).await;
     reply
 }
 
@@ -1243,6 +1354,7 @@ mod tests {
             port: 21,
             resolved_target_addrs: None,
             host_key_sha256: String::new(),
+            forbidden_self_fingerprints: Vec::new(),
             ftps_implicit: false,
             tls_max_version: None,
             username: "u".into(),

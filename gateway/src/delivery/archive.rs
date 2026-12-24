@@ -141,16 +141,32 @@ pub async fn maybe_decompress_by_filename_async(
     decompress: bool,
     max_bytes: usize,
 ) -> std::result::Result<(String, Bytes), DecompressError> {
+    maybe_decompress_by_filename_with_permit(filename, raw, decompress, max_bytes, None).await
+}
+
+/// Async decompression that moves an optional `OwnedSemaphorePermit` into `spawn_blocking`,
+/// guaranteeing the CPU slot stays held until the blocking worker actually finishes even if
+/// the caller Future is cancelled on client disconnect or timeout.
+pub async fn maybe_decompress_by_filename_with_permit(
+    filename: String,
+    raw: impl Into<Bytes>,
+    decompress: bool,
+    max_bytes: usize,
+    cpu_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> std::result::Result<(String, Bytes), DecompressError> {
     let raw: Bytes = raw.into();
     if !decompress {
+        drop(cpu_permit);
         return Ok((filename, raw));
     }
     let lower = filename.to_ascii_lowercase();
     if !lower.ends_with(".gz") && !lower.ends_with(".zip") {
+        drop(cpu_permit);
         return Ok((filename, raw));
     }
     let cap = max_bytes.clamp(1, MAX_DECOMPRESSED_BYTES);
     let (inner_name, plain) = tokio::task::spawn_blocking(move || {
+        let _permit = cpu_permit;
         maybe_decompress_by_filename_bounded(&filename, &raw, true, cap)
     })
     .await
@@ -158,15 +174,19 @@ pub async fn maybe_decompress_by_filename_async(
     Ok((inner_name, Bytes::from(plain)))
 }
 
-/// Async wrapper that offloads gzip decompression to Tokio's blocking pool without extra input copy.
-pub async fn decompress_gzip_bounded_async(
+/// Async gzip decompression with an optional `OwnedSemaphorePermit` moved into `spawn_blocking`.
+pub async fn decompress_gzip_bounded_with_permit(
     raw: impl Into<Bytes>,
     max_bytes: usize,
+    cpu_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> std::result::Result<Vec<u8>, DecompressError> {
     let raw: Bytes = raw.into();
-    tokio::task::spawn_blocking(move || decompress_gzip_bounded(&raw, max_bytes))
-        .await
-        .map_err(|e| DecompressError::InvalidArchive(format!("gzip task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = cpu_permit;
+        decompress_gzip_bounded(&raw, max_bytes)
+    })
+    .await
+    .map_err(|e| DecompressError::InvalidArchive(format!("gzip task failed: {e}")))?
 }
 
 #[cfg(test)]

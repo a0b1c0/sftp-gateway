@@ -3,7 +3,7 @@ use crate::config::XshippingConfig;
 use crate::db::models::AuditEvent;
 use crate::db::{ManagedUserUpsertInput, UpsertManagedUserOutcome, XsqldClient};
 use crate::delivery::archive::{
-    decompress_gzip_bounded_async, maybe_decompress_by_filename_async, DecompressError,
+    decompress_gzip_bounded_with_permit, maybe_decompress_by_filename_with_permit, DecompressError,
 };
 use crate::delivery::ftp_client::{
     xshipping_ack_remote_ftp, xshipping_pull_ack_ftp, xshipping_push_ftp,
@@ -13,15 +13,15 @@ use crate::delivery::net_guard::{
     resolve_and_validate_strict_ssrf,
 };
 use crate::delivery::sftp_client::{
-    xshipping_ack_remote_sftp, xshipping_pull_ack_sftp, xshipping_push_sftp,
+    fingerprint_matches_any, xshipping_ack_remote_sftp, xshipping_pull_ack_sftp,
+    xshipping_push_sftp,
 };
 use crate::delivery::xshipping_types::{
     guess_content_type, is_ignorable_remote_ack_filename, validate_manifest_filename,
     validate_manifest_remote_dir, OutboundAckRemoteReply, OutboundConnCreds, OutboundPullAckReply,
     OutboundPushOptions, OutboundPushReply, SeenRemoteFile, DEFAULT_PULL_ACK_MAX_AGE_SECS,
     MAX_ACK_PLAINTEXT_BYTES, MAX_HARD_OUTBOUND_TIMEOUT_MS, MAX_OUTBOUND_PLAINTEXT_BYTES,
-    MAX_PULL_ACK_MAX_AGE_SECS, MAX_PULL_ACK_RESPONSE_BYTES, MIN_PULL_ACK_MAX_AGE_SECS,
-    XSHIPPING_CONNECT_STEP_TIMEOUT,
+    MAX_PULL_ACK_MAX_AGE_SECS, MIN_PULL_ACK_MAX_AGE_SECS, XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
 use crate::server::reload::{CloseAfterReply, ConnectionOverloaded};
 use crate::storage::vfs::XqueuedHealthHandle;
@@ -35,15 +35,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
+use ipnet::IpNet;
 use opendal::{EntryMode, Operator};
 use russh::keys::PublicKey;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -212,6 +215,36 @@ impl GlobalMemoryBudget {
     }
 }
 
+struct GuardedBody<G> {
+    inner: Body,
+    _guard: G,
+}
+
+impl<G: Send + Sync + Unpin + 'static> hyper::body::Body for GuardedBody<G> {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn attach_body_guard<G: Send + Sync + Unpin + 'static>(resp: Response, guard: G) -> Response {
+    let (parts, body) = resp.into_parts();
+    Response::from_parts(parts, Body::new(GuardedBody { inner: body, _guard: guard }))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct XshippingAdmissionContext {
     runtime_env: RuntimeEnv,
@@ -224,6 +257,8 @@ pub struct XshippingApiState {
     sandbox_hosts: BTreeSet<(String, u16)>,
     plaintext_ftp_allowlist: BTreeSet<(String, u16)>,
     egress_proxy_allowlist: BTreeSet<(String, u16)>,
+    self_host_key_fingerprints: BTreeSet<String>,
+    self_ips: BTreeSet<IpAddr>,
     /// Heavy data-plane pools (`outbound/push`, `outbound/pull-ack`, `inbound/files GET`).
     prod_sem: Arc<Semaphore>,
     staging_sem: Arc<Semaphore>,
@@ -284,6 +319,12 @@ impl XshippingApiState {
             sandbox_hosts,
             plaintext_ftp_allowlist,
             egress_proxy_allowlist,
+            self_host_key_fingerprints: BTreeSet::new(),
+            self_ips: cfg
+                .self_ips
+                .iter()
+                .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(canonical_ip))
+                .collect(),
             prod_sem: Arc::new(Semaphore::new(prod_cap)),
             staging_sem: Arc::new(Semaphore::new(staging_cap)),
             prod_ctrl_sem: Arc::new(Semaphore::new(CONTROL_PLANE_PROD_CONCURRENCY)),
@@ -310,6 +351,59 @@ impl XshippingApiState {
     pub fn with_xqueued_health(mut self, xqueued_health: XqueuedHealthHandle) -> Self {
         self.xqueued_health = xqueued_health;
         self
+    }
+
+    pub fn with_self_guard(
+        mut self,
+        self_host_key_fingerprints: BTreeSet<String>,
+        self_ips: BTreeSet<IpAddr>,
+    ) -> Self {
+        self.self_host_key_fingerprints
+            .extend(self_host_key_fingerprints);
+        self.self_ips
+            .extend(self_ips.into_iter().map(canonical_ip));
+        self
+    }
+
+    /// Server-side zero-config anti-self-loop guard:
+    /// blocks outbound connections targeting this gateway's own IPs or own SSH host key fingerprint.
+    pub fn check_self_loop_policy(
+        &self,
+        resolved_addrs: &[SocketAddr],
+        declared_host_key_sha256: Option<&str>,
+    ) -> std::result::Result<(), (&'static str, String)> {
+        if !self.self_ips.is_empty() {
+            for sa in resolved_addrs {
+                let ip = canonical_ip(sa.ip());
+                if self.self_ips.contains(&ip) {
+                    return Err((
+                        "SELF_LOOP_FORBIDDEN",
+                        format!("refusing outbound connection to gateway's own IP address ({ip})"),
+                    ));
+                }
+            }
+        }
+        if !self.self_host_key_fingerprints.is_empty() {
+            if let Some(fp) = declared_host_key_sha256
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let self_fps: Vec<String> =
+                    self.self_host_key_fingerprints.iter().cloned().collect();
+                if fingerprint_matches_any(fp, &self_fps) {
+                    return Err((
+                        "SELF_LOOP_FORBIDDEN",
+                        "refusing outbound connection matching gateway's own SSH host key fingerprint"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn self_host_key_fingerprints_vec(&self) -> Vec<String> {
+        self.self_host_key_fingerprints.iter().cloned().collect()
     }
 
     pub fn xqueued_health(&self) -> XqueuedHealthHandle {
@@ -604,8 +698,9 @@ fn upfront_memory_reserve(path: &str, method: &Method, content_length: Option<us
     if path == "/internal/v1/xshipping/outbound/push" {
         content_length.unwrap_or(MAX_FRAMED_BODY_BYTES)
     } else if path == "/internal/v1/xshipping/outbound/pull-ack" {
-        // Reserve working set for remote ACK download + base64 JSON response
-        MAX_PULL_ACK_RESPONSE_BYTES
+        // Reserve request JSON only upfront; per-file working set & response memory are reserved dynamically
+        // inside pull-ack so empty-directory polls do not pin 10 MiB.
+        content_length.unwrap_or(64 * 1024).min(MAX_JSON_BODY_BYTES)
     } else if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
         content_length.unwrap_or(64 * 1024).min(MAX_JSON_BODY_BYTES)
     } else {
@@ -750,7 +845,7 @@ async fn xshipping_pre_body_admission(
         );
     }
 
-    let Some(_env_permit) = state.try_acquire_env_slot_for_path(runtime_env, req.method(), &path) else {
+    let Some(env_permit) = state.try_acquire_env_slot_for_path(runtime_env, req.method(), &path) else {
         return build_retryable_503(
             &path,
             version,
@@ -767,7 +862,7 @@ async fn xshipping_pre_body_admission(
     };
 
     let reserve_bytes = upfront_memory_reserve(&path, req.method(), content_length);
-    let Some(_mem_guard) = state.try_reserve_memory(reserve_bytes) else {
+    let Some(mem_guard) = state.try_reserve_memory(reserve_bytes) else {
         return build_retryable_503(
             &path,
             version,
@@ -782,7 +877,9 @@ async fn xshipping_pre_body_admission(
 
     req.extensions_mut()
         .insert(XshippingAdmissionContext { runtime_env, t0 });
-    next.run(req).await
+    let resp = next.run(req).await;
+    // Keep concurrency slot & memory reservation alive until the HTTP response body finishes streaming.
+    attach_body_guard(resp, (env_permit, mem_guard))
 }
 
 pub fn build_xshipping_router(state: Arc<XshippingApiState>) -> Router {
@@ -1154,6 +1251,8 @@ struct StaleFilesQuery {
     min_age_secs: u64,
     #[serde(default = "default_stale_limit")]
     limit: usize,
+    #[serde(default)]
+    env: Option<String>,
 }
 
 fn default_min_age_secs() -> u64 {
@@ -1713,46 +1812,48 @@ async fn handle_outbound_push(
                     .into_response();
             }
             let cpu_wait = rem_cpu.min(state.cpu_sem_timeout);
-            let _cpu_permit = match tokio::time::timeout(cpu_wait, state.cpu_sem.acquire()).await {
-                Ok(Ok(p)) => p,
-                Ok(Err(_)) => {
-                    return build_retryable_handler_503(
-                        true,
-                        "CPU_POOL_CLOSED",
-                        "cpu_pool_closed",
-                        "gateway shutting down",
-                        t0,
-                    );
-                }
-                Err(_) => {
-                    if remaining_budget(deadline).is_zero() {
-                        return (
-                            StatusCode::OK,
-                            Json(OutboundPushReply::err(
-                                "before_rename",
-                                true,
-                                Some("connect_or_upload_timeout"),
-                                "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
-                                format!(
-                                    "outbound request exceeded {}ms total timeout waiting for CPU pool; safe to retry",
-                                    hard_timeout.as_millis()
-                                ),
-                                t0,
-                            )),
-                        )
-                            .into_response();
+            let cpu_permit =
+                match tokio::time::timeout(cpu_wait, state.cpu_sem.clone().acquire_owned()).await {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(_)) => {
+                        return build_retryable_handler_503(
+                            true,
+                            "CPU_POOL_CLOSED",
+                            "cpu_pool_closed",
+                            "gateway shutting down",
+                            t0,
+                        );
                     }
-                    return build_retryable_handler_503(
-                        true,
-                        "CPU_POOL_BUSY",
-                        "cpu_pool_busy",
-                        "gateway CPU pool busy; safe to retry",
-                        t0,
-                    );
-                }
-            };
+                    Err(_) => {
+                        if remaining_budget(deadline).is_zero() {
+                            return (
+                                StatusCode::OK,
+                                Json(OutboundPushReply::err(
+                                    "before_rename",
+                                    true,
+                                    Some("connect_or_upload_timeout"),
+                                    "OUTBOUND_CONNECT_OR_UPLOAD_TIMEOUT",
+                                    format!(
+                                        "outbound request exceeded {}ms total timeout waiting for CPU pool; safe to retry",
+                                        hard_timeout.as_millis()
+                                    ),
+                                    t0,
+                                )),
+                            )
+                                .into_response();
+                        }
+                        return build_retryable_handler_503(
+                            true,
+                            "CPU_POOL_BUSY",
+                            "cpu_pool_busy",
+                            "gateway CPU pool busy; safe to retry",
+                            t0,
+                        );
+                    }
+                };
             let rem_decomp = remaining_budget(deadline);
             if rem_decomp.is_zero() {
+                drop(cpu_permit);
                 return (
                     StatusCode::OK,
                     Json(OutboundPushReply::err(
@@ -1771,7 +1872,11 @@ async fn handle_outbound_push(
             }
             match tokio::time::timeout(
                 rem_decomp,
-                decompress_gzip_bounded_async(artifact, MAX_OUTBOUND_PLAINTEXT_BYTES),
+                decompress_gzip_bounded_with_permit(
+                    artifact,
+                    MAX_OUTBOUND_PLAINTEXT_BYTES,
+                    Some(cpu_permit),
+                ),
             )
             .await
             {
@@ -2023,6 +2128,23 @@ async fn handle_outbound_push(
         )
             .into_response();
     }
+    if let Err((code, msg)) = state.check_self_loop_policy(
+        &resolved_target_addrs,
+        meta.host_key_sha256.as_deref(),
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundPushReply::err(
+                "before_rename",
+                false,
+                Some("self_loop_rejected"),
+                code,
+                msg,
+                t0,
+            )),
+        )
+            .into_response();
+    }
     match tokio::time::timeout(
         sb_wait,
         state.check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs),
@@ -2030,6 +2152,15 @@ async fn handle_outbound_push(
     .await
     {
         Ok(Ok(())) => {}
+        Ok(Err((code, msg))) if code == "SANDBOX_POLICY_UNVERIFIED" => {
+            return build_retryable_handler_503(
+                true,
+                code,
+                "sandbox_policy_unverified",
+                &msg,
+                t0,
+            );
+        }
         Ok(Err((code, msg))) => {
             return (
                 StatusCode::FORBIDDEN,
@@ -2085,6 +2216,7 @@ async fn handle_outbound_push(
         port: meta.port,
         resolved_target_addrs: Some(resolved_target_addrs),
         host_key_sha256: meta.host_key_sha256.clone().unwrap_or_default(),
+        forbidden_self_fingerprints: state.self_host_key_fingerprints_vec(),
         ftps_implicit: meta.ftps_implicit,
         tls_max_version: meta.tls_max_version.clone(),
         username: meta.username.clone(),
@@ -2322,6 +2454,16 @@ async fn handle_outbound_pull_ack(
         )
             .into_response();
     }
+    if let Err((code, msg)) = state.check_self_loop_policy(
+        &resolved_target_addrs,
+        req.host_key_sha256.as_deref(),
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OutboundPullAckReply::err(code, msg)),
+        )
+            .into_response();
+    }
     match tokio::time::timeout(
         sb_wait,
         state.check_resolved_sandbox_policy(runtime_env, &resolved_target_addrs),
@@ -2329,6 +2471,14 @@ async fn handle_outbound_pull_ack(
     .await
     {
         Ok(Ok(())) => {}
+        Ok(Err((code, msg))) if code == "SANDBOX_POLICY_UNVERIFIED" => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, HeaderValue::from_static("5"))],
+                Json(OutboundPullAckReply::err(code, msg)),
+            )
+                .into_response();
+        }
         Ok(Err((code, msg))) => {
             return (
                 StatusCode::FORBIDDEN,
@@ -2368,6 +2518,7 @@ async fn handle_outbound_pull_ack(
         port: req.port,
         resolved_target_addrs: Some(resolved_target_addrs),
         host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
+        forbidden_self_fingerprints: state.self_host_key_fingerprints_vec(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
         username: req.username.clone(),
@@ -2400,6 +2551,7 @@ async fn handle_outbound_pull_ack(
                     max_files,
                     max_file_bytes,
                     &state.cpu_sem,
+                    &state.memory_budget,
                 )
                 .await
             }
@@ -2414,6 +2566,7 @@ async fn handle_outbound_pull_ack(
                     max_files,
                     max_file_bytes,
                     &state.cpu_sem,
+                    &state.memory_budget,
                 )
                 .await
             }
@@ -2428,21 +2581,36 @@ async fn handle_outbound_pull_ack(
                     max_files,
                     max_file_bytes,
                     &state.cpu_sem,
+                    &state.memory_budget,
                 )
                 .await
             }
-            _ => OutboundPullAckReply::err("UNSUPPORTED_PROTOCOL", "unsupported protocol"),
+            _ => (
+                OutboundPullAckReply::err("UNSUPPORTED_PROTOCOL", "unsupported protocol"),
+                Vec::new(),
+            ),
         }
     };
 
-    let reply = match tokio::time::timeout(transfer_budget, fut).await {
-        Ok(r) => r,
-        Err(_) => OutboundPullAckReply::err(
-            "OUTBOUND_SESSION_TIMEOUT",
-            format!("pull-ack exceeded {}ms timeout", hard_timeout.as_millis()),
+    let (reply, mem_guards) = match tokio::time::timeout(transfer_budget, fut).await {
+        Ok(pair) => pair,
+        Err(_) => (
+            OutboundPullAckReply::err(
+                "OUTBOUND_SESSION_TIMEOUT",
+                format!("pull-ack exceeded {}ms timeout", hard_timeout.as_millis()),
+            ),
+            Vec::new(),
         ),
     };
-    (StatusCode::OK, Json(reply)).into_response()
+    if !reply.ok && reply.error_code.as_deref() == Some("GATEWAY_OVERLOADED") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(RETRY_AFTER, HeaderValue::from_static("5"))],
+            Json(reply),
+        )
+            .into_response();
+    }
+    attach_body_guard((StatusCode::OK, Json(reply)).into_response(), mem_guards)
 }
 
 async fn handle_outbound_ack_remote(
@@ -2569,6 +2737,16 @@ async fn handle_outbound_ack_remote(
             )
                 .into_response();
         }
+        if let Err((code, msg)) = state.check_self_loop_policy(
+            &addrs,
+            req.host_key_sha256.as_deref(),
+        ) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(OutboundAckRemoteReply::err(code, msg)),
+            )
+                .into_response();
+        }
         match tokio::time::timeout(
             sb_wait,
             state.check_resolved_sandbox_policy(runtime_env, &addrs),
@@ -2576,6 +2754,14 @@ async fn handle_outbound_ack_remote(
         .await
         {
             Ok(Ok(())) => {}
+            Ok(Err((code, msg))) if code == "SANDBOX_POLICY_UNVERIFIED" => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(RETRY_AFTER, HeaderValue::from_static("5"))],
+                    Json(OutboundAckRemoteReply::err(code, msg)),
+                )
+                    .into_response();
+            }
             Ok(Err((code, msg))) => {
                 return (
                     StatusCode::FORBIDDEN,
@@ -2617,6 +2803,7 @@ async fn handle_outbound_ack_remote(
         port: req.port,
         resolved_target_addrs,
         host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
+        forbidden_self_fingerprints: state.self_host_key_fingerprints_vec(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
         username: req.username.clone(),
@@ -2725,6 +2912,22 @@ async fn handle_upsert_inbound_account(
         }
     }
 
+    let mut normalized_ips = Vec::with_capacity(req.ip_whitelist.len());
+    for (idx, raw_ip) in req.ip_whitelist.iter().enumerate() {
+        let trimmed = raw_ip.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.parse::<IpNet>().is_err() && trimmed.parse::<IpAddr>().is_err() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_IP_WHITELIST",
+                format!("ip_whitelist[{idx}] is not a valid IP address or CIDR"),
+            );
+        }
+        normalized_ips.push(trimmed.to_string());
+    }
+
     let password_hash = if req.clear_password {
         None
     } else if let Some(raw_pw) = req
@@ -2734,31 +2937,36 @@ async fn handle_upsert_inbound_account(
         .filter(|s| !s.is_empty())
     {
         let mut pw_owned = raw_pw.to_string();
-        let _cpu_permit =
-            match tokio::time::timeout(state.cpu_sem_timeout, state.cpu_sem.acquire()).await {
-                Ok(Ok(p)) => p,
-                Ok(Err(_)) => {
-                    pw_owned.zeroize();
-                    return build_retryable_handler_503(
-                        false,
-                        "CPU_POOL_CLOSED",
-                        "cpu_pool_closed",
-                        "gateway shutting down",
-                        ctx.t0,
-                    );
-                }
-                Err(_) => {
-                    pw_owned.zeroize();
-                    return build_retryable_handler_503(
-                        false,
-                        "CPU_POOL_BUSY",
-                        "cpu_pool_busy",
-                        "gateway CPU pool busy; safe to retry",
-                        ctx.t0,
-                    );
-                }
-            };
+        let cpu_permit = match tokio::time::timeout(
+            state.cpu_sem_timeout,
+            state.cpu_sem.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                pw_owned.zeroize();
+                return build_retryable_handler_503(
+                    false,
+                    "CPU_POOL_CLOSED",
+                    "cpu_pool_closed",
+                    "gateway shutting down",
+                    ctx.t0,
+                );
+            }
+            Err(_) => {
+                pw_owned.zeroize();
+                return build_retryable_handler_503(
+                    false,
+                    "CPU_POOL_BUSY",
+                    "cpu_pool_busy",
+                    "gateway CPU pool busy; safe to retry",
+                    ctx.t0,
+                );
+            }
+        };
         let hashed = match tokio::task::spawn_blocking(move || {
+            let _permit = cpu_permit;
             let h = hash_password_pbkdf2(&pw_owned);
             pw_owned.zeroize();
             h
@@ -2789,7 +2997,7 @@ async fn handle_upsert_inbound_account(
         password_hash,
         clear_password: req.clear_password,
         ssh_public_keys: req.ssh_public_keys.join("\n"),
-        allowed_ips: req.ip_whitelist.join(","),
+        allowed_ips: normalized_ips.join(","),
         note: format!(
             "Xshipping managed inbound ({}/{}/{})",
             runtime_env.as_str(),
@@ -3021,8 +3229,13 @@ async fn handle_inbound_get_file(
         return resp;
     }
 
-    let _cpu_permit = if needs_cpu_decompress {
-        match tokio::time::timeout(state.cpu_sem_timeout, state.cpu_sem.acquire()).await {
+    let cpu_permit = if needs_cpu_decompress {
+        match tokio::time::timeout(
+            state.cpu_sem_timeout,
+            state.cpu_sem.clone().acquire_owned(),
+        )
+        .await
+        {
             Ok(Ok(p)) => Some(p),
             Ok(Err(_)) => {
                 return build_retryable_handler_503(
@@ -3046,11 +3259,12 @@ async fn handle_inbound_get_file(
     } else {
         None
     };
-    let (effective_filename, plain) = match maybe_decompress_by_filename_async(
+    let (effective_filename, plain) = match maybe_decompress_by_filename_with_permit(
         base_filename.to_string(),
         raw_bytes,
         query.decompress,
         max_plain_bytes,
+        cpu_permit,
     )
     .await
     {
@@ -3081,7 +3295,6 @@ async fn handle_inbound_get_file(
             return resp;
         }
     };
-    drop(_cpu_permit);
 
     if plain.len() > max_plain_bytes {
         let mut resp = json_error(
@@ -3398,14 +3611,24 @@ async fn handle_inbound_stale_files(
 ) -> Response {
     let runtime_env = ctx.runtime_env;
 
+    let api_envs: Vec<&'static str> = match query.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match validate_api_env(raw) {
+            Ok(e) => vec![e],
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, "INVALID_API_ENV", msg),
+        },
+        // Production (`live`) ALWAYS prioritized ahead of `test` so test accounts can never starve live ACKs!
+        None => vec!["live", "test"],
+    };
+
     let limit = query.limit.clamp(1, 500);
     let min_age_secs = query.min_age_secs;
     let now_secs = Utc::now().timestamp();
     let mut files = Vec::new();
 
     // Walk non-recursively down `xshipping/{runtime_env}/{api_env}/` -> `{binding_id}/`
-    // and ONLY list `{binding_id}/inbox/` recursively so `archive/` & `quarantine/` are NEVER scanned!
-    for api_env in ["test", "live"] {
+    // and list each `{binding_id}/inbox/` concurrently (bounded=8) using inline ListObjectsV2 metadata
+    // (eliminating N+1 cross-ocean `stat()` calls), then round-robin across bindings to prevent HoL starvation.
+    for api_env in api_envs {
         if files.len() >= limit {
             break;
         }
@@ -3445,83 +3668,131 @@ async fn handle_inbound_stale_files(
             binding_ids.insert(trimmed.to_string());
         }
 
-        for binding_id in binding_ids {
-            if files.len() >= limit {
-                break;
-            }
-            let inbox_prefix = format!("{env_prefix}{binding_id}/inbox/");
-            let mut inbox_lister = match state.op.lister_with(&inbox_prefix).recursive(true).await {
-                Ok(l) => l,
-                Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return json_error(
-                        StatusCode::BAD_GATEWAY,
-                        "STORAGE_LIST_FAILED",
-                        format!("failed to list stale inbound files: {e}"),
-                    );
-                }
-            };
+        if binding_ids.is_empty() {
+            continue;
+        }
 
-            while files.len() < limit {
-                let entry = match inbox_lister.try_next().await {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break,
-                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => break,
-                    Err(e) => {
-                        return json_error(
-                            StatusCode::BAD_GATEWAY,
-                            "STORAGE_LIST_FAILED",
-                            format!("error reading inbound listing: {e}"),
-                        );
+        let remaining = limit - files.len();
+        let per_binding_cap = remaining;
+        let op = state.op.clone();
+        let env_prefix_arc = Arc::new(env_prefix);
+        let results: Vec<std::result::Result<(String, VecDeque<StaleInboundFile>), String>> =
+            futures::stream::iter(binding_ids.into_iter().map(|binding_id| {
+                let op = op.clone();
+                let env_prefix = env_prefix_arc.clone();
+                async move {
+                    let inbox_prefix = format!("{env_prefix}{binding_id}/inbox/");
+                    let mut inbox_lister = match op.lister_with(&inbox_prefix).recursive(true).await {
+                        Ok(l) => l,
+                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+                            return Ok((binding_id, VecDeque::new()));
+                        }
+                        Err(e) => {
+                            return Err(format!("failed to list stale inbound files: {e}"));
+                        }
+                    };
+
+                    let mut queue = VecDeque::new();
+                    while queue.len() < per_binding_cap {
+                        let entry = match inbox_lister.try_next().await {
+                            Ok(Some(e)) => e,
+                            Ok(None) => break,
+                            Err(e) if e.kind() == opendal::ErrorKind::NotFound => break,
+                            Err(e) => {
+                                return Err(format!("error reading inbound listing: {e}"));
+                            }
+                        };
+
+                        let path = entry.path();
+                        if path.ends_with('/') {
+                            continue;
+                        }
+                        let Some(key) = path.strip_prefix(&inbox_prefix) else {
+                            continue;
+                        };
+                        if key.is_empty() || key.split('/').any(|seg| seg.starts_with('.')) {
+                            continue;
+                        }
+                        let filename = key.rsplit('/').next().unwrap_or(key);
+                        if is_ignorable_remote_ack_filename(filename) {
+                            continue;
+                        }
+
+                        // Prefer inline ListObjectsV2 metadata (0 extra HEAD RTTs); only fall back to
+                        // `stat()` when a backend (e.g. in-memory test operator) omits `last_modified`.
+                        let inline_meta = entry.metadata();
+                        let owned_meta;
+                        let meta = if inline_meta.last_modified().is_some() {
+                            inline_meta
+                        } else {
+                            owned_meta = match op.stat(path).await {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            };
+                            &owned_meta
+                        };
+                        if meta.mode() == EntryMode::DIR || meta.content_length() == 0 {
+                            continue;
+                        }
+                        let age_secs = meta
+                            .last_modified()
+                            .map(|t| {
+                                let st: std::time::SystemTime = t.into();
+                                let dt: DateTime<Utc> = st.into();
+                                now_secs.saturating_sub(dt.timestamp()).max(0) as u64
+                            })
+                            .unwrap_or(0);
+                        if age_secs < min_age_secs {
+                            continue;
+                        }
+                        let etag = meta.etag().map(normalize_etag).unwrap_or_default();
+                        queue.push_back(StaleInboundFile {
+                            binding_id: binding_id.clone(),
+                            env: api_env.to_string(),
+                            key: key.to_string(),
+                            filename: filename.to_string(),
+                            etag,
+                            size_bytes: meta.content_length(),
+                            age_secs,
+                        });
                     }
-                };
+                    Ok((binding_id, queue))
+                }
+            }))
+            .buffer_unordered(8)
+            .collect()
+            .await;
 
-                let path = entry.path();
-                if path.ends_with('/') {
-                    continue;
+        let mut per_binding: BTreeMap<String, VecDeque<StaleInboundFile>> = BTreeMap::new();
+        for res in results {
+            match res {
+                Ok((bid, q)) if !q.is_empty() => {
+                    per_binding.insert(bid, q);
                 }
-                let Some(key) = path.strip_prefix(&inbox_prefix) else {
-                    continue;
-                };
-                if key.is_empty() || key.split('/').any(|seg| seg.starts_with('.')) {
-                    continue;
+                Ok(_) => {}
+                Err(msg) => {
+                    return json_error(StatusCode::BAD_GATEWAY, "STORAGE_LIST_FAILED", msg);
                 }
-                let filename = key.rsplit('/').next().unwrap_or(key);
-                if is_ignorable_remote_ack_filename(filename) {
-                    continue;
-                }
+            }
+        }
 
-                let meta = match state.op.stat(path).await {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                if meta.mode() == EntryMode::DIR || meta.content_length() == 0 {
-                    continue;
+        // Fair round-robin drain across all bindings in this `api_env` so no single binding
+        // can starve sibling accounts when total stale files exceed `limit`.
+        while files.len() < limit && !per_binding.is_empty() {
+            let mut empty_keys = Vec::new();
+            for (bid, q) in per_binding.iter_mut() {
+                if files.len() >= limit {
+                    break;
                 }
-                let age_secs = meta
-                    .last_modified()
-                    .map(|t| {
-                        let st: std::time::SystemTime = t.into();
-                        let dt: DateTime<Utc> = st.into();
-                        now_secs.saturating_sub(dt.timestamp()).max(0) as u64
-                    })
-                    .unwrap_or(0);
-                if age_secs < min_age_secs {
-                    continue;
+                if let Some(item) = q.pop_front() {
+                    files.push(item);
                 }
-                // Avoid downloading objects during list; if backend omits ETag, leave empty so
-                // Xshipping falls back to the authoritative GET ETag header.
-                let etag = meta.etag().map(normalize_etag).unwrap_or_default();
-
-                files.push(StaleInboundFile {
-                    binding_id: binding_id.clone(),
-                    env: api_env.to_string(),
-                    key: key.to_string(),
-                    filename: filename.to_string(),
-                    etag,
-                    size_bytes: meta.content_length(),
-                    age_secs,
-                });
+                if q.is_empty() {
+                    empty_keys.push(bid.clone());
+                }
+            }
+            for k in empty_keys {
+                per_binding.remove(&k);
             }
         }
     }
@@ -4662,6 +4933,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_plain.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(r_plain.headers().get(ETAG).is_some());
+        drop(r_plain);
 
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&vec![b'A'; 4096]).unwrap();
@@ -4685,6 +4957,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_gz_decomp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(r_gz_decomp.headers().get(ETAG).is_some());
+        drop(r_gz_decomp);
 
         // decompress=false with max_bytes smaller than raw gzip size -> early stat 413 + ETag
         let r_gz_raw = app
@@ -5020,5 +5293,221 @@ mod tests {
         let resp = handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "5");
+    }
+
+    #[tokio::test]
+    async fn test_stale_files_prioritizes_live_over_test_and_round_robins_bindings() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        // Seed 5 test files in binding_a, plus 2 live files in binding_b and 2 live files in binding_c
+        for i in 1..=5 {
+            state
+                .op
+                .write(
+                    &format!("xshipping/staging/test/binding_a/inbox/t{i}.xml"),
+                    "test-ack",
+                )
+                .await
+                .unwrap();
+        }
+        for i in 1..=2 {
+            state
+                .op
+                .write(
+                    &format!("xshipping/staging/live/binding_b/inbox/b{i}.xml"),
+                    "live-ack-b",
+                )
+                .await
+                .unwrap();
+            state
+                .op
+                .write(
+                    &format!("xshipping/staging/live/binding_c/inbox/c{i}.xml"),
+                    "live-ack-c",
+                )
+                .await
+                .unwrap();
+        }
+
+        let router = build_xshipping_router(state.clone());
+        // With limit=3, live MUST come first AND round-robin across binding_b & binding_c (never starved by test!)
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/inbound/stale-files?min_age_secs=0&limit=3")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        let files = body["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().all(|f| f["env"] == "live"));
+        assert_eq!(files[0]["binding_id"], "binding_b");
+        assert_eq!(files[1]["binding_id"], "binding_c");
+        assert_eq!(files[2]["binding_id"], "binding_b");
+
+        // Explicit env=test filter returns only test files
+        let resp_test = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/inbound/stale-files?min_age_secs=0&limit=2&env=test")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_test.status(), StatusCode::OK);
+        let body_test: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_test.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let test_files = body_test["files"].as_array().unwrap();
+        assert_eq!(test_files.len(), 2);
+        assert!(test_files.iter().all(|f| f["env"] == "test"));
+
+        // Invalid env filter returns 400 INVALID_API_ENV
+        let resp_bad = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/inbound/stale-files?env=invalid")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_self_loop_policy_blocks_own_ip_and_host_key() {
+        let mut self_fps = BTreeSet::new();
+        self_fps.insert("SHA256:SelfHostKeyFingerprint1234567890abcdef123".to_string());
+        let mut self_ips = BTreeSet::new();
+        self_ips.insert("203.0.113.55".parse::<IpAddr>().unwrap());
+
+        let state = XshippingApiState::from_config(
+            &base_cfg(),
+            XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap(),
+            AuthService::new(XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap()),
+            Operator::new(opendal::services::Memory::default()).unwrap(),
+        )
+        .unwrap()
+        .with_self_guard(self_fps, self_ips);
+
+        // Own IPv4 and IPv4-mapped IPv6 both rejected
+        let self_v4: SocketAddr = "203.0.113.55:2222".parse().unwrap();
+        let self_v6: SocketAddr = "[::ffff:203.0.113.55]:2222".parse().unwrap();
+        let peer_v4: SocketAddr = "198.51.100.10:22".parse().unwrap();
+
+        assert_eq!(
+            state.check_self_loop_policy(&[self_v4], None).unwrap_err().0,
+            "SELF_LOOP_FORBIDDEN"
+        );
+        assert_eq!(
+            state.check_self_loop_policy(&[self_v6], None).unwrap_err().0,
+            "SELF_LOOP_FORBIDDEN"
+        );
+        // Own host key fingerprint rejected (case-insensitive prefix + optional trailing '=')
+        assert_eq!(
+            state
+                .check_self_loop_policy(
+                    &[peer_v4],
+                    Some("sha256:SelfHostKeyFingerprint1234567890abcdef123=")
+                )
+                .unwrap_err()
+                .0,
+            "SELF_LOOP_FORBIDDEN"
+        );
+        // Distinct peer IP & host key allowed
+        assert!(state
+            .check_self_loop_policy(&[peer_v4], Some("SHA256:DifferentPartnerKey1234567890"))
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_upsert_inbound_account_rejects_invalid_ip_whitelist() {
+        let state = test_state_with_cfg(base_cfg()).unwrap();
+        let router = build_xshipping_router(state);
+        let payload = serde_json::json!({
+            "env": "test",
+            "username": "xs_stg_badip01",
+            "fencing_revision": 1,
+            "enabled": true,
+            "ssh_public_keys": [],
+            "ip_whitelist": ["1.2.3.4/32", "not-a-valid-ip"]
+        });
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/internal/v1/xshipping/inbound/accounts/bind_ip_check")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error_code"], "INVALID_IP_WHITELIST");
+    }
+
+    #[tokio::test]
+    async fn test_pull_ack_upfront_memory_and_response_body_holds_guards() {
+        // Pull-ack upfront reservation is small (request JSON only), NOT 10 MiB
+        let reserve = upfront_memory_reserve(
+            "/internal/v1/xshipping/outbound/pull-ack",
+            &Method::POST,
+            Some(512),
+        );
+        assert_eq!(reserve, 512);
+
+        // Verify admission middleware holds env_permit + mem_guard until response body is dropped
+        let mut cfg = base_cfg();
+        cfg.staging_concurrency = 1;
+        let state = test_state_with_cfg(cfg).unwrap();
+        let router = build_xshipping_router(state.clone());
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/xshipping/inbound/stale-files?min_age_secs=0")
+                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Control-plane permit stays acquired while Response body is still alive
+        assert_eq!(
+            state.staging_ctrl_sem.available_permits(),
+            CONTROL_PLANE_STAGING_CONCURRENCY - 1
+        );
+        let _bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            state.staging_ctrl_sem.available_permits(),
+            CONTROL_PLANE_STAGING_CONCURRENCY
+        );
     }
 }

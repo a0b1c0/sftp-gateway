@@ -1,6 +1,8 @@
 use crate::auth::acl::glob_match;
 use crate::db::models::DeliveryTarget;
-use crate::delivery::archive::{maybe_decompress_by_filename_async, MAX_DECOMPRESSED_BYTES};
+use crate::delivery::archive::{
+    maybe_decompress_by_filename_with_permit, DecompressError, MAX_DECOMPRESSED_BYTES,
+};
 use crate::delivery::net_guard::{
     connect_via_socks5h, connect_via_socks5h_pinned, is_safe_remote_filename,
     resolve_and_validate_strict_ssrf, resolve_and_validate_target, select_pinned_addr,
@@ -18,9 +20,11 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use opendal::Operator;
+use crate::server::xshipping_api::{GlobalMemoryBudget, MemoryBudgetGuard};
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{OpenFlags, StatusCode as SftpStatusCode};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +39,54 @@ const OP_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const PUSH_TRANSFER_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+const XSHIPPING_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn close_sftp_session_bounded(
+    handle: russh::client::Handle<ClientHandler>,
+    sftp: SftpSession,
+) {
+    let _ = timeout(XSHIPPING_CLOSE_TIMEOUT, sftp.close()).await;
+    let _ = timeout(
+        XSHIPPING_CLOSE_TIMEOUT,
+        handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+    )
+    .await;
+}
+
+pub fn is_sftp_deterministic_open_error(err: &SftpClientError) -> bool {
+    matches!(
+        err,
+        SftpClientError::Status(s)
+            if matches!(
+                s.status_code,
+                SftpStatusCode::NoSuchFile | SftpStatusCode::PermissionDenied
+            )
+    )
+}
+
+pub fn is_sftp_stat_unsupported_or_denied(err: &SftpClientError) -> bool {
+    matches!(
+        err,
+        SftpClientError::Status(s)
+            if matches!(
+                s.status_code,
+                SftpStatusCode::PermissionDenied | SftpStatusCode::OpUnsupported
+            )
+    )
+}
+
+pub fn is_sftp_not_found(err: &SftpClientError) -> bool {
+    matches!(
+        err,
+        SftpClientError::Status(s) if s.status_code == SftpStatusCode::NoSuchFile
+    )
+}
+
+pub fn fingerprint_matches_any(actual_raw: &str, candidates: &[String]) -> bool {
+    candidates
+        .iter()
+        .any(|cand| fingerprint_matches(cand, actual_raw))
+}
 
 #[derive(Debug)]
 pub struct PulledFileRecord {
@@ -46,6 +98,8 @@ pub struct PulledFileRecord {
 struct ClientHandler {
     expected_fingerprint: String,
     allow_unverified_host_key: bool,
+    forbidden_self_fingerprints: Vec<String>,
+    self_loop_detected: Arc<AtomicBool>,
 }
 
 fn normalize_sha256_fp(raw: &str) -> &str {
@@ -84,6 +138,24 @@ impl russh::client::Handler for ClientHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let fp = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.fingerprint(HashAlg::Sha256).to_string()
+            }
+            PublicKeyOrCertificate::Certificate(cert) => {
+                cert.public_key().fingerprint(HashAlg::Sha256).to_string()
+            }
+        };
+        if !self.forbidden_self_fingerprints.is_empty()
+            && fingerprint_matches_any(&fp, &self.forbidden_self_fingerprints)
+        {
+            self.self_loop_detected.store(true, Ordering::Release);
+            tracing::error!(
+                actual = %fp,
+                "refusing SFTP connection: remote server presented this gateway's own SSH host key (self-loop forbidden)"
+            );
+            return Ok(false);
+        }
         let expected = self.expected_fingerprint.trim();
         if expected.is_empty() {
             if self.allow_unverified_host_key {
@@ -97,14 +169,6 @@ impl russh::client::Handler for ClientHandler {
             );
             return Ok(false);
         }
-        let fp = match server_public_key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => {
-                key.fingerprint(HashAlg::Sha256).to_string()
-            }
-            PublicKeyOrCertificate::Certificate(cert) => {
-                cert.public_key().fingerprint(HashAlg::Sha256).to_string()
-            }
-        };
         let matched = fingerprint_matches(expected, &fp);
         if !matched {
             tracing::error!(
@@ -149,6 +213,8 @@ async fn connect_sftp(target: &DeliveryTarget, policy: &OutboundPolicy) -> Resul
         let handler = ClientHandler {
             expected_fingerprint: target.ssh_host_key_fingerprint.clone(),
             allow_unverified_host_key: policy.allow_unverified_sftp_host_key,
+            forbidden_self_fingerprints: Vec::new(),
+            self_loop_detected: Arc::new(AtomicBool::new(false)),
         };
         match timeout(
             CONNECT_TIMEOUT,
@@ -641,9 +707,12 @@ async fn open_xshipping_sftp_session(
         inactivity_timeout: Some(Duration::from_secs(30)),
         ..russh::client::Config::default()
     });
+    let self_loop_detected = Arc::new(AtomicBool::new(false));
     let handler = ClientHandler {
         expected_fingerprint: creds.host_key_sha256.clone(),
         allow_unverified_host_key: false,
+        forbidden_self_fingerprints: creds.forbidden_self_fingerprints.clone(),
+        self_loop_detected: self_loop_detected.clone(),
     };
 
     let mut handle = timeout(
@@ -662,6 +731,13 @@ async fn open_xshipping_sftp_session(
         )
     })?
     .map_err(|e| {
+        if self_loop_detected.load(Ordering::Acquire) {
+            return (
+                false,
+                "SELF_LOOP_FORBIDDEN",
+                "refusing outbound SFTP connection to self gateway host key".to_string(),
+            );
+        }
         let msg = e.to_string();
         let lower = msg.to_ascii_lowercase();
         let is_host_key = lower.contains("unknown key") || lower.contains("server key");
@@ -805,10 +881,7 @@ pub async fn xshipping_push_sftp(
 
     // 1. Pre-upload stat check (never blind delete when allow_posix_overwrite=false)
     if sftp.metadata(&final_path).await.is_ok() && !opts.allow_posix_overwrite {
-        let _ = sftp.close().await;
-        let _ = handle
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+        close_sftp_session_bounded(handle, sftp).await;
         return OutboundPushReply::err(
             "before_rename",
             false,
@@ -853,6 +926,18 @@ pub async fn xshipping_push_sftp(
     {
         Ok(f) => f,
         Err(e) => {
+            close_sftp_session_bounded(handle, sftp).await;
+            // Deterministic server rejection (NoSuchFile / PermissionDenied) means 0 bytes were written.
+            if is_sftp_deterministic_open_error(&e) {
+                return OutboundPushReply::err(
+                    "before_rename",
+                    false,
+                    None,
+                    "SFTP_OPEN_TMP_FAILED",
+                    e.to_string(),
+                    t0,
+                );
+            }
             let open_phase = if opts.atomic_rename {
                 "before_rename"
             } else {
@@ -934,10 +1019,19 @@ pub async fn xshipping_push_sftp(
                 t0,
             );
         }
+        Err(e) if is_sftp_stat_unsupported_or_denied(&e) => {
+            tracing::debug!(
+                path = %tmp_path,
+                error = %e,
+                written = plain_bytes.len(),
+                "SFTP STAT returned PermissionDenied/OpUnsupported on write-only dropbox; trusting write_all + shutdown"
+            );
+        }
         Err(e) => {
             if opts.atomic_rename {
                 let _ = timeout(Duration::from_secs(2), sftp.remove_file(&tmp_path)).await;
             }
+            close_sftp_session_bounded(handle, sftp).await;
             return OutboundPushReply::err(
                 write_fail_phase,
                 write_fail_retryable,
@@ -957,7 +1051,7 @@ pub async fn xshipping_push_sftp(
                 Ok(true) => Ok(()),
                 Ok(false) => {
                     // Server does not advertise posix-rename@openssh.com extension
-                    let _ = sftp.remove_file(&final_path).await;
+                    let _ = timeout(Duration::from_secs(2), sftp.remove_file(&final_path)).await;
                     sftp.rename(&tmp_path, &final_path).await
                 }
                 Err(e) => Err(e),
@@ -966,6 +1060,7 @@ pub async fn xshipping_push_sftp(
             sftp.rename(&tmp_path, &final_path).await
         };
         if let Err(e) = rename_res {
+            close_sftp_session_bounded(handle, sftp).await;
             return OutboundPushReply::err(
                 "during_or_after_rename",
                 false,
@@ -977,10 +1072,9 @@ pub async fn xshipping_push_sftp(
         }
     }
 
-    let _ = sftp.close().await;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "", "en")
-        .await;
+    // Rename/write has already succeeded; bound teardown so a stalled CLOSE/DISCONNECT
+    // never trips the outer transfer timeout and misclassifies success as upload_uncertain.
+    close_sftp_session_bounded(handle, sftp).await;
 
     OutboundPushReply::ok(plain_bytes.len() as u64, t0)
 }
@@ -994,22 +1088,25 @@ pub async fn xshipping_pull_ack_sftp(
     max_age_secs: u64,
     max_files: usize,
     max_file_bytes: usize,
-    cpu_sem: &tokio::sync::Semaphore,
-) -> OutboundPullAckReply {
+    cpu_sem: &Arc<tokio::sync::Semaphore>,
+    memory_budget: &Arc<GlobalMemoryBudget>,
+) -> (OutboundPullAckReply, Vec<MemoryBudgetGuard>) {
+    let mut mem_guards: Vec<MemoryBudgetGuard> = Vec::new();
     let dir = match validate_manifest_remote_dir(remote_dir) {
         Ok(d) => d,
-        Err(msg) => return OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg),
+        Err(msg) => return (OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg), mem_guards),
     };
 
     let (handle, sftp) = match open_xshipping_sftp_session(creds).await {
         Ok(pair) => pair,
-        Err((_, code, msg)) => return OutboundPullAckReply::err(code, msg),
+        Err((_, code, msg)) => return (OutboundPullAckReply::err(code, msg), mem_guards),
     };
 
     let entries = match sftp.read_dir(&dir).await {
         Ok(e) => e,
         Err(e) => {
-            return OutboundPullAckReply::err("SFTP_READ_DIR_FAILED", e.to_string());
+            close_sftp_session_bounded(handle, sftp).await;
+            return (OutboundPullAckReply::err("SFTP_READ_DIR_FAILED", e.to_string()), mem_guards);
         }
     };
 
@@ -1092,6 +1189,8 @@ pub async fn xshipping_pull_ack_sftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
+                corrupt_archive: false,
+                error_code: Some("ACK_FILE_TOO_LARGE".to_string()),
             };
             let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
             if !files.is_empty()
@@ -1104,6 +1203,22 @@ pub async fn xshipping_pull_ack_sftp(
             files.push(item);
             continue;
         }
+
+        // Dynamic working-set reservation per downloaded file (avoids holding 10 MiB on empty dirs).
+        let file_work_reserve = (size as usize).min(download_cap).max(4096);
+        let Some(_dl_mem_guard) = memory_budget.try_reserve(file_work_reserve) else {
+            if files.is_empty() {
+                close_sftp_session_bounded(handle, sftp).await;
+                return (
+                    OutboundPullAckReply::err(
+                        "GATEWAY_OVERLOADED",
+                        "sftp-gateway memory budget exhausted during pull-ack; safe to retry",
+                    ),
+                    mem_guards,
+                );
+            }
+            break;
+        };
 
         let mut f = match sftp.open(&remote_path).await {
             Ok(f) => f,
@@ -1138,6 +1253,15 @@ pub async fn xshipping_pull_ack_sftp(
         if io_error {
             continue;
         }
+        if !exceeded_download_cap && raw_bytes.len() as u64 != size {
+            tracing::warn!(
+                remote_path = %remote_path,
+                expected_size = size,
+                actual_size = raw_bytes.len(),
+                "SFTP pull-ack read length mismatch against scanned size; skipping file for next poll"
+            );
+            continue;
+        }
         let item = if exceeded_download_cap {
             PulledAckFile {
                 remote_path,
@@ -1149,10 +1273,14 @@ pub async fn xshipping_pull_ack_sftp(
                 raw_size_bytes: size,
                 raw_sha256: String::new(),
                 too_large: true,
+                corrupt_archive: false,
+                error_code: Some("ACK_FILE_TOO_LARGE".to_string()),
             }
         } else {
-            let _cpu_permit = if is_archive {
-                match tokio::time::timeout(Duration::from_secs(5), cpu_sem.acquire()).await {
+            let cpu_permit = if is_archive {
+                match tokio::time::timeout(Duration::from_secs(5), cpu_sem.clone().acquire_owned())
+                    .await
+                {
                     Ok(Ok(p)) => Some(p),
                     _ => {
                         tracing::warn!(
@@ -1165,8 +1293,14 @@ pub async fn xshipping_pull_ack_sftp(
             } else {
                 None
             };
-            match maybe_decompress_by_filename_async(name.clone(), raw_bytes, true, max_file_bytes)
-                .await
+            match maybe_decompress_by_filename_with_permit(
+                name.clone(),
+                raw_bytes,
+                true,
+                max_file_bytes,
+                cpu_permit,
+            )
+            .await
             {
                 Ok((effective_name, plain)) => {
                     let raw_size_bytes = plain.len() as u64;
@@ -1183,6 +1317,8 @@ pub async fn xshipping_pull_ack_sftp(
                             raw_size_bytes,
                             raw_sha256,
                             too_large: true,
+                            corrupt_archive: false,
+                            error_code: Some("ACK_PLAINTEXT_TOO_LARGE".to_string()),
                         }
                     } else {
                         PulledAckFile {
@@ -1195,23 +1331,37 @@ pub async fn xshipping_pull_ack_sftp(
                             raw_size_bytes,
                             raw_sha256,
                             too_large: false,
+                            corrupt_archive: false,
+                            error_code: None,
                         }
                     }
                 }
-                Err(_) => {
-                    // Bomb exceeded or invalid archive: mark too_large so caller alerts/skips without crashing batch
-                    PulledAckFile {
-                        remote_path,
-                        filename: name,
-                        size_bytes: size,
-                        mtime_ms,
-                        content_type: None,
-                        content_base64: None,
-                        raw_size_bytes: size,
-                        raw_sha256: String::new(),
-                        too_large: true,
-                    }
-                }
+                Err(DecompressError::BombExceeded) => PulledAckFile {
+                    remote_path,
+                    filename: name,
+                    size_bytes: size,
+                    mtime_ms,
+                    content_type: None,
+                    content_base64: None,
+                    raw_size_bytes: size,
+                    raw_sha256: String::new(),
+                    too_large: true,
+                    corrupt_archive: false,
+                    error_code: Some("ARCHIVE_BOMB_EXCEEDED".to_string()),
+                },
+                Err(DecompressError::InvalidArchive(_)) => PulledAckFile {
+                    remote_path,
+                    filename: name,
+                    size_bytes: size,
+                    mtime_ms,
+                    content_type: None,
+                    content_base64: None,
+                    raw_size_bytes: size,
+                    raw_sha256: String::new(),
+                    too_large: false,
+                    corrupt_archive: true,
+                    error_code: Some("CORRUPT_ARCHIVE".to_string()),
+                },
             }
         };
 
@@ -1221,23 +1371,37 @@ pub async fn xshipping_pull_ack_sftp(
         {
             break;
         }
+        let Some(resp_guard) = memory_budget.try_reserve(item_bytes) else {
+            if files.is_empty() {
+                close_sftp_session_bounded(handle, sftp).await;
+                return (
+                    OutboundPullAckReply::err(
+                        "GATEWAY_OVERLOADED",
+                        "sftp-gateway memory budget exhausted encoding pull-ack response; safe to retry",
+                    ),
+                    mem_guards,
+                );
+            }
+            break;
+        };
+        mem_guards.push(resp_guard);
         cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
         files.push(item);
     }
 
-    let _ = sftp.close().await;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "", "en")
-        .await;
+    close_sftp_session_bounded(handle, sftp).await;
 
-    OutboundPullAckReply {
-        ok: true,
-        files,
-        skipped_seen,
-        skipped_fresh,
-        error_code: None,
-        error_message: None,
-    }
+    (
+        OutboundPullAckReply {
+            ok: true,
+            files,
+            skipped_seen,
+            skipped_fresh,
+            error_code: None,
+            error_message: None,
+        },
+        mem_guards,
+    )
 }
 
 pub async fn xshipping_ack_remote_sftp(
@@ -1273,14 +1437,17 @@ pub async fn xshipping_ack_remote_sftp(
                 error_code: None,
                 error_message: None,
             },
+            Err(e) if is_sftp_not_found(&e) => OutboundAckRemoteReply {
+                ok: true,
+                action: Some("already_deleted".to_string()),
+                error_code: None,
+                error_message: None,
+            },
             Err(e) => OutboundAckRemoteReply::err("SFTP_DELETE_FAILED", e.to_string()),
         },
         "move_archive" => {
             let Some(raw_arch) = archive_dir.filter(|s| !s.trim().is_empty()) else {
-                let _ = sftp.close().await;
-                let _ = handle
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
+                close_sftp_session_bounded(handle, sftp).await;
                 return OutboundAckRemoteReply::err(
                     "ARCHIVE_DIR_REQUIRED",
                     "archive_dir is required when policy=move_archive",
@@ -1289,10 +1456,7 @@ pub async fn xshipping_ack_remote_sftp(
             let arch_dir = match validate_manifest_remote_dir(raw_arch) {
                 Ok(d) => d,
                 Err(msg) => {
-                    let _ = sftp.close().await;
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "", "en")
-                        .await;
+                    close_sftp_session_bounded(handle, sftp).await;
                     return OutboundAckRemoteReply::err("INVALID_ARCHIVE_DIR", msg);
                 }
             };
@@ -1319,10 +1483,7 @@ pub async fn xshipping_ack_remote_sftp(
         ),
     };
 
-    let _ = sftp.close().await;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "", "en")
-        .await;
+    close_sftp_session_bounded(handle, sftp).await;
     reply
 }
 
@@ -1400,5 +1561,66 @@ mod tests {
         let cfg = sftp_client_config();
         assert_eq!(cfg.request_timeout_secs, 30);
         assert_eq!(cfg.max_concurrent_writes, 8);
+    }
+
+    #[test]
+    fn test_sftp_status_error_classifiers() {
+        use russh_sftp::protocol::Status;
+        let mk = |code: SftpStatusCode| {
+            SftpClientError::Status(Status {
+                id: 1,
+                status_code: code,
+                error_message: "err".to_string(),
+                language_tag: "en".to_string(),
+            })
+        };
+        assert!(is_sftp_deterministic_open_error(&mk(SftpStatusCode::NoSuchFile)));
+        assert!(is_sftp_deterministic_open_error(&mk(
+            SftpStatusCode::PermissionDenied
+        )));
+        assert!(!is_sftp_deterministic_open_error(&mk(
+            SftpStatusCode::Failure
+        )));
+        assert!(!is_sftp_deterministic_open_error(&SftpClientError::Timeout));
+
+        assert!(is_sftp_stat_unsupported_or_denied(&mk(
+            SftpStatusCode::PermissionDenied
+        )));
+        assert!(is_sftp_stat_unsupported_or_denied(&mk(
+            SftpStatusCode::OpUnsupported
+        )));
+        assert!(!is_sftp_stat_unsupported_or_denied(&mk(
+            SftpStatusCode::NoSuchFile
+        )));
+
+        assert!(is_sftp_not_found(&mk(SftpStatusCode::NoSuchFile)));
+        assert!(!is_sftp_not_found(&mk(SftpStatusCode::PermissionDenied)));
+    }
+
+    #[tokio::test]
+    async fn test_client_handler_blocks_self_host_key_even_when_expected_matches() {
+        use russh::client::Handler;
+        use russh::keys::{Algorithm, PrivateKey};
+
+        let self_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let self_pub = self_key.public_key().clone();
+        let self_fp = self_pub.fingerprint(HashAlg::Sha256).to_string();
+
+        let self_loop = Arc::new(AtomicBool::new(false));
+        let mut handler = ClientHandler {
+            expected_fingerprint: self_fp.clone(),
+            allow_unverified_host_key: true,
+            forbidden_self_fingerprints: vec![self_fp],
+            self_loop_detected: self_loop.clone(),
+        };
+        let res = handler
+            .check_server_key(&PublicKeyOrCertificate::PublicKey {
+                key: self_pub,
+                hash_alg: None,
+            })
+            .await
+            .unwrap();
+        assert!(!res);
+        assert!(self_loop.load(Ordering::Acquire));
     }
 }
