@@ -28,7 +28,9 @@ use crate::storage::vfs::XqueuedHealthHandle;
 use anyhow::{anyhow, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RETRY_AFTER};
+use axum::http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RETRY_AFTER,
+};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -242,7 +244,13 @@ impl<G: Send + Sync + Unpin + 'static> hyper::body::Body for GuardedBody<G> {
 
 fn attach_body_guard<G: Send + Sync + Unpin + 'static>(resp: Response, guard: G) -> Response {
     let (parts, body) = resp.into_parts();
-    Response::from_parts(parts, Body::new(GuardedBody { inner: body, _guard: guard }))
+    Response::from_parts(
+        parts,
+        Body::new(GuardedBody {
+            inner: body,
+            _guard: guard,
+        }),
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,6 +266,7 @@ pub struct XshippingApiState {
     plaintext_ftp_allowlist: BTreeSet<(String, u16)>,
     egress_proxy_allowlist: BTreeSet<(String, u16)>,
     self_host_key_fingerprints: BTreeSet<String>,
+    self_tls_cert_sha256: BTreeSet<String>,
     self_ips: BTreeSet<IpAddr>,
     /// Heavy data-plane pools (`outbound/push`, `outbound/pull-ack`, `inbound/files GET`).
     prod_sem: Arc<Semaphore>,
@@ -320,6 +329,7 @@ impl XshippingApiState {
             plaintext_ftp_allowlist,
             egress_proxy_allowlist,
             self_host_key_fingerprints: BTreeSet::new(),
+            self_tls_cert_sha256: BTreeSet::new(),
             self_ips: cfg
                 .self_ips
                 .iter()
@@ -360,8 +370,12 @@ impl XshippingApiState {
     ) -> Self {
         self.self_host_key_fingerprints
             .extend(self_host_key_fingerprints);
-        self.self_ips
-            .extend(self_ips.into_iter().map(canonical_ip));
+        self.self_ips.extend(self_ips.into_iter().map(canonical_ip));
+        self
+    }
+
+    pub fn with_self_tls_cert_guard(mut self, self_tls_cert_sha256: BTreeSet<String>) -> Self {
+        self.self_tls_cert_sha256.extend(self_tls_cert_sha256);
         self
     }
 
@@ -406,6 +420,10 @@ impl XshippingApiState {
         self.self_host_key_fingerprints.iter().cloned().collect()
     }
 
+    fn self_tls_cert_sha256_vec(&self) -> Vec<String> {
+        self.self_tls_cert_sha256.iter().cloned().collect()
+    }
+
     pub fn xqueued_health(&self) -> XqueuedHealthHandle {
         self.xqueued_health.clone()
     }
@@ -427,8 +445,7 @@ impl XshippingApiState {
     fn is_heavy_data_route(method: &Method, path: &str) -> bool {
         path == "/internal/v1/xshipping/outbound/push"
             || path == "/internal/v1/xshipping/outbound/pull-ack"
-            || (*method == Method::GET
-                && path.starts_with("/internal/v1/xshipping/inbound/files/"))
+            || (*method == Method::GET && path.starts_with("/internal/v1/xshipping/inbound/files/"))
     }
 
     fn try_acquire_env_slot_for_path(
@@ -479,10 +496,7 @@ impl XshippingApiState {
         );
         let key = sha256_bytes(key_str.as_bytes());
         let sem = {
-            let mut guard = self
-                .account_sems
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.account_sems.lock().unwrap_or_else(|p| p.into_inner());
             if guard.len() > 1024 {
                 let cap = self.max_concurrency_per_account;
                 guard.retain(|_, s| Arc::strong_count(s) > 1 || s.available_permits() < cap);
@@ -579,8 +593,7 @@ impl XshippingApiState {
                 .await
                 {
                     Ok(Ok(addrs)) => {
-                        let resolved: Vec<IpAddr> =
-                            addrs.map(|sa| canonical_ip(sa.ip())).collect();
+                        let resolved: Vec<IpAddr> = addrs.map(|sa| canonical_ip(sa.ip())).collect();
                         if resolved.is_empty() {
                             return Err((
                                 "SANDBOX_POLICY_UNVERIFIED",
@@ -845,7 +858,8 @@ async fn xshipping_pre_body_admission(
         );
     }
 
-    let Some(env_permit) = state.try_acquire_env_slot_for_path(runtime_env, req.method(), &path) else {
+    let Some(env_permit) = state.try_acquire_env_slot_for_path(runtime_env, req.method(), &path)
+    else {
         return build_retryable_503(
             &path,
             version,
@@ -1154,16 +1168,24 @@ where
     let opt = Option::<OneOrMany>::deserialize(deserializer)?;
     Ok(match opt {
         None => Vec::new(),
-        Some(OneOrMany::Many(v)) => v
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        Some(OneOrMany::One(s)) => s
-            .split(['\n', ','])
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect(),
+        Some(OneOrMany::Many(v)) => v.into_iter().map(|s| s.trim().to_string()).collect(),
+        Some(OneOrMany::One(s)) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                let items: Vec<String> = s
+                    .split(['\n', ','])
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if items.is_empty() {
+                    // Preserve non-empty blank/comma-only input so validation rejects it Fail-Closed (400)
+                    vec![String::new()]
+                } else {
+                    items
+                }
+            }
+        }
     })
 }
 
@@ -1312,7 +1334,10 @@ fn validate_inbound_key(raw: &str) -> std::result::Result<String, &'static str> 
 
 pub fn normalize_etag(raw: &str) -> String {
     let s = raw.trim();
-    let s = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")).unwrap_or(s);
+    let s = s
+        .strip_prefix("W/")
+        .or_else(|| s.strip_prefix("w/"))
+        .unwrap_or(s);
     s.trim_matches('"').trim().to_string()
 }
 
@@ -1812,21 +1837,25 @@ async fn handle_outbound_push(
                     .into_response();
             }
             let cpu_wait = rem_cpu.min(state.cpu_sem_timeout);
-            let cpu_permit =
-                match tokio::time::timeout(cpu_wait, state.cpu_sem.clone().acquire_owned()).await {
-                    Ok(Ok(p)) => p,
-                    Ok(Err(_)) => {
-                        return build_retryable_handler_503(
-                            true,
-                            "CPU_POOL_CLOSED",
-                            "cpu_pool_closed",
-                            "gateway shutting down",
-                            t0,
-                        );
-                    }
-                    Err(_) => {
-                        if remaining_budget(deadline).is_zero() {
-                            return (
+            let cpu_permit = match tokio::time::timeout(
+                cpu_wait,
+                state.cpu_sem.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    return build_retryable_handler_503(
+                        true,
+                        "CPU_POOL_CLOSED",
+                        "cpu_pool_closed",
+                        "gateway shutting down",
+                        t0,
+                    );
+                }
+                Err(_) => {
+                    if remaining_budget(deadline).is_zero() {
+                        return (
                                 StatusCode::OK,
                                 Json(OutboundPushReply::err(
                                     "before_rename",
@@ -1841,16 +1870,16 @@ async fn handle_outbound_push(
                                 )),
                             )
                                 .into_response();
-                        }
-                        return build_retryable_handler_503(
-                            true,
-                            "CPU_POOL_BUSY",
-                            "cpu_pool_busy",
-                            "gateway CPU pool busy; safe to retry",
-                            t0,
-                        );
                     }
-                };
+                    return build_retryable_handler_503(
+                        true,
+                        "CPU_POOL_BUSY",
+                        "cpu_pool_busy",
+                        "gateway CPU pool busy; safe to retry",
+                        t0,
+                    );
+                }
+            };
             let rem_decomp = remaining_budget(deadline);
             if rem_decomp.is_zero() {
                 drop(cpu_permit);
@@ -2128,10 +2157,9 @@ async fn handle_outbound_push(
         )
             .into_response();
     }
-    if let Err((code, msg)) = state.check_self_loop_policy(
-        &resolved_target_addrs,
-        meta.host_key_sha256.as_deref(),
-    ) {
+    if let Err((code, msg)) =
+        state.check_self_loop_policy(&resolved_target_addrs, meta.host_key_sha256.as_deref())
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPushReply::err(
@@ -2153,13 +2181,7 @@ async fn handle_outbound_push(
     {
         Ok(Ok(())) => {}
         Ok(Err((code, msg))) if code == "SANDBOX_POLICY_UNVERIFIED" => {
-            return build_retryable_handler_503(
-                true,
-                code,
-                "sandbox_policy_unverified",
-                &msg,
-                t0,
-            );
+            return build_retryable_handler_503(true, code, "sandbox_policy_unverified", &msg, t0);
         }
         Ok(Err((code, msg))) => {
             return (
@@ -2217,6 +2239,7 @@ async fn handle_outbound_push(
         resolved_target_addrs: Some(resolved_target_addrs),
         host_key_sha256: meta.host_key_sha256.clone().unwrap_or_default(),
         forbidden_self_fingerprints: state.self_host_key_fingerprints_vec(),
+        forbidden_self_tls_cert_sha256: state.self_tls_cert_sha256_vec(),
         ftps_implicit: meta.ftps_implicit,
         tls_max_version: meta.tls_max_version.clone(),
         username: meta.username.clone(),
@@ -2246,9 +2269,7 @@ async fn handle_outbound_push(
     let uncertain_flag = entered_uncertain_phase.clone();
     let fut = async move {
         match proto {
-            "sftp" => {
-                xshipping_push_sftp(&creds, &opts, &plain_bytes, t0, uncertain_flag).await
-            }
+            "sftp" => xshipping_push_sftp(&creds, &opts, &plain_bytes, t0, uncertain_flag).await,
             "ftps" => {
                 xshipping_push_ftp(&creds, true, &opts, &plain_bytes, t0, uncertain_flag).await
             }
@@ -2416,7 +2437,10 @@ async fn handle_outbound_pull_ack(
             StatusCode::OK,
             Json(OutboundPullAckReply::err(
                 "OUTBOUND_SESSION_TIMEOUT",
-                format!("pull-ack exceeded {}ms timeout before DNS", hard_timeout.as_millis()),
+                format!(
+                    "pull-ack exceeded {}ms timeout before DNS",
+                    hard_timeout.as_millis()
+                ),
             )),
         )
             .into_response();
@@ -2455,15 +2479,17 @@ async fn handle_outbound_pull_ack(
             StatusCode::OK,
             Json(OutboundPullAckReply::err(
                 "OUTBOUND_SESSION_TIMEOUT",
-                format!("pull-ack exceeded {}ms timeout before sandbox check", hard_timeout.as_millis()),
+                format!(
+                    "pull-ack exceeded {}ms timeout before sandbox check",
+                    hard_timeout.as_millis()
+                ),
             )),
         )
             .into_response();
     }
-    if let Err((code, msg)) = state.check_self_loop_policy(
-        &resolved_target_addrs,
-        req.host_key_sha256.as_deref(),
-    ) {
+    if let Err((code, msg)) =
+        state.check_self_loop_policy(&resolved_target_addrs, req.host_key_sha256.as_deref())
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(OutboundPullAckReply::err(code, msg)),
@@ -2525,6 +2551,7 @@ async fn handle_outbound_pull_ack(
         resolved_target_addrs: Some(resolved_target_addrs),
         host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
         forbidden_self_fingerprints: state.self_host_key_fingerprints_vec(),
+        forbidden_self_tls_cert_sha256: state.self_tls_cert_sha256_vec(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
         username: req.username.clone(),
@@ -2746,10 +2773,9 @@ async fn handle_outbound_ack_remote(
             )
                 .into_response();
         }
-        if let Err((code, msg)) = state.check_self_loop_policy(
-            &addrs,
-            req.host_key_sha256.as_deref(),
-        ) {
+        if let Err((code, msg)) =
+            state.check_self_loop_policy(&addrs, req.host_key_sha256.as_deref())
+        {
             return (
                 StatusCode::FORBIDDEN,
                 Json(OutboundAckRemoteReply::err(code, msg)),
@@ -2813,6 +2839,7 @@ async fn handle_outbound_ack_remote(
         resolved_target_addrs,
         host_key_sha256: req.host_key_sha256.clone().unwrap_or_default(),
         forbidden_self_fingerprints: state.self_host_key_fingerprints_vec(),
+        forbidden_self_tls_cert_sha256: state.self_tls_cert_sha256_vec(),
         ftps_implicit: req.ftps_implicit,
         tls_max_version: req.tls_max_version.clone(),
         username: req.username.clone(),
@@ -2924,20 +2951,42 @@ async fn handle_upsert_inbound_account(
         }
     }
 
+    const MAX_INBOUND_IP_WHITELIST_ENTRIES: usize = 64;
+    if req.ip_whitelist.len() > MAX_INBOUND_IP_WHITELIST_ENTRIES {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_IP_WHITELIST",
+            format!("ip_whitelist exceeds maximum {MAX_INBOUND_IP_WHITELIST_ENTRIES} entries"),
+        );
+    }
     let mut normalized_ips = Vec::with_capacity(req.ip_whitelist.len());
     for (idx, raw_ip) in req.ip_whitelist.iter().enumerate() {
         let trimmed = raw_ip.trim();
         if trimmed.is_empty() {
-            continue;
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_IP_WHITELIST",
+                format!("ip_whitelist[{idx}] must not be empty (use empty array [] for unrestricted access)"),
+            );
         }
-        if trimmed.parse::<IpNet>().is_err() && trimmed.parse::<IpAddr>().is_err() {
+        if let Ok(net) = trimmed.parse::<IpNet>() {
+            if net.prefix_len() == 0 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_IP_WHITELIST",
+                    format!("ip_whitelist[{idx}] wildcard /0 CIDR is forbidden (use empty array [] if unrestricted)"),
+                );
+            }
+            normalized_ips.push(net.to_string());
+        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            normalized_ips.push(canonical_ip(ip).to_string());
+        } else {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_IP_WHITELIST",
                 format!("ip_whitelist[{idx}] is not a valid IP address or CIDR"),
             );
         }
-        normalized_ips.push(trimmed.to_string());
     }
 
     let password_hash = if req.clear_password {
@@ -3113,7 +3162,11 @@ async fn handle_inbound_get_file(
     let meta = match state.op.stat(&s3_key).await {
         Ok(m) => m,
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-            return json_error(StatusCode::NOT_FOUND, "FILE_NOT_FOUND", "inbound file not found");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "inbound file not found",
+            );
         }
         Err(e) => {
             return json_error(
@@ -3184,8 +3237,11 @@ async fn handle_inbound_get_file(
     }
 
     // Reserve working-set RAM (raw object + bounded decompression output if applicable) BEFORE `op.read()`
-    let working_set_bytes =
-        raw_len.saturating_add(if needs_cpu_decompress { max_plain_bytes } else { 0 });
+    let working_set_bytes = raw_len.saturating_add(if needs_cpu_decompress {
+        max_plain_bytes
+    } else {
+        0
+    });
     let Some(mem_guard) = state.try_reserve_memory(working_set_bytes) else {
         return build_retryable_handler_503(
             false,
@@ -3200,7 +3256,11 @@ async fn handle_inbound_get_file(
     let raw_bytes = match state.op.read(&s3_key).await {
         Ok(buf) => buf.to_bytes(),
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-            return json_error(StatusCode::NOT_FOUND, "FILE_NOT_FOUND", "inbound file not found");
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "inbound file not found",
+            );
         }
         Err(e) => {
             return json_error(
@@ -3211,8 +3271,8 @@ async fn handle_inbound_get_file(
         }
     };
 
-    let etag_hdr = meta_etag
-        .unwrap_or_else(|| format!("sha256-{}", hex::encode(Sha256::digest(&raw_bytes))));
+    let etag_hdr =
+        meta_etag.unwrap_or_else(|| format!("sha256-{}", hex::encode(Sha256::digest(&raw_bytes))));
 
     if raw_bytes.len() > MAX_INBOUND_RAW_READ_BYTES {
         let mut resp = json_error(
@@ -3242,11 +3302,8 @@ async fn handle_inbound_get_file(
     }
 
     let cpu_permit = if needs_cpu_decompress {
-        match tokio::time::timeout(
-            state.cpu_sem_timeout,
-            state.cpu_sem.clone().acquire_owned(),
-        )
-        .await
+        match tokio::time::timeout(state.cpu_sem_timeout, state.cpu_sem.clone().acquire_owned())
+            .await
         {
             Ok(Ok(p)) => Some(p),
             Ok(Err(_)) => {
@@ -3285,10 +3342,7 @@ async fn handle_inbound_get_file(
             let mut resp = json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "ACK_PLAINTEXT_TOO_LARGE",
-                format!(
-                    "decompressed ACK exceeds {} byte limit",
-                    max_plain_bytes
-                ),
+                format!("decompressed ACK exceeds {} byte limit", max_plain_bytes),
             );
             if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
                 resp.headers_mut().insert(ETAG, v);
@@ -3296,11 +3350,7 @@ async fn handle_inbound_get_file(
             return resp;
         }
         Err(DecompressError::InvalidArchive(msg)) => {
-            let mut resp = json_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "DECOMPRESS_FAILED",
-                msg,
-            );
+            let mut resp = json_error(StatusCode::UNPROCESSABLE_ENTITY, "DECOMPRESS_FAILED", msg);
             if let Ok(v) = HeaderValue::from_str(&etag_hdr) {
                 resp.headers_mut().insert(ETAG, v);
             }
@@ -3407,8 +3457,14 @@ async fn move_inbound_with_etag_cas(
             .into_response());
     }
 
-    let dest_key =
-        archive_or_quarantine_s3_key(runtime_env, api_env, binding_id, dest_dir, &actual_etag, key);
+    let dest_key = archive_or_quarantine_s3_key(
+        runtime_env,
+        api_env,
+        binding_id,
+        dest_dir,
+        &actual_etag,
+        key,
+    );
     if let Err(e) = state.op.copy(&src_key, &dest_key).await {
         if e.kind() == opendal::ErrorKind::NotFound {
             return Err(json_error(
@@ -3466,24 +3522,28 @@ async fn move_inbound_with_etag_cas(
             )
         }
     })?;
-    let post_etag =
-        resolve_object_etag(&state.op, &src_key, post_meta.content_length(), post_meta.etag())
-            .await
-            .map_err(|e| {
-                if e.kind() == opendal::ErrorKind::NotFound {
-                    json_error(
-                        StatusCode::NOT_FOUND,
-                        "FILE_NOT_FOUND",
-                        "inbound file not found",
-                    )
-                } else {
-                    json_error(
-                        StatusCode::BAD_GATEWAY,
-                        "STORAGE_ERROR",
-                        format!("failed to re-check ETag: {e}"),
-                    )
-                }
-            })?;
+    let post_etag = resolve_object_etag(
+        &state.op,
+        &src_key,
+        post_meta.content_length(),
+        post_meta.etag(),
+    )
+    .await
+    .map_err(|e| {
+        if e.kind() == opendal::ErrorKind::NotFound {
+            json_error(
+                StatusCode::NOT_FOUND,
+                "FILE_NOT_FOUND",
+                "inbound file not found",
+            )
+        } else {
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "STORAGE_ERROR",
+                format!("failed to re-check ETag: {e}"),
+            )
+        }
+    })?;
     if post_etag != expected_norm {
         return Err((
             StatusCode::CONFLICT,
@@ -3623,7 +3683,12 @@ async fn handle_inbound_stale_files(
 ) -> Response {
     let runtime_env = ctx.runtime_env;
 
-    let api_envs: Vec<&'static str> = match query.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let api_envs: Vec<&'static str> = match query
+        .env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => match validate_api_env(raw) {
             Ok(e) => vec![e],
             Err(msg) => return json_error(StatusCode::BAD_REQUEST, "INVALID_API_ENV", msg),
@@ -3632,44 +3697,86 @@ async fn handle_inbound_stale_files(
         None => vec!["live", "test"],
     };
 
+    const STALE_FILES_SOFT_DEADLINE: Duration = Duration::from_secs(6);
+    const MAX_SCANNED_PER_BINDING: usize = 500;
+    let scan_deadline = Instant::now() + STALE_FILES_SOFT_DEADLINE;
     let limit = query.limit.clamp(1, 500);
     let min_age_secs = query.min_age_secs;
     let now_secs = Utc::now().timestamp();
     let mut files = Vec::new();
+    let mut partial = false;
+    let mut failed_bindings: usize = 0;
 
     // Walk non-recursively down `xshipping/{runtime_env}/{api_env}/` -> `{binding_id}/`
     // and list each `{binding_id}/inbox/` concurrently (bounded=8) using inline ListObjectsV2 metadata
-    // (eliminating N+1 cross-ocean `stat()` calls), then round-robin across bindings to prevent HoL starvation.
+    // under a 6s internal soft deadline (< Xshipping's 10s client timeout) and per-binding scan cap,
+    // gracefully preserving healthy bindings if any single binding errors or times out.
     for api_env in api_envs {
-        if files.len() >= limit {
+        if files.len() >= limit || Instant::now() >= scan_deadline {
+            if Instant::now() >= scan_deadline && files.len() < limit {
+                partial = true;
+            }
             break;
         }
         let env_prefix = format!("xshipping/{}/{api_env}/", runtime_env.as_str());
-        let mut binding_lister = match state.op.lister_with(&env_prefix).await {
-            Ok(l) => l,
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
-            Err(e) => {
+        let env_list_budget = scan_deadline.saturating_duration_since(Instant::now());
+        let mut binding_lister = match tokio::time::timeout(
+            env_list_budget,
+            state.op.lister_with(&env_prefix),
+        )
+        .await
+        {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) if e.kind() == opendal::ErrorKind::NotFound => continue,
+            Ok(Err(e)) => {
+                if !files.is_empty() {
+                    tracing::warn!(api_env, error = %e, "stale-files top-level list failed after partial results; returning partial");
+                    partial = true;
+                    failed_bindings += 1;
+                    break;
+                }
                 return json_error(
                     StatusCode::BAD_GATEWAY,
                     "STORAGE_LIST_FAILED",
                     format!("failed to list inbound bindings: {e}"),
                 );
             }
+            Err(_) => {
+                partial = true;
+                break;
+            }
         };
 
         let mut binding_ids: BTreeSet<String> = BTreeSet::new();
-        while let Some(entry) = match binding_lister.try_next().await {
-            Ok(v) => v,
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => None,
-            Err(e) => {
-                return json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "STORAGE_LIST_FAILED",
-                    format!("error reading binding listing: {e}"),
-                );
+        loop {
+            let rem = scan_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                partial = true;
+                break;
             }
-        } {
-            let p = entry.path();
+            let next_entry = match tokio::time::timeout(rem, binding_lister.try_next()).await {
+                Ok(Ok(Some(v))) => v,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) if e.kind() == opendal::ErrorKind::NotFound => break,
+                Ok(Err(e)) => {
+                    if !files.is_empty() || !binding_ids.is_empty() {
+                        tracing::warn!(api_env, error = %e, "stale-files binding iteration failed; proceeding with partial bindings");
+                        partial = true;
+                        failed_bindings += 1;
+                        break;
+                    }
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "STORAGE_LIST_FAILED",
+                        format!("error reading binding listing: {e}"),
+                    );
+                }
+                Err(_) => {
+                    partial = true;
+                    break;
+                }
+            };
+            let p = next_entry.path();
             let Some(rel) = p.strip_prefix(&env_prefix) else {
                 continue;
             };
@@ -3685,19 +3792,37 @@ async fn handle_inbound_stale_files(
         }
 
         let remaining = limit - files.len();
-        let per_binding_cap = remaining;
+        let binding_count = binding_ids.len();
+        let per_binding_cap = if binding_count <= 2 {
+            remaining
+        } else {
+            remaining
+                .div_ceil(binding_count)
+                .saturating_mul(2)
+                .max(4)
+                .min(remaining)
+                .min(64)
+        };
         let op = state.op.clone();
         let env_prefix_arc = Arc::new(env_prefix);
-        let results: Vec<std::result::Result<(String, VecDeque<StaleInboundFile>), String>> =
-            futures::stream::iter(binding_ids.into_iter().map(|binding_id| {
-                let op = op.clone();
-                let env_prefix = env_prefix_arc.clone();
-                async move {
+        let results: Vec<(
+            String,
+            std::result::Result<(VecDeque<StaleInboundFile>, bool), String>,
+        )> = futures::stream::iter(binding_ids.into_iter().map(|binding_id| {
+            let op = op.clone();
+            let env_prefix = env_prefix_arc.clone();
+            async move {
+                let rem = scan_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return (binding_id, Err("soft_deadline_exceeded".to_string()));
+                }
+                let scan_fut = async {
                     let inbox_prefix = format!("{env_prefix}{binding_id}/inbox/");
-                    let mut inbox_lister = match op.lister_with(&inbox_prefix).recursive(true).await {
+                    let mut inbox_lister = match op.lister_with(&inbox_prefix).recursive(true).await
+                    {
                         Ok(l) => l,
                         Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-                            return Ok((binding_id, VecDeque::new()));
+                            return Ok((VecDeque::new(), false));
                         }
                         Err(e) => {
                             return Err(format!("failed to list stale inbound files: {e}"));
@@ -3705,7 +3830,13 @@ async fn handle_inbound_stale_files(
                     };
 
                     let mut queue = VecDeque::new();
+                    let mut scanned = 0usize;
+                    let mut hit_scan_cap = false;
                     while queue.len() < per_binding_cap {
+                        if scanned >= MAX_SCANNED_PER_BINDING {
+                            hit_scan_cap = true;
+                            break;
+                        }
                         let entry = match inbox_lister.try_next().await {
                             Ok(Some(e)) => e,
                             Ok(None) => break,
@@ -3714,6 +3845,7 @@ async fn handle_inbound_stale_files(
                                 return Err(format!("error reading inbound listing: {e}"));
                             }
                         };
+                        scanned += 1;
 
                         let path = entry.path();
                         if path.ends_with('/') {
@@ -3768,22 +3900,39 @@ async fn handle_inbound_stale_files(
                             age_secs,
                         });
                     }
-                    Ok((binding_id, queue))
+                    Ok((queue, hit_scan_cap))
+                };
+                match tokio::time::timeout(rem, scan_fut).await {
+                    Ok(res) => (binding_id, res),
+                    Err(_) => (binding_id, Err("soft_deadline_exceeded".to_string())),
                 }
-            }))
-            .buffer_unordered(8)
-            .collect()
-            .await;
+            }
+        }))
+        .buffer_unordered(8)
+        .collect()
+        .await;
 
         let mut per_binding: BTreeMap<String, VecDeque<StaleInboundFile>> = BTreeMap::new();
-        for res in results {
+        for (bid, res) in results {
             match res {
-                Ok((bid, q)) if !q.is_empty() => {
-                    per_binding.insert(bid, q);
+                Ok((q, hit_cap)) => {
+                    if hit_cap {
+                        partial = true;
+                    }
+                    if !q.is_empty() {
+                        per_binding.insert(bid, q);
+                    }
                 }
-                Ok(_) => {}
                 Err(msg) => {
-                    return json_error(StatusCode::BAD_GATEWAY, "STORAGE_LIST_FAILED", msg);
+                    partial = true;
+                    failed_bindings += 1;
+                    tracing::warn!(
+                        runtime_env = runtime_env.as_str(),
+                        api_env,
+                        binding_id = %bid,
+                        error = %msg,
+                        "stale-files binding scan failed or timed out; preserving healthy bindings"
+                    );
                 }
             }
         }
@@ -3814,6 +3963,8 @@ async fn handle_inbound_stale_files(
         Json(serde_json::json!({
             "ok": true,
             "files": files,
+            "partial": partial,
+            "failed_bindings": failed_bindings,
         })),
     )
         .into_response()
@@ -3830,7 +3981,9 @@ mod tests {
         let op = Operator::new(opendal::services::Memory::default()).unwrap();
         let db = XsqldClient::new("http://127.0.0.1:1", "k", None).unwrap();
         let auth = AuthService::new(db.clone());
-        Ok(Arc::new(XshippingApiState::from_config(&cfg, db, auth, op)?))
+        Ok(Arc::new(XshippingApiState::from_config(
+            &cfg, db, auth, op,
+        )?))
     }
 
     fn base_cfg() -> XshippingConfig {
@@ -3910,15 +4063,22 @@ mod tests {
 
         // Plaintext FTP rejected unless in server-side env allowlist
         assert_eq!(
-            state.check_outbound_protocol("ftp", "prod.carrier.com", 21).unwrap_err().0,
+            state
+                .check_outbound_protocol("ftp", "prod.carrier.com", 21)
+                .unwrap_err()
+                .0,
             "PLAINTEXT_FTP_FORBIDDEN"
         );
         assert_eq!(
-            state.check_outbound_protocol("ftp", "legacy.carrier.test", 21).unwrap(),
+            state
+                .check_outbound_protocol("ftp", "legacy.carrier.test", 21)
+                .unwrap(),
             "ftp"
         );
         assert_eq!(
-            state.check_outbound_protocol("ftps", "prod.carrier.com", 21).unwrap(),
+            state
+                .check_outbound_protocol("ftps", "prod.carrier.com", 21)
+                .unwrap(),
             "ftps"
         );
     }
@@ -4046,7 +4206,10 @@ mod tests {
             .read("xshipping/staging/test/bind_yodel/inbox/ack_001.xml")
             .await
             .unwrap();
-        assert_eq!(still_there.to_bytes().as_ref(), b"<ack>V2_NEW_CONTENT</ack>");
+        assert_eq!(
+            still_there.to_bytes().as_ref(),
+            b"<ack>V2_NEW_CONTENT</ack>"
+        );
 
         // 3. Re-read v2 ETag and ACK succeeds -> moved to archive/{YYYYMMDD}/{etag_short}_ack_001.xml
         let res_v2 = app
@@ -4090,9 +4253,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ack_ok.status(), StatusCode::OK);
-        let ack_body: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(ack_ok.into_body(), 65536).await.unwrap())
-                .unwrap();
+        let ack_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ack_ok.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let archive_key = ack_body["archive_key"].as_str().unwrap();
         assert!(archive_key.starts_with("xshipping/staging/test/bind_yodel/archive/"));
         assert!(state
@@ -4344,7 +4510,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_inbound_get_bomb_returns_413_corrupt_returns_422_and_null_host_key_deserializes() {
+    async fn test_inbound_get_bomb_returns_413_corrupt_returns_422_and_null_host_key_deserializes()
+    {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write;
@@ -4451,12 +4618,13 @@ mod tests {
         }))
         .unwrap();
         assert!(upsert_clear.clear_password);
-        let upsert_default: UpsertInboundAccountRequest = serde_json::from_value(serde_json::json!({
-            "env": "test",
-            "username": "xs_stg_yodel",
-            "fencing_revision": 2
-        }))
-        .unwrap();
+        let upsert_default: UpsertInboundAccountRequest =
+            serde_json::from_value(serde_json::json!({
+                "env": "test",
+                "username": "xs_stg_yodel",
+                "fencing_revision": 2
+            }))
+            .unwrap();
         assert!(!upsert_default.clear_password);
     }
 
@@ -4952,7 +5120,10 @@ mod tests {
         let gz_bytes = enc.finish().unwrap();
         state
             .op
-            .write("xshipping/staging/test/bind_yodel/inbox/ack.xml.gz", gz_bytes)
+            .write(
+                "xshipping/staging/test/bind_yodel/inbox/ack.xml.gz",
+                gz_bytes,
+            )
             .await
             .unwrap();
 
@@ -5166,13 +5337,17 @@ mod tests {
         frame.extend_from_slice(b"abc");
 
         let mut hdrs = HeaderMap::new();
-        hdrs.insert("x-sg-delivery-format", HeaderValue::from_static("framed-v1"));
+        hdrs.insert(
+            "x-sg-delivery-format",
+            HeaderValue::from_static("framed-v1"),
+        );
         // Simulate t0 aged 4 seconds into a 5s timeout -> remaining 1s < MIN_OUTBOUND_TRANSFER_BUDGET (3s)
         let ctx = XshippingAdmissionContext {
             runtime_env: RuntimeEnv::Staging,
             t0: Instant::now() - Duration::from_secs(4),
         };
-        let resp = handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
+        let resp =
+            handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let j: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
@@ -5297,12 +5472,16 @@ mod tests {
         frame.extend_from_slice(b"abc");
 
         let mut hdrs = HeaderMap::new();
-        hdrs.insert("x-sg-delivery-format", HeaderValue::from_static("framed-v1"));
+        hdrs.insert(
+            "x-sg-delivery-format",
+            HeaderValue::from_static("framed-v1"),
+        );
         let ctx = XshippingAdmissionContext {
             runtime_env: RuntimeEnv::Staging,
             t0: Instant::now(),
         };
-        let resp = handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
+        let resp =
+            handle_outbound_push(State(state), Extension(ctx), hdrs, Body::from(frame)).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "5");
     }
@@ -5355,10 +5534,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
-        )
-        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+                .unwrap();
         let files = body["files"].as_array().unwrap();
         assert_eq!(files.len(), 3);
         assert!(files.iter().all(|f| f["env"] == "live"));
@@ -5427,11 +5605,17 @@ mod tests {
         let peer_v4: SocketAddr = "198.51.100.10:22".parse().unwrap();
 
         assert_eq!(
-            state.check_self_loop_policy(&[self_v4], None).unwrap_err().0,
+            state
+                .check_self_loop_policy(&[self_v4], None)
+                .unwrap_err()
+                .0,
             "SELF_LOOP_FORBIDDEN"
         );
         assert_eq!(
-            state.check_self_loop_policy(&[self_v6], None).unwrap_err().0,
+            state
+                .check_self_loop_policy(&[self_v6], None)
+                .unwrap_err()
+                .0,
             "SELF_LOOP_FORBIDDEN"
         );
         // Own host key fingerprint rejected (case-insensitive prefix + optional trailing '=')
@@ -5454,33 +5638,41 @@ mod tests {
     #[tokio::test]
     async fn test_upsert_inbound_account_rejects_invalid_ip_whitelist() {
         let state = test_state_with_cfg(base_cfg()).unwrap();
-        let router = build_xshipping_router(state);
-        let payload = serde_json::json!({
-            "env": "test",
-            "username": "xs_stg_badip01",
-            "fencing_revision": 1,
-            "enabled": true,
-            "ssh_public_keys": [],
-            "ip_whitelist": ["1.2.3.4/32", "not-a-valid-ip"]
-        });
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/internal/v1/xshipping/inbound/accounts/bind_ip_check")
-                    .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                    .unwrap(),
+        for bad_list in [
+            serde_json::json!(["1.2.3.4/32", "not-a-valid-ip"]),
+            serde_json::json!([""]),
+            serde_json::json!(["   "]),
+            serde_json::json!(["0.0.0.0/0"]),
+            serde_json::json!(["::/0"]),
+        ] {
+            let router = build_xshipping_router(state.clone());
+            let payload = serde_json::json!({
+                "env": "test",
+                "username": "xs_stg_badip01",
+                "fencing_revision": 1,
+                "enabled": true,
+                "ssh_public_keys": [],
+                "ip_whitelist": bad_list
+            });
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri("/internal/v1/xshipping/inbound/accounts/bind_ip_check")
+                        .header(AUTHORIZATION, "Bearer stg_token_aaaaaaaaaaaaaaaa")
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
             )
-            .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
-        )
-        .unwrap();
-        assert_eq!(body["error_code"], "INVALID_IP_WHITELIST");
+            assert_eq!(body["error_code"], "INVALID_IP_WHITELIST");
+        }
     }
 
     #[tokio::test]

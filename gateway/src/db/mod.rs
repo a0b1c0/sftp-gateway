@@ -581,7 +581,10 @@ impl XsqldClient {
 
             let results = match tx_res {
                 Ok(r) => r,
-                Err(e) if e.to_string().contains("UNIQUE constraint failed: users.username") => {
+                Err(e)
+                    if e.to_string()
+                        .contains("UNIQUE constraint failed: users.username") =>
+                {
                     return Ok(UpsertManagedUserOutcome::UsernameConflict);
                 }
                 Err(e) => return Err(e),
@@ -671,7 +674,10 @@ impl XsqldClient {
 
             match tx_res {
                 Ok(_) => {}
-                Err(e) if e.to_string().contains("UNIQUE constraint failed: users.username") => {
+                Err(e)
+                    if e.to_string()
+                        .contains("UNIQUE constraint failed: users.username") =>
+                {
                     return Ok(UpsertManagedUserOutcome::UsernameConflict);
                 }
                 Err(e) => return Err(e),
@@ -748,7 +754,11 @@ impl XsqldClient {
                 "UPDATE delivery_jobs
                  SET status = 'pending', next_retry_at = ?, updated_at = ?
                  WHERE status = 'running' AND updated_at < ?",
-                vec![HranaArg::int(now), HranaArg::int(now), HranaArg::int(cutoff)],
+                vec![
+                    HranaArg::int(now),
+                    HranaArg::int(now),
+                    HranaArg::int(cutoff),
+                ],
                 true,
             )
             .await?;
@@ -880,11 +890,7 @@ impl XsqldClient {
         }))
     }
 
-    pub async fn mark_job_success(
-        &self,
-        job_id: &str,
-        expected_updated_at: i64,
-    ) -> Result<bool> {
+    pub async fn mark_job_success(&self, job_id: &str, expected_updated_at: i64) -> Result<bool> {
         let now = Utc::now().timestamp_millis().max(expected_updated_at + 1);
         let (_, affected) = self
             .query(
@@ -1292,11 +1298,9 @@ pub fn decrypt_aes256gcm_scoped(
                 )
             })?
     } else {
-        cipher
-            .decrypt(nonce, ct_bytes.as_ref())
-            .map_err(|_| {
-                anyhow!("AES-256-GCM decryption failed (wrong APP_MASTER_KEY or corrupted data)")
-            })?
+        cipher.decrypt(nonce, ct_bytes.as_ref()).map_err(|_| {
+            anyhow!("AES-256-GCM decryption failed (wrong APP_MASTER_KEY or corrupted data)")
+        })?
     };
     String::from_utf8(pt).context("decrypted secret is not valid UTF-8")
 }
@@ -1307,8 +1311,7 @@ mod tests {
     use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
 
-    const TEST_KEY_HEX: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn encrypt_v2(plaintext: &str, key_hex: &str, aad: &str, pad_b64: bool) -> String {
         let key_bytes = hex::decode(key_hex).unwrap();
@@ -1400,13 +1403,10 @@ mod tests {
         )
         .is_err());
         // Wrong app_secrets key must fail
-        assert!(decrypt_aes256gcm_scoped(
-            &app_ct,
-            TEST_KEY_HEX,
-            "app_secrets:admin_auth",
-            true
-        )
-        .is_err());
+        assert!(
+            decrypt_aes256gcm_scoped(&app_ct, TEST_KEY_HEX, "app_secrets:admin_auth", true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1426,13 +1426,9 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        let pt = decrypt_aes256gcm_scoped(
-            &legacy_ct,
-            TEST_KEY_HEX,
-            "app_secrets:s3_credentials",
-            true,
-        )
-        .unwrap();
+        let pt =
+            decrypt_aes256gcm_scoped(&legacy_ct, TEST_KEY_HEX, "app_secrets:s3_credentials", true)
+                .unwrap();
         assert_eq!(pt, "legacy-secret-value");
     }
 
@@ -1694,15 +1690,25 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(out, UpsertManagedUserOutcome::Upserted { fencing_revision: 6, .. }));
+        assert!(matches!(
+            out,
+            UpsertManagedUserOutcome::Upserted {
+                fencing_revision: 6,
+                ..
+            }
+        ));
         {
             let pipes = recorded_pipelines.lock().unwrap();
             let tx = pipes.last().unwrap();
             assert_eq!(tx.len(), 6);
             assert_eq!(tx[0], "BEGIN IMMEDIATE");
             assert!(tx[1].contains("password_hash = NULL"));
-            assert!(tx[2].contains("DELETE FROM path_rules") && tx[2].contains("fencing_revision = ?"));
-            assert!(tx[3].contains("INSERT INTO path_rules") && tx[3].contains("fencing_revision = ?"));
+            assert!(
+                tx[2].contains("DELETE FROM path_rules") && tx[2].contains("fencing_revision = ?")
+            );
+            assert!(
+                tx[3].contains("INSERT INTO path_rules") && tx[3].contains("fencing_revision = ?")
+            );
             assert_eq!(tx[5], "COMMIT");
         }
 

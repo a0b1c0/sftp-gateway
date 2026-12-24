@@ -239,8 +239,14 @@ mod tests {
 
     #[test]
     fn test_normalize_prevents_traversal() {
-        assert_eq!(normalize_virtual_path("/inbox/../../etc/passwd"), "/etc/passwd");
-        assert_eq!(normalize_virtual_path("///inbox//./sub/file.csv"), "/inbox/sub/file.csv");
+        assert_eq!(
+            normalize_virtual_path("/inbox/../../etc/passwd"),
+            "/etc/passwd"
+        );
+        assert_eq!(
+            normalize_virtual_path("///inbox//./sub/file.csv"),
+            "/inbox/sub/file.csv"
+        );
         assert_eq!(normalize_virtual_path(".."), "/");
     }
 
@@ -318,8 +324,15 @@ mod tests {
 
     #[test]
     fn test_rejects_invalid_s3_prefix() {
-        for bad_prefix in ["", "   ", "/", "///", "..", "partners/../other", "partners\\a\\inbox"]
-        {
+        for bad_prefix in [
+            "",
+            "   ",
+            "/",
+            "///",
+            "..",
+            "partners/../other",
+            "partners\\a\\inbox",
+        ] {
             let mut user = sample_user();
             user.path_rules = vec![PathRule {
                 virtual_path: "/inbox".into(),
@@ -427,6 +440,9 @@ mod tests {
                 .collect(),
         }];
         let resolved = resolve_path(&managed_user, "/ack.xml", Permission::Write).unwrap();
-        assert_eq!(resolved.s3_key, "xshipping/staging/test/bind_1/inbox/ack.xml");
+        assert_eq!(
+            resolved.s3_key,
+            "xshipping/staging/test/bind_1/inbox/ack.xml"
+        );
     }
 }

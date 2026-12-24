@@ -2,9 +2,7 @@ use crate::auth::acl::{normalize_virtual_path, resolve_path, virtual_mount_child
 use crate::auth::{check_active_session_policy, AuthService};
 use crate::config::SftpConfig;
 use crate::db::models::{Permission, Protocol, UserAccount};
-use crate::storage::vfs::{
-    VfsError, VfsMetadata, VirtualFs, MAX_XSHIPPING_INBOUND_FILE_BYTES,
-};
+use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs, MAX_XSHIPPING_INBOUND_FILE_BYTES};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey};
@@ -707,11 +705,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let user = self.active_user()?;
-        let entries = self
-            .vfs
-            .list_dir(&user, &path)
-            .await
-            .map_err(map_vfs_err)?;
+        let entries = self.vfs.list_dir(&user, &path).await.map_err(map_vfs_err)?;
         let handle = self.alloc_handle(OpenHandle::Dir {
             virtual_path: normalize_virtual_path(&path),
             entries,
@@ -1094,10 +1088,7 @@ impl russh_sftp::server::Handler for SftpSessionHandler {
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let user = self.active_user()?;
-        self.vfs
-            .mkdir(&user, &path)
-            .await
-            .map_err(map_vfs_err)?;
+        self.vfs.mkdir(&user, &path).await.map_err(map_vfs_err)?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -1187,10 +1178,16 @@ mod tests {
 
         let g1 = limiter.try_acquire(ip_a).expect("1st from ip_a");
         let g2 = limiter.try_acquire(ip_a).expect("2nd from ip_a");
-        assert!(limiter.try_acquire(ip_a).is_none(), "3rd from ip_a hits per-IP cap");
+        assert!(
+            limiter.try_acquire(ip_a).is_none(),
+            "3rd from ip_a hits per-IP cap"
+        );
 
         let g3 = limiter.try_acquire(ip_b).expect("1st from ip_b");
-        assert!(limiter.try_acquire(ip_b).is_none(), "4th total hits global cap");
+        assert!(
+            limiter.try_acquire(ip_b).is_none(),
+            "4th total hits global cap"
+        );
 
         drop(g1);
         let g4 = limiter.try_acquire(ip_b).expect("slot freed after drop");
@@ -1228,7 +1225,9 @@ mod tests {
         let op = Operator::new(opendal::services::Memory::default()).unwrap();
         // Store a 3 MiB object (> READ_AHEAD_CHUNK_SIZE of 2 MiB)
         let payload = vec![b'Z'; 3 * 1024 * 1024];
-        op.write("partners/a/outbox/big.bin", payload).await.unwrap();
+        op.write("partners/a/outbox/big.bin", payload)
+            .await
+            .unwrap();
 
         let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
         let auth = AuthService::new(db.clone());
@@ -1269,7 +1268,12 @@ mod tests {
         );
 
         let open_res = handler
-            .open(1, "/outbox/big.bin".into(), OpenFlags::READ, FileAttributes::default())
+            .open(
+                1,
+                "/outbox/big.bin".into(),
+                OpenFlags::READ,
+                FileAttributes::default(),
+            )
             .await
             .unwrap();
         let read_res = handler
@@ -1278,7 +1282,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(read_res.data.len(), MAX_SFTP_READ_LEN as usize);
-        if let Some(OpenHandle::Reader { buf, buf_permit, .. }) = handler.handles.get(&open_res.handle) {
+        if let Some(OpenHandle::Reader {
+            buf, buf_permit, ..
+        }) = handler.handles.get(&open_res.handle)
+        {
             assert_eq!(buf.len(), READ_AHEAD_CHUNK_SIZE as usize);
             assert!(buf_permit.is_some());
         } else {
@@ -1319,7 +1326,9 @@ mod tests {
     async fn test_sftp_read_ahead_budget_exhaustion_falls_back_unbuffered_and_releases_on_close() {
         let op = Operator::new(opendal::services::Memory::default()).unwrap();
         let payload = vec![b'R'; 1024 * 1024]; // 1 MiB
-        op.write("partners/a/outbox/sample.bin", payload).await.unwrap();
+        op.write("partners/a/outbox/sample.bin", payload)
+            .await
+            .unwrap();
 
         let db = XsqldClient::new("http://127.0.0.1:1", "test-key", None).unwrap();
         let auth = AuthService::new(db.clone());
@@ -1359,24 +1368,46 @@ mod tests {
         );
 
         let h1 = handler
-            .open(1, "/outbox/sample.bin".into(), OpenFlags::READ, FileAttributes::default())
+            .open(
+                1,
+                "/outbox/sample.bin".into(),
+                OpenFlags::READ,
+                FileAttributes::default(),
+            )
             .await
             .unwrap();
         let h2 = handler
-            .open(2, "/outbox/sample.bin".into(), OpenFlags::READ, FileAttributes::default())
+            .open(
+                2,
+                "/outbox/sample.bin".into(),
+                OpenFlags::READ,
+                FileAttributes::default(),
+            )
             .await
             .unwrap();
 
         // First handle consumes the full 512 KiB read-ahead budget
-        let r1 = handler.read(3, h1.handle.clone(), 0, 64 * 1024).await.unwrap();
+        let r1 = handler
+            .read(3, h1.handle.clone(), 0, 64 * 1024)
+            .await
+            .unwrap();
         assert_eq!(r1.data.len(), 64 * 1024);
         assert_eq!(budget.available_permits(), 0);
 
         // Second handle must still succeed via unbuffered fallback without retaining a cached buffer
-        let r2 = handler.read(4, h2.handle.clone(), 0, 128 * 1024).await.unwrap();
+        let r2 = handler
+            .read(4, h2.handle.clone(), 0, 128 * 1024)
+            .await
+            .unwrap();
         assert_eq!(r2.data.len(), 128 * 1024);
-        if let Some(OpenHandle::Reader { buf, buf_permit, .. }) = handler.handles.get(&h2.handle) {
-            assert!(buf.is_empty(), "exhausted budget fallback must not cache buffer");
+        if let Some(OpenHandle::Reader {
+            buf, buf_permit, ..
+        }) = handler.handles.get(&h2.handle)
+        {
+            assert!(
+                buf.is_empty(),
+                "exhausted budget fallback must not cache buffer"
+            );
             assert!(buf_permit.is_none());
         } else {
             panic!("expected Reader handle for h2");
@@ -1388,7 +1419,10 @@ mod tests {
             budget.available_permits(),
             READ_AHEAD_CHUNK_SIZE as usize / READ_AHEAD_BUDGET_UNIT_BYTES
         );
-        let r2_next = handler.read(6, h2.handle.clone(), 128 * 1024, 64 * 1024).await.unwrap();
+        let r2_next = handler
+            .read(6, h2.handle.clone(), 128 * 1024, 64 * 1024)
+            .await
+            .unwrap();
         assert_eq!(r2_next.data.len(), 64 * 1024);
         assert_eq!(budget.available_permits(), 0);
         handler.close(7, h2.handle).await.unwrap();
@@ -1414,7 +1448,11 @@ mod tests {
             path_rules: vec![PathRule {
                 virtual_path: "/".into(),
                 s3_prefix: "xshipping/staging/test/bind_1/inbox/".into(),
-                permissions: HashSet::from([Permission::List, Permission::Write, Permission::Rename]),
+                permissions: HashSet::from([
+                    Permission::List,
+                    Permission::Write,
+                    Permission::Rename,
+                ]),
             }],
             managed_by: "xshipping".into(),
             managed_env: Some("staging".into()),
@@ -1425,7 +1463,8 @@ mod tests {
 
         let vfs = VirtualFs::new(op.clone(), db, Arc::new(Notify::new()));
         let active_subsystems = Arc::new(AtomicUsize::new(0));
-        let permit = SubsystemPermit::try_acquire(&active_subsystems, MAX_CHANNELS_PER_SESSION).unwrap();
+        let permit =
+            SubsystemPermit::try_acquire(&active_subsystems, MAX_CHANNELS_PER_SESSION).unwrap();
         let mut handler = SftpSessionHandler::new(
             auth,
             "xs_stg_yodel".into(),

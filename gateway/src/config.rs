@@ -279,7 +279,10 @@ impl std::fmt::Debug for XshippingConfig {
             .field("memory_budget_mib", &self.memory_budget_mib)
             .field("graceful_shutdown_secs", &self.graceful_shutdown_secs)
             .field("xqueued_staging_url", &self.xqueued_staging_url)
-            .field("xqueued_staging_token", &redact(&self.xqueued_staging_token))
+            .field(
+                "xqueued_staging_token",
+                &redact(&self.xqueued_staging_token),
+            )
             .field("xqueued_prod_url", &self.xqueued_prod_url)
             .field("xqueued_prod_token", &redact(&self.xqueued_prod_token))
             .field("xqueued_inbound_queue", &self.xqueued_inbound_queue)
@@ -574,7 +577,10 @@ impl AppConfig {
         }
 
         anyhow::ensure!(!cfg.xsqld.db_url.is_empty(), "xsqld.db_url is required");
-        anyhow::ensure!(!cfg.xsqld.api_key.is_empty(), "xsqld.api_key / XSQLD_KEY is required");
+        anyhow::ensure!(
+            !cfg.xsqld.api_key.is_empty(),
+            "xsqld.api_key / XSQLD_KEY is required"
+        );
 
         Ok(cfg)
     }

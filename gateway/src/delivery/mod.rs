@@ -95,12 +95,7 @@ pub async fn run_delivery_worker(
     }
 }
 
-async fn process_job(
-    db: XsqldClient,
-    op: Operator,
-    policy: Arc<OutboundPolicy>,
-    job: DeliveryJob,
-) {
+async fn process_job(db: XsqldClient, op: Operator, policy: Arc<OutboundPolicy>, job: DeliveryJob) {
     let lease_ts = Arc::new(AtomicI64::new(job.lease_updated_at));
     let lease_lost = Arc::new(Notify::new());
     let lease_lost_flag = Arc::new(AtomicBool::new(false));

@@ -3,7 +3,6 @@ use crate::db::models::{DeliveryTarget, Protocol};
 use crate::delivery::archive::{
     maybe_decompress_by_filename_with_permit, DecompressError, MAX_DECOMPRESSED_BYTES,
 };
-use crate::server::xshipping_api::{GlobalMemoryBudget, MemoryBudgetGuard};
 use crate::delivery::net_guard::{
     is_safe_remote_filename, resolve_and_validate_strict_ssrf, resolve_and_validate_target,
     select_pinned_addr, validate_remote_path_segment_list, OutboundPolicy,
@@ -17,6 +16,7 @@ use crate::delivery::xshipping_types::{
     OutboundPushReply, PulledAckFile, RemoteAckCandidate, SeenRemoteFile,
     MAX_PULL_ACK_RESPONSE_BYTES, XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
+use crate::server::xshipping_api::{GlobalMemoryBudget, MemoryBudgetGuard};
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
@@ -50,31 +50,104 @@ pub fn preferred_ftp_mode_for_addr(addr: SocketAddr) -> Mode {
     }
 }
 
+#[derive(Debug)]
+struct SelfLoopGuardingCertVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    forbidden_cert_sha256: Vec<String>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for SelfLoopGuardingCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if !self.forbidden_cert_sha256.is_empty() {
+            let fp = hex::encode(Sha256::digest(end_entity.as_ref()));
+            if self
+                .forbidden_cert_sha256
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&fp))
+            {
+                return Err(rustls::Error::General(
+                    "SELF_LOOP_FORBIDDEN: outbound FTPS certificate matches gateway's own TLS certificate"
+                        .to_string(),
+                ));
+            }
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 pub fn build_ftps_tls_config(tls_max_version: Option<&str>) -> Result<Arc<ClientConfig>> {
+    build_ftps_tls_config_with_self_guard(tls_max_version, &[])
+}
+
+pub fn build_ftps_tls_config_with_self_guard(
+    tls_max_version: Option<&str>,
+    forbidden_self_tls_cert_sha256: &[String],
+) -> Result<Arc<ClientConfig>> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = match tls_max_version.map(str::trim).filter(|s| !s.is_empty()) {
-        Some("1.2") => ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-        Some("1.3") | None => ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
+    let root_store = Arc::new(root_store);
+    let builder = match tls_max_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("1.2") => ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12]),
+        Some("1.3") | None => ClientConfig::builder(),
         Some(other) => {
             return Err(anyhow!(
                 "unsupported tls_max_version '{other}'; allowed values are '1.2' or '1.3'"
             ));
         }
     };
+    let cfg = if forbidden_self_tls_cert_sha256.is_empty() {
+        builder
+            .with_root_certificates((*root_store).clone())
+            .with_no_client_auth()
+    } else {
+        let webpki = rustls::client::WebPkiServerVerifier::builder(root_store)
+            .build()
+            .map_err(|e| anyhow!("build WebPkiServerVerifier failed: {e}"))?;
+        let verifier = Arc::new(SelfLoopGuardingCertVerifier {
+            inner: webpki,
+            forbidden_cert_sha256: forbidden_self_tls_cert_sha256.to_vec(),
+        });
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    };
     Ok(Arc::new(cfg))
 }
 
 pub fn is_size_unsupported_error(err: &FtpError) -> bool {
     match err {
-        FtpError::UnexpectedResponse(resp) => matches!(
-            resp.status.code(),
-            500 | 502 | 550
-        ),
+        FtpError::UnexpectedResponse(resp) => matches!(resp.status.code(), 500 | 502 | 550),
         _ => false,
     }
 }
@@ -276,7 +349,9 @@ pub async fn push_ftp<R: AsyncRead + Unpin>(
             let _ = timeout(OP_TIMEOUT, ftp.rm(remote_filename)).await;
             timeout(OP_TIMEOUT, ftp.rename(tmp_name.as_str(), remote_filename))
                 .await
-                .with_context(|| format!("FTP rename timed out for {tmp_name} -> {remote_filename}"))?
+                .with_context(|| {
+                    format!("FTP rename timed out for {tmp_name} -> {remote_filename}")
+                })?
                 .with_context(|| format!("FTP rename {tmp_name} -> {remote_filename} failed"))?;
             Ok(())
         }
@@ -527,8 +602,11 @@ async fn open_xshipping_ftp_session(
         .trim_end_matches(']');
 
     let mut ftp = if use_tls && creds.ftps_implicit {
-        let tls_cfg = build_ftps_tls_config(creds.tls_max_version.as_deref())
-            .map_err(|e| (false, "FTPS_TLS_CONFIG_INVALID", e.to_string()))?;
+        let tls_cfg = build_ftps_tls_config_with_self_guard(
+            creds.tls_max_version.as_deref(),
+            &creds.forbidden_self_tls_cert_sha256,
+        )
+        .map_err(|e| (false, "FTPS_TLS_CONFIG_INVALID", e.to_string()))?;
         let connector = AsyncRustlsConnector::from(TlsConnector::from(tls_cfg));
         let tcp = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, TcpStream::connect(addr))
             .await
@@ -542,7 +620,13 @@ async fn open_xshipping_ftp_session(
                     ),
                 )
             })?
-            .map_err(|e| (true, "TCP_CONNECT_FAILED", format!("TCP connect failed: {e}")))?;
+            .map_err(|e| {
+                (
+                    true,
+                    "TCP_CONNECT_FAILED",
+                    format!("TCP connect failed: {e}"),
+                )
+            })?;
         timeout(
             XSHIPPING_CONNECT_STEP_TIMEOUT,
             AsyncRustlsFtpStream::connect_secure_implicit_with_stream(tcp, connector, sni_host),
@@ -559,11 +643,21 @@ async fn open_xshipping_ftp_session(
             )
         })?
         .map_err(|e| {
-            (
-                true,
-                "FTPS_IMPLICIT_HANDSHAKE_FAILED",
-                format!("FTPS implicit TLS handshake failed: {e}"),
-            )
+            let msg = e.to_string();
+            if msg.contains("SELF_LOOP_FORBIDDEN") {
+                (
+                    false,
+                    "SELF_LOOP_FORBIDDEN",
+                    "refusing outbound FTPS connection matching gateway's own TLS certificate"
+                        .to_string(),
+                )
+            } else {
+                (
+                    true,
+                    "FTPS_IMPLICIT_HANDSHAKE_FAILED",
+                    format!("FTPS implicit TLS handshake failed: {msg}"),
+                )
+            }
         })?
     } else {
         let tcp = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, TcpStream::connect(addr))
@@ -578,7 +672,13 @@ async fn open_xshipping_ftp_session(
                     ),
                 )
             })?
-            .map_err(|e| (true, "TCP_CONNECT_FAILED", format!("TCP connect failed: {e}")))?;
+            .map_err(|e| {
+                (
+                    true,
+                    "TCP_CONNECT_FAILED",
+                    format!("TCP connect failed: {e}"),
+                )
+            })?;
         let stream = timeout(
             XSHIPPING_CONNECT_STEP_TIMEOUT,
             AsyncRustlsFtpStream::connect_with_stream(tcp),
@@ -594,10 +694,19 @@ async fn open_xshipping_ftp_session(
                 ),
             )
         })?
-        .map_err(|e| (true, "FTP_CONNECT_FAILED", format!("FTP connect failed: {e}")))?;
+        .map_err(|e| {
+            (
+                true,
+                "FTP_CONNECT_FAILED",
+                format!("FTP connect failed: {e}"),
+            )
+        })?;
         if use_tls {
-            let tls_cfg = build_ftps_tls_config(creds.tls_max_version.as_deref())
-                .map_err(|e| (false, "FTPS_TLS_CONFIG_INVALID", e.to_string()))?;
+            let tls_cfg = build_ftps_tls_config_with_self_guard(
+                creds.tls_max_version.as_deref(),
+                &creds.forbidden_self_tls_cert_sha256,
+            )
+            .map_err(|e| (false, "FTPS_TLS_CONFIG_INVALID", e.to_string()))?;
             let connector = AsyncRustlsConnector::from(TlsConnector::from(tls_cfg));
             timeout(
                 XSHIPPING_CONNECT_STEP_TIMEOUT,
@@ -615,11 +724,21 @@ async fn open_xshipping_ftp_session(
                 )
             })?
             .map_err(|e| {
-                (
-                    true,
-                    "FTPS_HANDSHAKE_FAILED",
-                    format!("FTPS explicit TLS handshake failed: {e}"),
-                )
+                let msg = e.to_string();
+                if msg.contains("SELF_LOOP_FORBIDDEN") {
+                    (
+                        false,
+                        "SELF_LOOP_FORBIDDEN",
+                        "refusing outbound FTPS connection matching gateway's own TLS certificate"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        true,
+                        "FTPS_HANDSHAKE_FAILED",
+                        format!("FTPS explicit TLS handshake failed: {msg}"),
+                    )
+                }
             })?
         } else {
             stream
@@ -672,7 +791,10 @@ async fn open_xshipping_ftp_session(
     Ok(ftp)
 }
 
-async fn ensure_ftp_dir(ftp: &mut AsyncRustlsFtpStream, dir: &str) -> std::result::Result<(), String> {
+async fn ensure_ftp_dir(
+    ftp: &mut AsyncRustlsFtpStream,
+    dir: &str,
+) -> std::result::Result<(), String> {
     if dir == "/" {
         ftp.cwd("/")
             .await
@@ -699,7 +821,16 @@ pub async fn ftp_split_rename(
     from: &str,
     to: &str,
     entered_uncertain_phase: Option<&AtomicBool>,
-) -> std::result::Result<(), (&'static str, bool, Option<&'static str>, &'static str, String)> {
+) -> std::result::Result<
+    (),
+    (
+        &'static str,
+        bool,
+        Option<&'static str>,
+        &'static str,
+        String,
+    ),
+> {
     if let Err(e) = ftp
         .custom_command(format!("RNFR {from}"), &[Status::RequestFilePending])
         .await
@@ -954,7 +1085,12 @@ pub async fn xshipping_pull_ack_ftp(
     let mut mem_guards: Vec<MemoryBudgetGuard> = Vec::new();
     let dir = match validate_manifest_remote_dir(remote_dir) {
         Ok(d) => d,
-        Err(msg) => return (OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg), mem_guards),
+        Err(msg) => {
+            return (
+                OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg),
+                mem_guards,
+            )
+        }
     };
 
     let mut ftp = match open_xshipping_ftp_session(creds, use_tls).await {
@@ -964,14 +1100,20 @@ pub async fn xshipping_pull_ack_ftp(
 
     if let Err(e) = ftp.cwd(&dir).await {
         quit_ftp_bounded(&mut ftp).await;
-        return (OutboundPullAckReply::err("FTP_CWD_FAILED", e.to_string()), mem_guards);
+        return (
+            OutboundPullAckReply::err("FTP_CWD_FAILED", e.to_string()),
+            mem_guards,
+        );
     }
 
     let names = match ftp.nlst(None).await {
         Ok(n) => n,
         Err(e) => {
             quit_ftp_bounded(&mut ftp).await;
-            return (OutboundPullAckReply::err("FTP_NLST_FAILED", e.to_string()), mem_guards);
+            return (
+                OutboundPullAckReply::err("FTP_NLST_FAILED", e.to_string()),
+                mem_guards,
+            );
         }
     };
 
@@ -1001,9 +1143,7 @@ pub async fn xshipping_pull_ack_ftp(
                 dt.month() as u32,
                 dt.day() as u32,
             )
-            .and_then(|d| {
-                d.and_hms_opt(dt.hour() as u32, dt.minute() as u32, dt.second() as u32)
-            })
+            .and_then(|d| d.and_hms_opt(dt.hour() as u32, dt.minute() as u32, dt.second() as u32))
             .map(|ndt| ndt.and_utc().timestamp_millis())
             .unwrap_or(0),
             Err(_) => 0,
@@ -1075,13 +1215,35 @@ pub async fn xshipping_pull_ack_ftp(
             {
                 break;
             }
+            let Some(resp_guard) = memory_budget.try_reserve(item_bytes) else {
+                if files.is_empty() {
+                    quit_ftp_bounded(&mut ftp).await;
+                    return (
+                        OutboundPullAckReply::err(
+                            "GATEWAY_OVERLOADED",
+                            "sftp-gateway memory budget exhausted encoding FTP pull-ack response; safe to retry",
+                        ),
+                        mem_guards,
+                    );
+                }
+                break;
+            };
+            mem_guards.push(resp_guard);
             cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
             files.push(item);
             continue;
         }
 
-        let file_work_reserve = (size as usize).min(download_cap).max(4096);
-        let Some(_dl_mem_guard) = memory_budget.try_reserve(file_work_reserve) else {
+        let decomp_work = if is_archive {
+            max_file_bytes.min(MAX_DECOMPRESSED_BYTES)
+        } else {
+            0
+        };
+        let file_work_reserve = (size as usize)
+            .min(download_cap)
+            .saturating_add(decomp_work)
+            .max(4096);
+        let Some(dl_mem_guard) = memory_budget.try_reserve(file_work_reserve) else {
             if files.is_empty() {
                 quit_ftp_bounded(&mut ftp).await;
                 return (
@@ -1123,12 +1285,15 @@ pub async fn xshipping_pull_ack_ftp(
                 }
             }
         }
-        let finish_err = if exceeded_download_cap {
-            // Do not await full RETR completion on an oversized stream; drop and stop reusing this control channel.
+        let finish_err = if exceeded_download_cap || io_error {
+            // Do not await full RETR completion on an oversized or broken stream; drop and stop reusing this control channel.
             drop(stream);
             false
         } else {
-            stream.finish().await.is_err()
+            match timeout(Duration::from_secs(3), stream.finish()).await {
+                Ok(Ok(())) => false,
+                Ok(Err(_)) | Err(_) => true,
+            }
         };
         if io_error || (!exceeded_download_cap && finish_err) {
             tracing::warn!(
@@ -1248,6 +1413,10 @@ pub async fn xshipping_pull_ack_ftp(
                 },
             }
         };
+
+        // Release download/decompress working-set guard before reserving final serialized response
+        // bytes so large plaintext files are never double-charged against `GlobalMemoryBudget`.
+        drop(dl_mem_guard);
 
         let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
         if !files.is_empty()
@@ -1433,6 +1602,7 @@ mod tests {
             resolved_target_addrs: None,
             host_key_sha256: String::new(),
             forbidden_self_fingerprints: Vec::new(),
+            forbidden_self_tls_cert_sha256: Vec::new(),
             ftps_implicit: false,
             tls_max_version: None,
             username: "u".into(),
@@ -1452,12 +1622,23 @@ mod tests {
             attempt_no: 1,
         };
         let uncertain = Arc::new(AtomicBool::new(false));
-        let reply = xshipping_push_ftp(&creds, true, &opts, b"hi", Instant::now(), uncertain.clone()).await;
+        let reply = xshipping_push_ftp(
+            &creds,
+            true,
+            &opts,
+            b"hi",
+            Instant::now(),
+            uncertain.clone(),
+        )
+        .await;
         assert!(!reply.ok);
         assert!(!uncertain.load(Ordering::Acquire));
         assert_eq!(reply.phase, "before_rename");
         assert!(!reply.retryable);
-        assert_eq!(reply.error_code.as_deref(), Some("PROXY_UNSUPPORTED_FOR_FTPS"));
+        assert_eq!(
+            reply.error_code.as_deref(),
+            Some("PROXY_UNSUPPORTED_FOR_FTPS")
+        );
     }
 
     #[tokio::test]
@@ -1476,7 +1657,9 @@ mod tests {
             }
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut ftp = AsyncRustlsFtpStream::connect_with_stream(tcp).await.unwrap();
+        let mut ftp = AsyncRustlsFtpStream::connect_with_stream(tcp)
+            .await
+            .unwrap();
         let uncertain1 = AtomicBool::new(false);
         let err = ftp_split_rename(&mut ftp, ".tmp", "final.txt", Some(&uncertain1))
             .await
@@ -1505,7 +1688,9 @@ mod tests {
             }
         });
         let tcp2 = TcpStream::connect(addr2).await.unwrap();
-        let mut ftp2 = AsyncRustlsFtpStream::connect_with_stream(tcp2).await.unwrap();
+        let mut ftp2 = AsyncRustlsFtpStream::connect_with_stream(tcp2)
+            .await
+            .unwrap();
         let uncertain2 = AtomicBool::new(false);
         let err2 = ftp_split_rename(&mut ftp2, ".tmp", "final.txt", Some(&uncertain2))
             .await
@@ -1573,5 +1758,27 @@ mod tests {
             Status::FileUnavailable,
             b"550 Permission denied.\r\n"
         )));
+    }
+
+    #[test]
+    fn test_ftps_self_cert_verifier_blocks_own_certificate() {
+        use rustls::client::danger::ServerCertVerifier as _;
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("webpki");
+        let fake_der = b"synthetic-self-ftps-cert-der";
+        let fp = hex::encode(Sha256::digest(fake_der));
+        let verifier = SelfLoopGuardingCertVerifier {
+            inner: webpki,
+            forbidden_cert_sha256: vec![fp],
+        };
+        let cert = rustls::pki_types::CertificateDer::from(fake_der.as_slice());
+        let sname = rustls::pki_types::ServerName::try_from("sftp.example.com").unwrap();
+        let err = verifier
+            .verify_server_cert(&cert, &[], &sname, &[], rustls::pki_types::UnixTime::now())
+            .unwrap_err();
+        assert!(err.to_string().contains("SELF_LOOP_FORBIDDEN"));
     }
 }

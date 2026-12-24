@@ -24,7 +24,10 @@ impl std::fmt::Display for DecompressError {
 
 impl std::error::Error for DecompressError {}
 
-pub fn decompress_gzip_bounded(input: &[u8], max_bytes: usize) -> std::result::Result<Vec<u8>, DecompressError> {
+pub fn decompress_gzip_bounded(
+    input: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, DecompressError> {
     let cap = max_bytes.min(MAX_DECOMPRESSED_BYTES);
     let decoder = MultiGzDecoder::new(input);
     let mut limited = decoder.take((cap as u64).saturating_add(1));
@@ -77,7 +80,10 @@ pub fn decompress_zip_first_file_bounded(
         if base.is_empty() || base.starts_with('.') || name.starts_with("__MACOSX/") {
             continue;
         }
-        if base == "." || base == ".." || base.contains('\\') || base.chars().any(|c| c.is_control())
+        if base == "."
+            || base == ".."
+            || base.contains('\\')
+            || base.chars().any(|c| c.is_control())
         {
             return Err(DecompressError::InvalidArchive(
                 "zip entry basename is unsafe".to_string(),

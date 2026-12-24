@@ -37,19 +37,23 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config.toml".to_string());
     let mut cfg = AppConfig::load(&cfg_path)?;
-    let master_key = std::env::var("APP_MASTER_KEY").ok().filter(|s| !s.trim().is_empty());
+    let master_key = std::env::var("APP_MASTER_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     let db = XsqldClient::new(&cfg.xsqld.db_url, &cfg.xsqld.api_key, master_key.clone())?;
 
     // Load encrypted S3 credentials from XSQLD into memory if not provided via env/config
     if cfg.s3.access_key_id.is_empty() || cfg.s3.secret_access_key.is_empty() {
-        let mk = master_key
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("S3 credentials missing and APP_MASTER_KEY env is not set"))?;
+        let mk = master_key.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("S3 credentials missing and APP_MASTER_KEY env is not set")
+        })?;
         let secret_json = db
             .get_encrypted_secret("s3_credentials", mk)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("encrypted secret 's3_credentials' not found in XSQLD"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("encrypted secret 's3_credentials' not found in XSQLD")
+            })?;
         let s3_creds: serde_json::Value = serde_json::from_str(&secret_json)?;
         if let Some(v) = s3_creds.get("endpoint").and_then(|v| v.as_str()) {
             if !v.is_empty() {
@@ -95,7 +99,11 @@ async fn main() -> Result<()> {
                 if let Some(b) = v.get("sftp_enabled").and_then(|x| x.as_bool()) {
                     cfg.sftp.enabled = b;
                 }
-                if let Some(p) = v.get("sftp_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                if let Some(p) = v
+                    .get("sftp_port")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|x| u16::try_from(x).ok())
+                {
                     if p > 0 {
                         cfg.sftp.listen_addr = replace_addr_port(&cfg.sftp.listen_addr, p);
                     }
@@ -103,21 +111,33 @@ async fn main() -> Result<()> {
                 if let Some(b) = v.get("ftp_enabled").and_then(|x| x.as_bool()) {
                     cfg.ftp.enabled = b;
                 }
-                if let Some(p) = v.get("ftp_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                if let Some(p) = v
+                    .get("ftp_port")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|x| u16::try_from(x).ok())
+                {
                     if p > 0 {
                         cfg.ftp.listen_addr = replace_addr_port(&cfg.ftp.listen_addr, p);
                     }
                 }
                 if let (Some(ps), Some(pe)) = (
-                    v.get("pasv_start").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()),
-                    v.get("pasv_end").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()),
+                    v.get("pasv_start")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|x| u16::try_from(x).ok()),
+                    v.get("pasv_end")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|x| u16::try_from(x).ok()),
                 ) {
                     if ps >= 1024 && pe >= ps && pe - ps <= 9 {
                         cfg.ftp.passive_port_start = ps;
                         cfg.ftp.passive_port_end = pe;
                     }
                 }
-                if let Some(p) = v.get("reload_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                if let Some(p) = v
+                    .get("reload_port")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|x| u16::try_from(x).ok())
+                {
                     if p != LOCKED_RELOAD_PORT {
                         tracing::warn!(
                             requested = p,
@@ -126,7 +146,8 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
-                cfg.reload.listen_addr = replace_addr_port(&cfg.reload.listen_addr, LOCKED_RELOAD_PORT);
+                cfg.reload.listen_addr =
+                    replace_addr_port(&cfg.reload.listen_addr, LOCKED_RELOAD_PORT);
                 tracing::info!(
                     sftp = %cfg.sftp.listen_addr,
                     sftp_enabled = cfg.sftp.enabled,
@@ -183,14 +204,43 @@ async fn main() -> Result<()> {
     }
     let self_ips = collect_self_ips(&cfg).await;
     if !self_ips.is_empty() {
-        tracing::info!(count = self_ips.len(), "registered self IPs for anti-self-loop guard");
+        tracing::info!(
+            count = self_ips.len(),
+            "registered self IPs for anti-self-loop guard"
+        );
+    }
+    let mut self_tls_cert_sha256 = std::collections::BTreeSet::new();
+    if cfg.ftp.enabled && !cfg.ftp.ftps_cert_path.trim().is_empty() {
+        match std::fs::read_to_string(&cfg.ftp.ftps_cert_path)
+            .ok()
+            .and_then(|pem| server::reload::parse_pem_blocks(&pem).ok())
+            .and_then(|blocks| {
+                blocks
+                    .into_iter()
+                    .find(|(label, _)| label == "CERTIFICATE")
+                    .map(|(_, der)| der)
+            }) {
+            Some(leaf_der) => {
+                use sha2::Digest as _;
+                let fp = hex::encode(sha2::Sha256::digest(&leaf_der));
+                tracing::info!(fingerprint = %fp, "registered self FTPS TLS cert SHA-256 for anti-self-loop guard");
+                self_tls_cert_sha256.insert(fp);
+            }
+            None => {
+                tracing::warn!(
+                    path = %cfg.ftp.ftps_cert_path,
+                    "could not parse leaf certificate from ftps_cert_path for FTPS anti-self-loop guard"
+                );
+            }
+        }
     }
 
     let xshipping_state = Arc::new(
         XshippingApiState::from_config(&cfg.xshipping, db.clone(), auth.clone(), op.clone())?
             .with_ready_flag(startup_ready.clone())
             .with_xqueued_health(xqueued_health)
-            .with_self_guard(self_host_key_fps, self_ips),
+            .with_self_guard(self_host_key_fps, self_ips)
+            .with_self_tls_cert_guard(self_tls_cert_sha256),
     );
     // Wipe plaintext xshipping/xqueued token copies immediately once KeyRing & notifier are built
     cfg.xshipping.zeroize_secrets();
@@ -208,7 +258,12 @@ async fn main() -> Result<()> {
         }
         match auth.reload_from_db().await {
             Ok((users, bans)) => {
-                tracing::info!(users, bans, attempt = attempt + 1, "preloaded users and active IP bans into memory");
+                tracing::info!(
+                    users,
+                    bans,
+                    attempt = attempt + 1,
+                    "preloaded users and active IP bans into memory"
+                );
                 preloaded = true;
                 break;
             }
@@ -219,7 +274,9 @@ async fn main() -> Result<()> {
         }
     }
     if !preloaded {
-        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to preload auth cache from XSQLD")));
+        return Err(
+            last_err.unwrap_or_else(|| anyhow::anyhow!("failed to preload auth cache from XSQLD"))
+        );
     }
 
     let (fatal_tx, mut fatal_rx) = mpsc::channel::<String>(8);
@@ -460,8 +517,9 @@ async fn main() -> Result<()> {
     startup_ready.store(false, Ordering::Release);
     let _ = shutdown_tx.send(true);
 
-    let protocol_wait = (drain_timeout + Duration::from_secs(2))
-        .min(Duration::from_secs(HARD_SHUTDOWN_BUDGET_SECS - XQUEUED_SHUTDOWN_DRAIN_CAP_SECS));
+    let protocol_wait = (drain_timeout + Duration::from_secs(2)).min(Duration::from_secs(
+        HARD_SHUTDOWN_BUDGET_SECS - XQUEUED_SHUTDOWN_DRAIN_CAP_SECS,
+    ));
     drain_servers_on_shutdown(&mut reload_handle, &mut critical_tasks, protocol_wait).await;
 
     let xqueued_wait = hard_shutdown_deadline

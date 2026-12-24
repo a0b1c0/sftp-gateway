@@ -141,10 +141,7 @@ fn classify_ipv4(v4: Ipv4Addr) -> IpClass {
     }
 
     // RFC 1918 private networks
-    if o[0] == 10
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
-    {
+    if o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) {
         return IpClass::Private;
     }
     // RFC 6598 CGNAT shared address space: 100.64.0.0/10
@@ -296,9 +293,10 @@ pub async fn resolve_and_validate_target(
 
     let allowed_nets = parse_allowed_cidrs(&policy.allowed_private_cidrs);
     for addr in &addrs {
-        validate_ip_with_nets(addr.ip(), policy.allow_private_targets, &allowed_nets).with_context(
-            || format!("target {clean_host}:{port} resolved to disallowed address {addr}"),
-        )?;
+        validate_ip_with_nets(addr.ip(), policy.allow_private_targets, &allowed_nets)
+            .with_context(|| {
+                format!("target {clean_host}:{port} resolved to disallowed address {addr}")
+            })?;
     }
 
     Ok(addrs)
@@ -608,11 +606,12 @@ pub async fn connect_via_socks5h_pinned(
 ) -> std::result::Result<(TcpStream, SocketAddr), SsrfConnectError> {
     let connect_req = build_socks5_connect_request(pinned_target)?;
 
-    let (proxy_host, proxy_port) = parse_proxy_host_port(proxy_url).map_err(|m| SsrfConnectError {
-        retryable: false,
-        code: "SSRF_BLOCKED",
-        message: m,
-    })?;
+    let (proxy_host, proxy_port) =
+        parse_proxy_host_port(proxy_url).map_err(|m| SsrfConnectError {
+            retryable: false,
+            code: "SSRF_BLOCKED",
+            message: m,
+        })?;
     let proxy_addrs = resolve_and_validate_strict_ssrf(&proxy_host, proxy_port, "proxy").await?;
     let proxy_addr = select_pinned_addr(&proxy_addrs, "proxy")?;
     let mut stream = TcpStream::connect(proxy_addr)
@@ -787,7 +786,10 @@ mod tests {
             "2001:4860:4860::8888",
         ] {
             let ip: IpAddr = s.parse().unwrap();
-            assert!(validate_ip(ip, &p).is_ok(), "expected public IP {s} to be allowed");
+            assert!(
+                validate_ip(ip, &p).is_ok(),
+                "expected public IP {s} to be allowed"
+            );
         }
     }
 
@@ -928,7 +930,10 @@ mod tests {
             "bad\x1fname.txt",
             "bad\x7fname.txt",
         ] {
-            assert!(!is_safe_remote_filename(bad), "expected '{bad:?}' to be rejected");
+            assert!(
+                !is_safe_remote_filename(bad),
+                "expected '{bad:?}' to be rejected"
+            );
         }
     }
 
@@ -1002,7 +1007,9 @@ mod tests {
             );
         }
         assert!(!is_strict_forbidden_ip("1.1.1.1".parse().unwrap()));
-        assert!(!is_strict_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_strict_forbidden_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
 
         for bad_host in [
             "localhost",

@@ -48,11 +48,11 @@ pub struct IpBanGuard {
 
 pub fn ban_duration_secs_for_strike(strike_level: i64) -> i64 {
     match strike_level {
-        ..=1 => 600,     // 10 minutes
-        2 => 3_600,      // 1 hour
-        3 => 86_400,     // 24 hours
-        4 => 604_800,    // 7 days
-        _ => 2_592_000,  // 30 days cap
+        ..=1 => 600,    // 10 minutes
+        2 => 3_600,     // 1 hour
+        3 => 86_400,    // 24 hours
+        4 => 604_800,   // 7 days
+        _ => 2_592_000, // 30 days cap
     }
 }
 
@@ -310,7 +310,9 @@ mod tests {
         let first_ip = IpAddr::V4(Ipv4Addr::from(0x0A00_0000_u32));
         let now = base_t + (total_distinct as i64) * 10;
         for step in 0..3 {
-            assert!(guard.record_failure_at(first_ip, now + step * 100).is_none());
+            assert!(guard
+                .record_failure_at(first_ip, now + step * 100)
+                .is_none());
         }
         let trig = guard
             .record_failure_at(first_ip, now + 400)

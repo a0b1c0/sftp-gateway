@@ -2,9 +2,7 @@ use crate::auth::acl::{normalize_virtual_path, resolve_path};
 use crate::auth::{check_active_session_policy, AuthService, PasswordAuthOutcome};
 use crate::config::FtpConfig;
 use crate::db::models::{Permission, Protocol, UserAccount};
-use crate::storage::vfs::{
-    VfsError, VfsMetadata, VirtualFs, MAX_XSHIPPING_INBOUND_FILE_BYTES,
-};
+use crate::storage::vfs::{VfsError, VfsMetadata, VirtualFs, MAX_XSHIPPING_INBOUND_FILE_BYTES};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use libunftp::options::{FailedLoginsBlock, FailedLoginsPolicy, FtpsRequired, PassiveHost};
@@ -261,7 +259,9 @@ impl Authenticator for FtpAuthenticator {
                     .lock()
                     .map_err(|_| AuthenticationError::new("pending sessions unavailable"))?;
                 let now = Instant::now();
-                map.retain(|_, s| now.saturating_duration_since(s.created_at) <= PENDING_SESSION_TTL);
+                map.retain(|_, s| {
+                    now.saturating_duration_since(s.created_at) <= PENDING_SESSION_TTL
+                });
                 if map.len() >= MAX_PENDING_SESSIONS {
                     return Err(AuthenticationError::new(
                         "too many pending FTP login sessions",
@@ -798,7 +798,11 @@ mod tests {
         let salt = b"0123456789abcdef";
         let mut hash = [0u8; 32];
         pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, 1_000, &mut hash);
-        format!("pbkdf2_sha256$1000${}${}", B64.encode(salt), B64.encode(hash))
+        format!(
+            "pbkdf2_sha256$1000${}${}",
+            B64.encode(salt),
+            B64.encode(hash)
+        )
     }
 
     fn make_test_user(username: &str, password: &str) -> UserAccount {
@@ -1118,8 +1122,8 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             Duration::from_secs(55),
         )
-            .await
-            .expect_err("ftps_required=true with empty cert/key must fail closed");
+        .await
+        .expect_err("ftps_required=true with empty cert/key must fail closed");
         assert!(
             err.to_string().contains("FTP_FTPS_REQUIRED"),
             "unexpected error: {err}"

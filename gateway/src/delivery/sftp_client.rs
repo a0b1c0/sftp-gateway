@@ -16,11 +16,11 @@ use crate::delivery::xshipping_types::{
     OutboundPushReply, PulledAckFile, RemoteAckCandidate, SeenRemoteFile,
     MAX_PULL_ACK_RESPONSE_BYTES, XSHIPPING_CONNECT_STEP_TIMEOUT,
 };
+use crate::server::xshipping_api::{GlobalMemoryBudget, MemoryBudgetGuard};
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use opendal::Operator;
-use crate::server::xshipping_api::{GlobalMemoryBudget, MemoryBudgetGuard};
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::SftpSession;
@@ -689,8 +689,10 @@ async fn connect_xshipping_sftp_tcp(
 
 async fn open_xshipping_sftp_session(
     creds: &OutboundConnCreds,
-) -> std::result::Result<(russh::client::Handle<ClientHandler>, SftpSession), (bool, &'static str, String)>
-{
+) -> std::result::Result<
+    (russh::client::Handle<ClientHandler>, SftpSession),
+    (bool, &'static str, String),
+> {
     if creds.host_key_sha256.trim().is_empty() {
         return Err((
             false,
@@ -814,19 +816,22 @@ async fn open_xshipping_sftp_session(
         ));
     }
 
-    let channel = timeout(XSHIPPING_CONNECT_STEP_TIMEOUT, handle.channel_open_session())
-        .await
-        .map_err(|_| {
-            (
-                true,
-                "SFTP_CHANNEL_OPEN_TIMEOUT",
-                format!(
-                    "SFTP channel open exceeded {}s timeout",
-                    XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
-                ),
-            )
-        })?
-        .map_err(|e| (true, "SFTP_CHANNEL_OPEN_FAILED", e.to_string()))?;
+    let channel = timeout(
+        XSHIPPING_CONNECT_STEP_TIMEOUT,
+        handle.channel_open_session(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            true,
+            "SFTP_CHANNEL_OPEN_TIMEOUT",
+            format!(
+                "SFTP channel open exceeded {}s timeout",
+                XSHIPPING_CONNECT_STEP_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| (true, "SFTP_CHANNEL_OPEN_FAILED", e.to_string()))?;
     timeout(
         XSHIPPING_CONNECT_STEP_TIMEOUT,
         channel.request_subsystem(true, "sftp"),
@@ -887,9 +892,7 @@ pub async fn xshipping_push_sftp(
             false,
             Some("remote_exists"),
             "REMOTE_FILE_EXISTS",
-            format!(
-                "remote file '{final_path}' already exists and allow_posix_overwrite=false"
-            ),
+            format!("remote file '{final_path}' already exists and allow_posix_overwrite=false"),
             t0,
         );
     }
@@ -1094,7 +1097,12 @@ pub async fn xshipping_pull_ack_sftp(
     let mut mem_guards: Vec<MemoryBudgetGuard> = Vec::new();
     let dir = match validate_manifest_remote_dir(remote_dir) {
         Ok(d) => d,
-        Err(msg) => return (OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg), mem_guards),
+        Err(msg) => {
+            return (
+                OutboundPullAckReply::err("INVALID_REMOTE_DIR", msg),
+                mem_guards,
+            )
+        }
     };
 
     let (handle, sftp) = match open_xshipping_sftp_session(creds).await {
@@ -1106,7 +1114,10 @@ pub async fn xshipping_pull_ack_sftp(
         Ok(e) => e,
         Err(e) => {
             close_sftp_session_bounded(handle, sftp).await;
-            return (OutboundPullAckReply::err("SFTP_READ_DIR_FAILED", e.to_string()), mem_guards);
+            return (
+                OutboundPullAckReply::err("SFTP_READ_DIR_FAILED", e.to_string()),
+                mem_guards,
+            );
         }
     };
 
@@ -1199,14 +1210,36 @@ pub async fn xshipping_pull_ack_sftp(
             {
                 break;
             }
+            let Some(resp_guard) = memory_budget.try_reserve(item_bytes) else {
+                if files.is_empty() {
+                    close_sftp_session_bounded(handle, sftp).await;
+                    return (
+                        OutboundPullAckReply::err(
+                            "GATEWAY_OVERLOADED",
+                            "sftp-gateway memory budget exhausted encoding pull-ack response; safe to retry",
+                        ),
+                        mem_guards,
+                    );
+                }
+                break;
+            };
+            mem_guards.push(resp_guard);
             cumulative_response_bytes = cumulative_response_bytes.saturating_add(item_bytes);
             files.push(item);
             continue;
         }
 
-        // Dynamic working-set reservation per downloaded file (avoids holding 10 MiB on empty dirs).
-        let file_work_reserve = (size as usize).min(download_cap).max(4096);
-        let Some(_dl_mem_guard) = memory_budget.try_reserve(file_work_reserve) else {
+        // Dynamic working-set reservation per downloaded file (raw + decompression output if archive).
+        let decomp_work = if is_archive {
+            max_file_bytes.min(MAX_DECOMPRESSED_BYTES)
+        } else {
+            0
+        };
+        let file_work_reserve = (size as usize)
+            .min(download_cap)
+            .saturating_add(decomp_work)
+            .max(4096);
+        let Some(dl_mem_guard) = memory_budget.try_reserve(file_work_reserve) else {
             if files.is_empty() {
                 close_sftp_session_bounded(handle, sftp).await;
                 return (
@@ -1364,6 +1397,10 @@ pub async fn xshipping_pull_ack_sftp(
                 },
             }
         };
+
+        // Release download/decompress working-set guard before reserving final serialized response
+        // bytes so large plaintext files are never double-charged against `GlobalMemoryBudget`.
+        drop(dl_mem_guard);
 
         let item_bytes = estimate_pulled_ack_entry_json_bytes(&item);
         if !files.is_empty()
@@ -1574,7 +1611,9 @@ mod tests {
                 language_tag: "en".to_string(),
             })
         };
-        assert!(is_sftp_deterministic_open_error(&mk(SftpStatusCode::NoSuchFile)));
+        assert!(is_sftp_deterministic_open_error(&mk(
+            SftpStatusCode::NoSuchFile
+        )));
         assert!(is_sftp_deterministic_open_error(&mk(
             SftpStatusCode::PermissionDenied
         )));

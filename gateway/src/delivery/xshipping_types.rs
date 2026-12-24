@@ -102,6 +102,7 @@ pub struct OutboundConnCreds {
     pub resolved_target_addrs: Option<Vec<SocketAddr>>,
     pub host_key_sha256: String,
     pub forbidden_self_fingerprints: Vec<String>,
+    pub forbidden_self_tls_cert_sha256: Vec<String>,
     pub ftps_implicit: bool,
     pub tls_max_version: Option<String>,
     pub username: String,
@@ -410,7 +411,10 @@ mod tests {
 
     #[test]
     fn test_validate_manifest_filename_and_remote_dir() {
-        assert_eq!(validate_manifest_filename("PAN_2026-01.csv"), Ok("PAN_2026-01.csv"));
+        assert_eq!(
+            validate_manifest_filename("PAN_2026-01.csv"),
+            Ok("PAN_2026-01.csv")
+        );
         assert!(validate_manifest_filename(".hidden").is_err());
         assert!(validate_manifest_filename("../evil").is_err());
         assert!(validate_manifest_filename("a/b.csv").is_err());

@@ -93,12 +93,13 @@ impl AuthService {
 
     #[cfg(test)]
     pub(crate) fn ban_test_ip(&self, ip: IpAddr) {
-        self.ban_guard.sync_from_db(vec![crate::db::models::IpBanRecord {
-            ip: ip.to_string(),
-            fail_count: 5,
-            strike_level: 1,
-            banned_until: -1,
-        }]);
+        self.ban_guard
+            .sync_from_db(vec![crate::db::models::IpBanRecord {
+                ip: ip.to_string(),
+                fail_count: 5,
+                strike_level: 1,
+                banned_until: -1,
+            }]);
     }
 
     pub async fn authenticate_password(
@@ -364,14 +365,23 @@ fn check_common_policy(
         return Err("protocol not allowed");
     }
     if !user.allowed_ips.is_empty() {
-        let Some(ip) = remote_ip else {
+        let Some(raw_ip) = remote_ip else {
             return Err("missing client ip");
         };
+        let ip = crate::delivery::net_guard::canonical_ip(raw_ip);
         let ip_ok = user.allowed_ips.iter().any(|entry| {
-            if let Ok(net) = entry.parse::<IpNet>() {
-                net.contains(&ip)
-            } else if let Ok(exact) = entry.parse::<IpAddr>() {
-                exact == ip
+            let trimmed = entry.trim();
+            if let Ok(net) = trimmed.parse::<IpNet>() {
+                match (net, ip) {
+                    (IpNet::V4(v4_net), IpAddr::V4(v4_ip)) => v4_net.contains(&v4_ip),
+                    (IpNet::V6(v6_net), IpAddr::V6(v6_ip)) => v6_net.contains(&v6_ip),
+                    (IpNet::V6(v6_net), IpAddr::V4(v4_ip)) => {
+                        v6_net.contains(&v4_ip.to_ipv6_mapped())
+                    }
+                    _ => false,
+                }
+            } else if let Ok(exact) = trimmed.parse::<IpAddr>() {
+                crate::delivery::net_guard::canonical_ip(exact) == ip
             } else {
                 false
             }
@@ -389,7 +399,11 @@ pub fn hash_password_pbkdf2(password: &str) -> String {
     let salt: [u8; 16] = rand::random();
     let mut hash = [0u8; 32];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, 100_000, &mut hash);
-    format!("pbkdf2_sha256$100000${}${}", B64.encode(salt), B64.encode(hash))
+    format!(
+        "pbkdf2_sha256$100000${}${}",
+        B64.encode(salt),
+        B64.encode(hash)
+    )
 }
 
 /// Supports both:
@@ -470,7 +484,11 @@ mod tests {
         let salt = b"0123456789abcdef";
         let mut hash = [0u8; 32];
         pbkdf2_hmac::<Sha256>(b"secret-pass", salt, 100_000, &mut hash);
-        let stored = format!("pbkdf2_sha256$100000${}${}", B64.encode(salt), B64.encode(hash));
+        let stored = format!(
+            "pbkdf2_sha256$100000${}${}",
+            B64.encode(salt),
+            B64.encode(hash)
+        );
         assert!(verify_password("secret-pass", &stored));
         assert!(!verify_password("wrong-pass", &stored));
     }
@@ -733,7 +751,12 @@ mod tests {
         auth.password_verify_sem.close();
         for _ in 0..6 {
             let res = auth
-                .authenticate_password_outcome("alice", "correct-pass-123", Protocol::Ftps, Some(ip))
+                .authenticate_password_outcome(
+                    "alice",
+                    "correct-pass-123",
+                    Protocol::Ftps,
+                    Some(ip),
+                )
                 .await;
             assert!(matches!(res, PasswordAuthOutcome::Overloaded));
         }
@@ -741,5 +764,30 @@ mod tests {
             !auth.is_ip_banned(ip),
             "Overloaded password verification must never trigger IP ban"
         );
+    }
+
+    #[test]
+    fn test_allowed_ips_matches_ipv4_mapped_ipv6_clients() {
+        let user = UserAccount {
+            id: "u-v4mapped-1".into(),
+            username: "mapped_user".into(),
+            enabled: true,
+            allowed_protocols: HashSet::from([Protocol::Sftp, Protocol::Ftps]),
+            password_hash: None,
+            ssh_public_keys: vec![],
+            allowed_ips: vec!["203.0.113.0/24".into(), "198.51.100.42".into()],
+            path_rules: vec![],
+            managed_by: "xshipping".into(),
+            managed_env: Some("test".into()),
+            external_binding_id: Some("bind_mapped".into()),
+            fencing_revision: 1,
+        };
+        let mapped_in_cidr: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+        let mapped_exact: IpAddr = "::ffff:198.51.100.42".parse().unwrap();
+        let mapped_outside: IpAddr = "::ffff:192.0.2.9".parse().unwrap();
+
+        assert!(check_common_policy(&user, Protocol::Sftp, Some(mapped_in_cidr)).is_ok());
+        assert!(check_common_policy(&user, Protocol::Ftps, Some(mapped_exact)).is_ok());
+        assert!(check_common_policy(&user, Protocol::Sftp, Some(mapped_outside)).is_err());
     }
 }

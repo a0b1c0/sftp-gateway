@@ -74,7 +74,7 @@ pub fn derive_reload_token(master_key_hex: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn parse_pem_blocks(pem_text: &str) -> Result<Vec<(String, Vec<u8>)>> {
+pub(crate) fn parse_pem_blocks(pem_text: &str) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut current_label: Option<String> = None;
     let mut b64_buf = String::new();
@@ -385,11 +385,7 @@ async fn wait_for_active_conns_drain(active_conns: &AtomicUsize, drained_notify:
     }
 }
 
-fn wrap_short_lived_router(
-    router: Router,
-    overloaded: bool,
-    close_notify: Arc<Notify>,
-) -> Router {
+fn wrap_short_lived_router(router: Router, overloaded: bool, close_notify: Arc<Notify>) -> Router {
     let close_notify_mw = close_notify.clone();
     router
         .layer(Extension(ConnectionOverloaded(overloaded)))
@@ -847,10 +843,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body2: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(res2.into_body(), 65536).await.unwrap(),
-        )
-        .unwrap();
+        let body2: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res2.into_body(), 65536).await.unwrap())
+                .unwrap();
         assert_eq!(body2["error"], "gateway_draining");
 
         // Distinct check: a newly started (non-draining) process with ready=false MUST return service_not_ready
@@ -912,7 +907,11 @@ mod tests {
         overload_unauth_req
             .extensions_mut()
             .insert(ConnectionOverloaded(true));
-        let res_ov_unauth = app_starting.clone().oneshot(overload_unauth_req).await.unwrap();
+        let res_ov_unauth = app_starting
+            .clone()
+            .oneshot(overload_unauth_req)
+            .await
+            .unwrap();
         assert_eq!(res_ov_unauth.status(), StatusCode::NOT_FOUND);
 
         // Short-lived wrapper MUST notify close AND set Connection: close on HTTP/1.1 (never HTTP/2)
@@ -1249,9 +1248,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_stg.status(), StatusCode::OK);
-        let j_stg: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp_stg.into_body(), 8192).await.unwrap())
-                .unwrap();
+        let j_stg: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_stg.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(j_stg["ready"], true);
         assert_eq!(j_stg["runtime_env"], "staging");
         assert_eq!(j_stg["xqueued"]["configured"], true);
@@ -1273,9 +1275,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_prd.status(), StatusCode::OK);
-        let j_prd: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp_prd.into_body(), 8192).await.unwrap())
-                .unwrap();
+        let j_prd: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_prd.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(j_prd["ready"], true);
         assert_eq!(j_prd["runtime_env"], "production");
         assert_eq!(j_prd["xqueued"]["configured"], true);
@@ -1296,7 +1301,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_reload.status(), StatusCode::OK);
         let j_rel: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp_reload.into_body(), 8192).await.unwrap(),
+            &axum::body::to_bytes(resp_reload.into_body(), 8192)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(j_rel["xqueued"]["queue"], "sftp-inbound");

@@ -337,7 +337,10 @@ fn normalize_url_for_collision(raw: &str) -> String {
             };
         }
     }
-    trimmed.to_ascii_lowercase().trim_end_matches('/').to_string()
+    trimmed
+        .to_ascii_lowercase()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Strict production URL validator for `XQUEUED_{STAGING,PROD}_URL`.
@@ -372,7 +375,8 @@ pub fn validate_xqueued_url(
         return Err("url_trailing_dot");
     }
 
-    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+    let is_loopback =
+        host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
     if allow_loopback_http && is_loopback {
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return Err("non_https_url");
@@ -474,7 +478,10 @@ pub(crate) fn parse_xqueued_error_body(body: &str) -> XqueuedErrorInfo {
             .and_then(|d| d.get("field"))
             .and_then(|v| v.as_str())
             .map(String::from),
-        message: err.get("message").and_then(|v| v.as_str()).map(String::from),
+        message: err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(String::from),
         request_id: err
             .get("request_id")
             .and_then(|v| v.as_str())
@@ -663,7 +670,8 @@ fn init_env_slot(
                 }
             };
             let metrics = XqueuedEnvMetrics::new(true, true, None, queue_display.to_string());
-            let (tx, mut rx) = mpsc::channel::<InboundNotifyJob>(XQUEUED_NOTIFY_CHANNEL_CAP_PER_ENV);
+            let (tx, mut rx) =
+                mpsc::channel::<InboundNotifyJob>(XQUEUED_NOTIFY_CHANNEL_CAP_PER_ENV);
             let target = Arc::new(target);
             let metrics_c = metrics.clone();
 
@@ -799,13 +807,8 @@ impl XqueuedInboundNotifier {
             queue_valid,
             allow_loopback_http,
         );
-        let prd_resolved = resolve_env_config(
-            "prod",
-            prd_url,
-            prd_tok,
-            queue_valid,
-            allow_loopback_http,
-        );
+        let prd_resolved =
+            resolve_env_config("prod", prd_url, prd_tok, queue_valid, allow_loopback_http);
 
         let staging = init_env_slot(
             stg_resolved,
@@ -814,13 +817,7 @@ impl XqueuedInboundNotifier {
             op.clone(),
             draining_rx.clone(),
         );
-        let prod = init_env_slot(
-            prd_resolved,
-            &queue_display,
-            queue_arc,
-            op,
-            draining_rx,
-        );
+        let prod = init_env_slot(prd_resolved, &queue_display, queue_arc, op, draining_rx);
 
         let health = XqueuedHealthHandle {
             state: Arc::new(XqueuedHealthState {
@@ -1803,7 +1800,12 @@ impl VirtualFs {
         // Uniformly skip dotfiles, /.staging/, 0-byte probes, and temp suffixes (O1)
         if user.is_xshipping_managed() {
             // Hard-skip trigger_delivery_routes for managed_by='xshipping' (I1)
-            self.schedule_xshipping_inbound_notify(user, &new_res.virtual_path, &new_res.s3_key, size);
+            self.schedule_xshipping_inbound_notify(
+                user,
+                &new_res.virtual_path,
+                &new_res.s3_key,
+                size,
+            );
         } else if !is_ignorable_inbound_file(&new_res.virtual_path, size) {
             self.trigger_delivery_routes(user, &new_res.virtual_path, &new_res.s3_key)
                 .await;
@@ -2019,7 +2021,9 @@ mod tests {
                 "ack_001.xml".to_string()
             )
         );
-        assert!(parse_xshipping_inbox_s3_key("xshipping/staging/test/bind_1/archive/a.xml").is_none());
+        assert!(
+            parse_xshipping_inbox_s3_key("xshipping/staging/test/bind_1/archive/a.xml").is_none()
+        );
         assert!(parse_xshipping_inbox_s3_key("partners/alice/inbox/a.xml").is_none());
     }
 
@@ -2059,7 +2063,8 @@ mod tests {
             xqueued_staging_token: Some("xq_stg_token_123456".into()),
             ..Default::default()
         };
-        let notifier = XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op.clone(), true).unwrap();
+        let notifier =
+            XqueuedInboundNotifier::spawn_with_options(&xs_cfg, op.clone(), true).unwrap();
         let delivery_notify = Arc::new(Notify::new());
         let vfs = VirtualFs::new(op, db, delivery_notify).with_xqueued_notifier(Some(notifier));
 
@@ -2349,15 +2354,24 @@ mod tests {
 
         // 429 / 500 / 504 -> Retryable
         assert_eq!(
-            classify_xqueued_http_failure(StatusCode::TOO_MANY_REQUESTS, &parse_xqueued_error_body("")),
+            classify_xqueued_http_failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                &parse_xqueued_error_body("")
+            ),
             XqueuedFailureKind::Retryable
         );
         assert_eq!(
-            classify_xqueued_http_failure(StatusCode::INTERNAL_SERVER_ERROR, &parse_xqueued_error_body("")),
+            classify_xqueued_http_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &parse_xqueued_error_body("")
+            ),
             XqueuedFailureKind::Retryable
         );
         assert_eq!(
-            classify_xqueued_http_failure(StatusCode::GATEWAY_TIMEOUT, &parse_xqueued_error_body("")),
+            classify_xqueued_http_failure(
+                StatusCode::GATEWAY_TIMEOUT,
+                &parse_xqueued_error_body("")
+            ),
             XqueuedFailureKind::Retryable
         );
 
@@ -2573,7 +2587,11 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         notifier.drain(Duration::from_secs(2)).await;
-        assert_eq!(stg_hits.load(Ordering::SeqCst), 1, "400 bad_host must not retry");
+        assert_eq!(
+            stg_hits.load(Ordering::SeqCst),
+            1,
+            "400 bad_host must not retry"
+        );
         assert_eq!(
             prd_hits.load(Ordering::SeqCst),
             1,
@@ -2582,10 +2600,16 @@ mod tests {
         let all_health = notifier.health_handle().snapshot_all();
         assert_eq!(all_health.staging.published_failed, 1);
         assert_eq!(all_health.staging.last_error_status, Some(400));
-        assert_eq!(all_health.staging.last_error_code.as_deref(), Some("bad_host"));
+        assert_eq!(
+            all_health.staging.last_error_code.as_deref(),
+            Some("bad_host")
+        );
         assert_eq!(all_health.prod.published_failed, 1);
         assert_eq!(all_health.prod.last_error_status, Some(503));
-        assert_eq!(all_health.prod.last_error_code.as_deref(), Some("unavailable"));
+        assert_eq!(
+            all_health.prod.last_error_code.as_deref(),
+            Some("unavailable")
+        );
         assert_eq!(
             all_health.prod.last_error_reason.as_deref(),
             Some("schema_version")
@@ -2878,7 +2902,10 @@ mod tests {
             "xq_stg_secret",
             "xq_prd_secret",
         ] {
-            assert!(!cfg_dbg.contains(leak), "XshippingConfig Debug leaked {leak}");
+            assert!(
+                !cfg_dbg.contains(leak),
+                "XshippingConfig Debug leaked {leak}"
+            );
         }
         assert!(cfg_dbg.contains("<redacted>"));
 
@@ -3002,8 +3029,16 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "drain must cancel 5s retry sleep immediately and flush prod cleanly (elapsed={elapsed:?})"
         );
-        assert_eq!(ok_hits.load(Ordering::SeqCst), 6, "all 6 buffered prod jobs (>4 concurrency) must flush during drain");
-        assert_eq!(retry_hits.load(Ordering::SeqCst), 1, "staging retry sleep must be cancelled during drain");
+        assert_eq!(
+            ok_hits.load(Ordering::SeqCst),
+            6,
+            "all 6 buffered prod jobs (>4 concurrency) must flush during drain"
+        );
+        assert_eq!(
+            retry_hits.load(Ordering::SeqCst),
+            1,
+            "staging retry sleep must be cancelled during drain"
+        );
 
         let all = notifier.health_handle().snapshot_all();
         assert_eq!(all.prod.published_ok, 6);
@@ -3026,7 +3061,13 @@ mod tests {
             s3_key: "xshipping/prod/live/b_prd/inbox/late.xml".into(),
             size_bytes: 10,
         });
-        assert_eq!(notifier.health_handle().snapshot_for_env("prod").dropped_full, 0);
+        assert_eq!(
+            notifier
+                .health_handle()
+                .snapshot_for_env("prod")
+                .dropped_full,
+            0
+        );
 
         s1.abort();
         s2.abort();
@@ -3074,7 +3115,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .unwrap();
-        assert_eq!(notifier.health_handle().snapshot_for_env("staging").in_flight, 1);
+        assert_eq!(
+            notifier
+                .health_handle()
+                .snapshot_for_env("staging")
+                .in_flight,
+            1
+        );
 
         let t0 = std::time::Instant::now();
         notifier.drain(Duration::from_millis(120)).await;
@@ -3084,7 +3131,10 @@ mod tests {
             "drain timeout must abort slow worker promptly (elapsed={elapsed:?})"
         );
         assert_eq!(
-            notifier.health_handle().snapshot_for_env("staging").in_flight,
+            notifier
+                .health_handle()
+                .snapshot_for_env("staging")
+                .in_flight,
             0,
             "InFlightGuard must drop and reset in_flight to 0 after drain abort"
         );
