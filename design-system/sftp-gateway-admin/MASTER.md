@@ -228,3 +228,4 @@ Before delivering any UI code, verify:
 - **WCAG AA >= 5.0:1 Semantic Foregrounds**: Use `--success-text: #15803d`, `--warn-text: #b45309`, `--danger-text: #b91c1c`, `--primary-text: #1d4ed8`, and `--muted: #475569` across badges, banners, and secondary text.
 - **Explicit Transitions Only**: Never use `transition: all`; list explicit properties (`background-color`, `border-color`, `color`, `transform`, `opacity`) and honor `@media (prefers-reduced-motion: reduce)`.
 - **Zero Hardcoded Hex Outside `:root`**: Every component rule in `ui-styles.js` references `:root` CSS custom properties exclusively.
+- **Zero Inline `style="..."` Attributes**: Under `style-src 'nonce-...'`, inline `style="..."` attributes in rendered HTML/JS templates are blocked by browser CSP; use CSS classes or semantic HTML elements (such as `<progress>`) instead.

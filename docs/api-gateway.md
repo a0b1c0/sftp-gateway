@@ -14,13 +14,13 @@
    4. 双池环境并发信号量与全局工作集内存预算（满载返回 `503 GATEWAY_OVERLOADED` + `Retry-After: 5`）。
 2. **绝不污染 `ip_bans`**：`:8443` 接口鉴权失败**绝不写入** SFTP/FTP 共享的 `ip_bans` 表，避免配置错误误封管理后台 Worker 或 Xshipping 出口 IP。
 3. **连接、软排水与超时保护**：
-   - 全局并发连接上限：`128` 主槽位 + `32` 鉴权前置过载快返槽位（超主上限时仍保留完整鉴权，未认证返 `404`/`401`，管理接口 `/internal/reload`、`/internal/restart` 正常放行，已认证 Xshipping 请求返回可重试 `503 GATEWAY_DRAINING` 后关闭连接）
+   - 全局并发连接上限：`128` 主槽位 + `32` 鉴权前置过载快返槽位（超主上限时仍保留完整鉴权，未认证返 `404`/`401`，管理接口 `/internal/status`、`/internal/reload`、`/internal/restart` 正常放行，已认证 Xshipping 请求返回可重试 `503 GATEWAY_DRAINING` 后关闭连接）
    - TLS 握手超时：`10s`；HTTP/1 请求头读取超时：`10s`；HTTP/2 保活：`20s` 探测 / `10s` 超时
    - 优雅停机排空窗口：配置上限 `55s`（`XSHIPPING_GRACEFUL_SHUTDOWN_SECS` 默认 `55s`，范围 `5–55s`），进程停机时按 `protocol_wait = (drain_timeout + 2s 收尾宽限).min(57s)` 等待协议层退出，再预留最多 `5s` 给 `xqueued` 尾部排空（`57s + 5s == 62s` 硬上限，严格低于 systemd `TimeoutStopSec=65s`）；其中前 `3s` 为软排水窗口（从总排空窗口内切出，已认证 Xshipping 新请求返回 `503 GATEWAY_DRAINING`，HTTP/1.1 附带 `Connection: close`，HTTP/2 严格遵循 RFC 9113 不发 `Connection` 头而由 `GOAWAY` 优雅收口）
    - 外发全链路 `t0` 总超时：从收到请求即计时，覆盖 Body 读取（`15s` 独立超时）、`cpu_sem` 等待（`5s` 超时返 `503 CPU_POOL_BUSY`）、gzip 解压、DNS 解析、沙盒校验与远端传输；建连前若剩余预算 `< 3s` 直接以 `before_rename` + `retryable: true` 快速失败
 4. **双环境 KeyRing 硬隔离（Xshipping API）**：
    - 网关启动时硬断言 `StagingKeyRing ∩ ProdKeyRing == ∅`（若重叠则拒绝启动 Fail-Closed）。
-   - `runtime_env` **完全由命中的 Bearer Token 推导**，严禁信任请求头或 Body 中的任何环境声明（S3 路径前缀与 `/internal/reload` JSON 键名用 `"staging"` / `"prod"`；`/ready` 响应体与 `xqueued` 入站事件载荷中的 `runtime_env` 字段在生产规范输出 `"production"`，与 Xshipping `SG_RUNTIME_ENV` 对齐）。
+   - `runtime_env` **完全由命中的 Bearer Token 推导**，严禁信任请求头或 Body 中的任何环境声明（S3 路径前缀与 `/internal/status`、`/internal/reload` JSON 键名用 `"staging"` / `"prod"`；`/ready` 响应体与 `xqueued` 入站事件载荷中的 `runtime_env` 字段在生产规范输出 `"production"`，与 Xshipping `SG_RUNTIME_ENV` 对齐）。
    - 支持双槽位无感轮换：`XSHIPPING_{STAGING,PROD}_TOKEN` 与 `XSHIPPING_{STAGING,PROD}_TOKEN_NEXT`（每个 Token 至少 16 字符）。
 5. **出站安全四道门禁**：
    - **双向 `sandbox_hosts` 隔离**：`staging` Token **只能**连入 `sandbox_hosts` 中的 `host:port`（否则 `403 SANDBOX_HOST_REQUIRED`）；`prod` Token **严禁**连入 `sandbox_hosts`（无论直连域名还是 DNS 解析后命中沙盒 IP，均 `403 SANDBOX_HOST_FORBIDDEN_IN_PROD`；若 `prod` 检查期间沙盒域名解析失败则 Fail-Closed 返回 **`503 SANDBOX_POLICY_UNVERIFIED`** + `Retry-After: 5`）。
@@ -595,7 +595,7 @@ curl -sS -X PUT "https://<gateway-host>:8443/internal/v1/xshipping/inbound/accou
 
 - **目标地址与启动校验护栏**：`POST {XQUEUED_{STAGING,PROD}_URL}/v1/queues/{XQUEUED_INBOUND_QUEUE}/messages`（默认队列名 `sftp-inbound`）
   - **跨环境物理隔离（Fail-Closed）**：启动时最先校验 Staging 与 Prod 的非空 `XQUEUED_*_TOKEN`（恒定时间哈希比对）与规范化 Origin URL（忽略大小写、尾斜杠与默认 `:443`）；一旦发生跨环境碰撞，**直接拒绝启动**（与 `StagingKeyRing ∩ ProdKeyRing == ∅` 同级红线）。
-  - **单环境严格白名单与分级降级**：生产仅放行无区域段项目地址 `https://<32位小写hex>.queues.xsqld.dev`（允许单个可选尾 `/` 并自动归一化；拒绝旧区域子域、裸域、非队列 `*.xsqld.dev`、第三方域名、非 443 端口、userinfo、path/query/fragment、回环与 IP 字面量）以及合法队列名（`^[a-z0-9][a-z0-9_-]{0,62}$`）。单环境配置不合法时仅禁用该环境推送、记录 `ERROR` 并将静态短码 `disabled_reason` 暴露到 `/ready` 与 `/reload`，绝不阻断 SFTP/FTP 主服务。
+  - **单环境严格白名单与分级降级**：生产仅放行无区域段项目地址 `https://<32位小写hex>.queues.xsqld.dev`（允许单个可选尾 `/` 并自动归一化；拒绝旧区域子域、裸域、非队列 `*.xsqld.dev`、第三方域名、非 443 端口、userinfo、path/query/fragment、回环与 IP 字面量）以及合法队列名（`^[a-z0-9][a-z0-9_-]{0,62}$`）。单环境配置不合法时仅禁用该环境推送、记录 `ERROR` 并将静态短码 `disabled_reason` 暴露到 `/ready`、`/internal/status` 与 `/internal/reload`，绝不阻断 SFTP/FTP 主服务。
   - **优雅停机有界排空**：收到 `SIGTERM` 或 `/internal/restart` 后，以总预算 `62s`（低于 systemd `TimeoutStopSec=65s`）为硬上限，协议层等待上限为 `min(drain_timeout <= 55s + 2s 收尾宽限, 57s)`，稳定为 `xqueued` 预留最多 `5s` 尾部并行排空窗口（`57s + 5s == 62s`，关闭发送端并立刻打断重试 `sleep` 优先冲刷首跳队列）。
 - **连接池与重试策略（对齐新版 `xqueued` 发布端规范）**：
   - HTTP 连接池显式配置 `pool_idle_timeout=60s`（严格小于 `xqueued` 服务端 120s 空闲关闭阈值）、`tcp_keepalive=30s`、`connect_timeout=2s`、单次请求超时 `3s`、禁用自动重定向。

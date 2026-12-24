@@ -241,7 +241,7 @@ curl -sS -c cookies.txt -X POST "https://<admin-host>/api/login" \
 - **Endpoint**：`POST /api/gateway-ports/reload`
 - **行为**：仅调用网关 `:8443/internal/reload` 刷新网关内存账号与 IP 封禁缓存并返回实时监听一致性与计数，**不调用 UpCloud 云防火墙 API、不清理防火墙规则、不写入 `ports_verify` 审计噪音**。
 - **响应（`200 OK`）**：
-  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "live_users": 7, "live_bans": 3, "checked_at": 1796983425818}`
+  `{"ok": true, "ports": {...}, "live_ports": {...}, "live_verified": true, "live_status": "ready", "live_users": 7, "live_bans": 3, "xqueued": {...}, "checked_at": 1796983425818}`
 
 ### 8.4 排空后核验并清理旧云防火墙规则
 

@@ -27,7 +27,7 @@ sftp-gateway/
 ├── sql/              # XSQLD / libSQL schema (`schema.sql`) & incremental `migrations/`
 ├── scripts/          # Unified deployment, smoke-test & rollback helper (`deploy.sh`)
 ├── env/              # Sanitized templates (`*.example`); local real configs are gitignored
-├── docs/             # API references (`API.md`, `api-gateway.md`, `api-admin.md`) & deployment runbook (`DEPLOY.md`)
+├── docs/             # API references (`API.md`, `api-gateway.md`, `api-admin.md`), deploy runbook (`DEPLOY.md`) & engineering playbook (`ENGINEERING-PLAYBOOK.md`)
 └── AGENTS.md         # Engineering & production redlines for agents and contributors
 ```
 

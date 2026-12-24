@@ -39,9 +39,11 @@ load_env() {
     echo "Copy env/deploy.env.example -> env/deploy.env and fill in your target settings." >&2
     exit 1
   fi
+  local orig_wrangler_bin="${WRANGLER_BIN:-}"
   set -a
   # shellcheck disable=SC1090
   source "$DEPLOY_ENV_FILE"
+  [[ -n "$orig_wrangler_bin" ]] && WRANGLER_BIN="$orig_wrangler_bin"
   if [[ -f "$SECRETS_ENV_FILE" ]]; then
     # Preserve any caller-provided env overrides (e.g. CLOUDFLARE_API_TOKEN=... ./scripts/deploy.sh worker)
     local orig_cf_token="${CLOUDFLARE_API_TOKEN:-}"
@@ -77,7 +79,7 @@ resolve_wrangler() {
     return
   fi
   local cached
-  cached="$(find "$HOME/.npm/_npx" -maxdepth 4 -path "*/node_modules/.bin/wrangler" -type f 2>/dev/null | head -n 1 || true)"
+  cached="$(find "$HOME/.npm/_npx" -maxdepth 4 -path "*/node_modules/.bin/wrangler" \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
   if [[ -n "$cached" && -x "$cached" ]]; then
     echo "$cached"
     return

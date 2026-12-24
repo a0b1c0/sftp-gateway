@@ -22,7 +22,7 @@ flowchart LR
 | --- | --- | --- |
 | **[本页 `docs/API.md`](API.md)** | 全部角色 / 外部对接方 | 架构总览、鉴权矩阵、**SFTP / FTP / FTPS 传输接入规范** |
 | **[`docs/api-gateway.md`](api-gateway.md)** | Xshipping / 内部服务开发 | 网关 `:8443` 全部 12 个 HTTPS 接口（控制面含零 I/O `/internal/status` + 外发 `framed-v1` + 入站 CAS + `/ready` 探活）、`xqueued` 异步事件载荷与完整错误码表 |
-| **[`docs/api-admin.md`](api-admin.md)** | 管理后台开发 / 运维脚本 | Cloudflare `admin-worker` 全部 `/api/*` REST 接口（Passkey/登录、用户/ACL、外发目标/路由/任务、拉取计划、IP 封禁、端口与 UpCloud 防火墙、审计日志） |
+| **[`docs/api-admin.md`](api-admin.md)** | 管理后台开发 / 运维脚本 | Cloudflare `admin-worker` 全部 `/api/*` REST 接口（Passkey/登录、用户/ACL、外发目标/路由/任务、拉取计划与历史、IP 封禁、网关运行态、端口与 UpCloud 防火墙、审计日志与 CSV 导出） |
 | **[`docs/DEPLOY.md`](DEPLOY.md)** | 运维 / 发布负责人 | 生产部署红线、`./scripts/deploy.sh` 一键发布与回滚手册 |
 | **[`docs/ENGINEERING-PLAYBOOK.md`](ENGINEERING-PLAYBOOK.md)** | Rust 网关开发 / 审计 | 协议与防自环深坑、小内存背压与账本、白名单 Fail-Closed 与上线前 8 项自检 |
 
