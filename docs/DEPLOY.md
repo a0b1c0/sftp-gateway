@@ -57,10 +57,10 @@ chmod 600 env/deploy.env env/secrets.env
 
 ---
 
-## 四、小内存主机推荐宿主机配置（已落地基线，核实于 2026-12-12）
+## 四、小内存主机推荐宿主机配置（已落地基线，核实于 2026-12-24；生产大批量建议欧洲独享 2 vCPU / 2 GiB 节点）
 
 - **systemd 内存与优雅退出护栏**（[gateway/deploy/sftp-gateway.service](../gateway/deploy/sftp-gateway.service)）：
-  - `RestartSec=1`、`TimeoutStopSec=65s`（略大于网关 55 秒优雅排空窗口，避免被 systemd 提前 `SIGKILL`）
+  - `RestartSec=1`、`TimeoutStopSec=65s`（对应网关 `62s` 硬停机预算：协议层最多 `55s` 优雅排空 + `xqueued` 尾部 `<= 5s` 并行排空，避免被 systemd 提前 `SIGKILL`）
   - `MemoryHigh=300M`、`MemoryMax=384M`、`MemorySwapMax=256M`（防止单进程突发峰值拖垮同机 Valkey 哨兵或 Cloudflare Tunnel）
 - **宿主机 `/opt/sftp-gateway/.env` 推荐低内存并发限额**（`XSHIPPING_*` 已成为代码内置默认值，`FTP_MAX_CONNECTIONS` 代码默认 `128`、小内存机推荐显式压到 `32`）：
   ```ini
