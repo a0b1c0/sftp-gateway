@@ -98,6 +98,29 @@ pub fn is_ftp_550_not_found_hint(err: &FtpError) -> bool {
     }
 }
 
+/// Positive Fail-Closed check for FTP `550` responses (especially from `SIZE`) that
+/// explicitly confirm a file does not exist. Ambiguous responses such as `550 Delete operation failed.`
+/// or `550 SIZE not supported` / `550 Could not get file size.` return `false`.
+pub fn is_ftp_550_confirmed_not_found(err: &FtpError) -> bool {
+    if !is_ftp_550_not_found_hint(err) {
+        return false;
+    }
+    match err {
+        FtpError::UnexpectedResponse(resp) => {
+            let body = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+            body.contains("no such file")
+                || body.contains("not found")
+                || body.contains("does not exist")
+                || body.contains("doesn't exist")
+                || body.contains("cannot find")
+                || body.contains("can't find")
+                || body.contains("cannot open")
+                || body.contains("no such ")
+        }
+        _ => false,
+    }
+}
+
 const XSHIPPING_FTP_QUIT_TIMEOUT: Duration = Duration::from_millis(500);
 const XSHIPPING_FTP_CLEANUP_RM_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1303,11 +1326,11 @@ pub async fn xshipping_ack_remote_ftp(
                 error_message: None,
             },
             Err(e) if is_ftp_550_not_found_hint(&e) => {
-                // RFC 959 §4.2.2 reuses 550 for permission/lock errors; verify absence via SIZE
-                // before declaring idempotent `already_deleted`.
+                // RFC 959 §4.2.2 reuses 550 for permission/lock/unsupported-SIZE errors;
+                // require SIZE to affirmatively confirm file absence (Fail-Closed otherwise).
                 match timeout(Duration::from_secs(3), ftp.size(&full_path)).await {
                     Ok(Ok(_)) => OutboundAckRemoteReply::err("FTP_DELETE_FAILED", e.to_string()),
-                    Ok(Err(se)) if is_ftp_550_not_found_hint(&se) => OutboundAckRemoteReply {
+                    Ok(Err(se)) if is_ftp_550_confirmed_not_found(&se) => OutboundAckRemoteReply {
                         ok: true,
                         action: Some("already_deleted".to_string()),
                         error_code: None,
@@ -1519,6 +1542,36 @@ mod tests {
         assert!(!is_ftp_550_not_found_hint(&mk(
             Status::CommandNotImplemented,
             b"502 Command not implemented\r\n"
+        )));
+
+        // Positive Fail-Closed matcher for SIZE verification
+        assert!(is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 No such file or directory\r\n"
+        )));
+        assert!(is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 File not found.\r\n"
+        )));
+        assert!(is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 The system cannot find the file specified.\r\n"
+        )));
+        assert!(!is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 SIZE not supported\r\n"
+        )));
+        assert!(!is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 Could not get file size.\r\n"
+        )));
+        assert!(!is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 Delete operation failed.\r\n"
+        )));
+        assert!(!is_ftp_550_confirmed_not_found(&mk(
+            Status::FileUnavailable,
+            b"550 Permission denied.\r\n"
         )));
     }
 }
