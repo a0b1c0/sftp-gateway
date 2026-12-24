@@ -60,7 +60,7 @@ chmod 600 env/deploy.env env/secrets.env
 ## 四、小内存主机推荐宿主机配置（已落地基线，核实于 2026-12-24；生产大批量建议欧洲独享 2 vCPU / 2 GiB 节点）
 
 - **systemd 内存与优雅退出护栏**（[gateway/deploy/sftp-gateway.service](../gateway/deploy/sftp-gateway.service)）：
-  - `RestartSec=1`、`TimeoutStopSec=65s`（对应网关 `62s` 硬停机预算：协议层最多 `55s` 优雅排空 + `xqueued` 尾部 `<= 5s` 并行排空，避免被 systemd 提前 `SIGKILL`）
+  - `RestartSec=1`、`TimeoutStopSec=65s`（对应网关 `62s` 硬停机预算 == 协议等待上限 `57s`〔`drain_timeout <= 55s` + `2s` 收尾宽限〕+ `xqueued` 尾部 `<= 5s` 并行排空，避免被 systemd 提前 `SIGKILL`）
   - `MemoryHigh=300M`、`MemoryMax=384M`、`MemorySwapMax=256M`（防止单进程突发峰值拖垮同机 Valkey 哨兵或 Cloudflare Tunnel）
 - **宿主机 `/opt/sftp-gateway/.env` 推荐低内存并发限额**（`XSHIPPING_*` 已成为代码内置默认值，`FTP_MAX_CONNECTIONS` 代码默认 `128`、小内存机推荐显式压到 `32`）：
   ```ini
@@ -72,7 +72,7 @@ chmod 600 env/deploy.env env/secrets.env
   XSHIPPING_GRACEFUL_SHUTDOWN_SECS=55
   ```
 - **停用空转 Docker/containerd**：在二次确认 `docker ps -aq` 与 `docker images -q` 均为 0 后停用，实测立省 ~75 MiB 常驻内存、Swap 减半。
-- **TLS 证书自动续签同步**：当 `config.toml` 直接指向 `/etc/letsencrypt/live/<domain>/fullchain.pem` 与 `privkey.pem` 时，在 `/etc/letsencrypt/renewal-hooks/deploy/sftp-gateway.sh` 仅写 `systemctl restart sftp-gateway`（`chmod 0755`），避免 90 天证书续签后 FTPS / `:8443` 仍持旧证书。
+- **TLS 证书自动续签同步**：当 `config.toml` 直接指向 `/etc/letsencrypt/live/<domain>/fullchain.pem` 与 `privkey.pem` 时，在 `/etc/letsencrypt/renewal-hooks/deploy/sftp-gateway.sh` 仅写 `systemctl restart sftp-gateway`（`chmod 0755`），避免 90 天证书续签后 FTPS / `:8443` 仍持旧证书，同时刷新启动期固化的 FTPS 防自环指纹 `self_tls_cert_sha256`（`/internal/reload` 不会刷新该指纹）。
 - **日志体积封顶**：写入 `/etc/systemd/journald.conf.d/99-disk-cap.conf`（`SystemMaxUse=100M`、`RuntimeMaxUse=32M`、`MaxRetentionSec=14day`）并执行 `journalctl --vacuum-size=100M`（无需重启 `systemd-journald`）。
 
 ---
